@@ -22,6 +22,7 @@ jobs:
   guard:
     name: Guard / Release Identity
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.identity.outputs.tag }}
       sha: ${{ steps.commit.outputs.sha }}
@@ -147,6 +148,7 @@ jobs:
   artifacts:
     name: Build / Release Assets
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [guard, full-ci]
     permissions:
       contents: read
@@ -225,6 +227,7 @@ jobs:
   images:
     name: Build / Candidate Images
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     needs: [guard, full-ci]
     outputs:
       base: ${{ steps.refs.outputs.base }}
@@ -424,6 +427,7 @@ jobs:
   draft:
     name: Publish / Draft Release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [guard, artifacts, images]
     permissions:
       contents: write
@@ -502,6 +506,7 @@ jobs:
   version-images:
     name: Publish / Version Image Tags
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [guard, images, draft]
     permissions:
       contents: write
@@ -622,6 +627,7 @@ jobs:
   publish:
     name: Publish / GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [guard, version-images]
     permissions:
       contents: write
@@ -681,6 +687,7 @@ jobs:
     name: Publish / Floating Image Tags
     if: needs.guard.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [guard, images, publish]
     permissions:
       contents: read
@@ -785,6 +792,7 @@ jobs:
     name: Publish / Discard Candidate Images
     if: always() && needs.publish.result == 'success' && (needs.guard.outputs.prerelease == 'true' || needs.floating-images.result == 'success')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     continue-on-error: true
     needs: [guard, images, draft, version-images, publish, floating-images]
     permissions:
