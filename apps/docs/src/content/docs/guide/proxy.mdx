@@ -82,6 +82,8 @@ default = "proxy-http"
 trust_proxy_dns = true
 ```
 
+节目单源是常见的漏网之处：`[[epg.sources]].proxy` 默认为 `direct`，请求不经过代理，这个开关对它无效。要让抓取也交给代理解析，得把源的 `proxy` 改成 `auto` 或某条线路的 ID。
+
 <Aside type="caution" title="开启后代理就是信任边界">
   Kiln 不再知道目标的真实 IP，也就无法校验它是否指向私网、metadata 或其它被阻止的地址，只保留 scheme 与主机名层面的检查（`localhost`、`.local`、`.internal`、metadata 主机仍然拒绝）。拉取地址不完全受控时不要开启，并在代理端阻止访问私网目标。该开关只对经过代理的请求生效，直连请求仍然本机解析并固定拨号。
 </Aside>

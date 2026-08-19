@@ -82,6 +82,8 @@ default = "proxy-http"
 trust_proxy_dns = true
 ```
 
+EPG sources are the common oversight: `[[epg.sources]].proxy` defaults to `direct`, so those requests never reach a proxy and the switch does not apply to them. Set the source `proxy` to `auto` or a profile ID for its fetch to resolve through the proxy as well.
+
 <Aside type="caution" title="The proxy becomes the trust boundary">
   Kiln no longer learns the real destination IP, so it cannot check whether the target is private, a metadata endpoint, or otherwise blocked. Only the scheme and hostname checks remain (`localhost`, `.local`, `.internal`, and metadata hosts are still refused). Do not enable it when upstream URLs are not fully under your control, and block private destinations on the proxy. The switch applies only to proxied requests; direct requests still resolve and pin locally.
 </Aside>
