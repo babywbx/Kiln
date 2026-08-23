@@ -3,6 +3,46 @@ set -eu
 
 CORE_IMAGE="${1:-kiln:core}"
 FULL_IMAGE="${2:-kiln:full}"
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+
+check_health() (
+  image=$1
+  probe=$(docker image inspect "$image" --format '{{json .Config.Healthcheck.Test}}')
+  if [ "$probe" != '["CMD","/usr/local/bin/kiln","-healthcheck","local"]' ]; then
+    echo "FATAL: $image must run the built-in local probe directly" >&2
+    exit 1
+  fi
+  tmp=$(mktemp -d)
+  trap '
+    if [ -s "$tmp/cid" ]; then
+      docker rm -fv "$(cat "$tmp/cid")" >/dev/null 2>&1 || true
+    fi
+    rm -f "$tmp/cid"
+    rmdir "$tmp"
+  ' EXIT
+  trap 'exit 1' HUP INT TERM
+  id=$(docker run --rm -d --cidfile "$tmp/cid" --init=false --network none --read-only --pids-limit 64 \
+    --health-interval=1s --health-start-period=1s \
+    --tmpfs /var/lib/kiln/data:uid=999,gid=999,mode=0700 \
+    -v "$ROOT/deploy/docker/resource-smoke.toml:/etc/kiln/kiln.toml:ro" "$image")
+  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    checks=$(docker inspect -f '{{range .State.Health.Log}}{{.ExitCode}} {{end}}' "$id")
+    case " $checks" in
+      *" 0 0 0 ") break ;;
+    esac
+    if [ "$attempt" = 15 ]; then
+      echo "FATAL: $image did not pass three consecutive health checks" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  test "$(docker exec "$id" cat /proc/1/comm)" = kiln
+  states=$(docker exec "$id" ps -o stat)
+  if printf '%s\n' "$states" | grep -q '^Z'; then
+    echo "FATAL: $image left zombies after health checks without init" >&2
+    exit 1
+  fi
+)
 
 label() {
   docker image inspect "$1" --format "{{ index .Config.Labels \"$2\" }}"
@@ -94,6 +134,7 @@ for image in "$CORE_IMAGE" "$FULL_IMAGE"; do
     echo "FATAL: $image runs as $user, want kiln" >&2
     exit 1
   fi
+  check_health "$image"
 done
 
 docker run --rm --entrypoint /bin/sh "$CORE_IMAGE" -ec '

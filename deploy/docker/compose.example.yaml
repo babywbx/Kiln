@@ -10,6 +10,7 @@ services:
       target: full
     image: kiln:local
     container_name: kiln
+    init: true
     ports:
       - "8080:8080"
       # Publish this too when server.tls_listen is 0.0.0.0:8443.

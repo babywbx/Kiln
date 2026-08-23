@@ -60,11 +60,9 @@ test("HTTPS cannot be enabled while its certificate is unavailable", () => {
   assert.match(settings, /notice\(i18n\.t\("settings\.httpsCertificateErrorHint"\), "danger"/);
 });
 
-test("core and full container healthchecks accept HTTP and HTTPS", () => {
-  assert.match(
-    dockerfile,
-    /--no-check-certificate --spider https:\/\/127\.0\.0\.1:8080\/healthz \|\| wget[^\n]*http:\/\/127\.0\.0\.1:8080\/healthz/,
-  );
+test("core and full healthchecks execute Kiln directly without a shell or TLS helper", () => {
+  const runtime = dockerfile.split(" AS runtime-base\n")[1].split("\nFROM ")[0];
+  assert.match(runtime, /^  CMD \["\/usr\/local\/bin\/kiln", "-healthcheck", "local"\]$/m);
 });
 
 test("the sidebar status dot keeps its place while only the copy centres", () => {

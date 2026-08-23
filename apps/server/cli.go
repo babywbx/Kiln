@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,7 +24,7 @@ func runCLI(args []string, variant string, start func(string) int) int {
 	flags := flag.NewFlagSet("kiln", flag.ContinueOnError)
 	configPath := flags.String("config", "", "path to kiln.toml or kiln.jsonc")
 	showVersion := flags.Bool("version", false, "print version information")
-	healthcheck := flags.String("healthcheck", "", "check an HTTP health endpoint and exit")
+	healthcheck := flags.String("healthcheck", "", "check a health URL or local (loopback port 8080) and exit")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -44,17 +46,54 @@ func runCLI(args []string, variant string, start func(string) int) int {
 	return start(*configPath)
 }
 
-func runHealthcheck(url string) int {
-	client := &http.Client{Timeout: 3 * time.Second}
-	response, err := client.Get(url)
+func runHealthcheck(target string) int {
+	var err error
+	if target == "local" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		defer cancel()
+		err = probeLocalHealth(ctx, 8080)
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		err = probeHealth(ctx, http.DefaultClient, target)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	return 0
+}
+
+func probeLocalHealth(ctx context.Context, port int) error {
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	endpoint := fmt.Sprintf("://127.0.0.1:%d/healthz", port)
+	err := probeHealth(ctx, client, "https"+endpoint)
+	if errors.Is(err, http.ErrSchemeMismatch) {
+		return probeHealth(ctx, client, "http"+endpoint)
+	}
+	return err
+}
+
+func probeHealth(ctx context.Context, client *http.Client, url string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		return err
+	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		fmt.Fprintln(os.Stderr, response.Status)
-		return 1
+		return errors.New(response.Status)
 	}
-	return 0
+	return nil
 }
