@@ -1,7 +1,6 @@
 package egress
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -221,7 +220,7 @@ func startPackager(parent context.Context, opt DashOptions, log *slog.Logger, ab
 		cancel()
 		return nil, fmt.Errorf("open ffmpeg stderr log: %w", err)
 	}
-	var stderrBuf bytes.Buffer
+	stderr := &ffmpegStderr{file: stderrFile}
 	var forwardProxy *ffmpegForwardProxy
 	proxyEnv := []string(nil)
 	refreshPath := att.input
@@ -271,7 +270,7 @@ func startPackager(parent context.Context, opt DashOptions, log *slog.Logger, ab
 	}
 	cmd := exec.CommandContext(ctx, plan.executable, plan.args...)
 	cmd.Stdout = nil
-	cmd.Stderr = io.MultiWriter(stderrFile, &stderrBuf)
+	cmd.Stderr = stderr
 	configureProcessGroup(cmd)
 	cmd.Env = append(os.Environ(), plan.env...)
 
@@ -310,8 +309,7 @@ func startPackager(parent context.Context, opt DashOptions, log *slog.Logger, ab
 		intentional := job.intentional
 		job.mu.Unlock()
 		if jobErr != nil && !intentional {
-			msg := tailLog(&stderrBuf, stderrPath)
-			log.Error("ffmpeg exited", "err", jobErr, "mode", att.mode, "stderr", msg)
+			log.Error("ffmpeg exited", "err", jobErr, "mode", att.mode, "stderr", stderr.tail())
 		}
 		reapDockerContainer(plan.containerName)
 		closeProxy()
@@ -328,7 +326,7 @@ func startPackager(parent context.Context, opt DashOptions, log *slog.Logger, ab
 			timeout = readyTimeoutRemote4K
 		}
 	}
-	if err := waitPlaylistReady(ctx, job, absWork, timeout, &stderrBuf, stderrPath); err != nil {
+	if err := waitPlaylistReady(ctx, job, absWork, timeout, stderr); err != nil {
 		_ = job.Stop()
 		return nil, err
 	}
@@ -469,20 +467,7 @@ func redactLogError(err error) string {
 	})
 }
 
-func tailLog(buf *bytes.Buffer, path string) string {
-	msg := strings.TrimSpace(buf.String())
-	if msg == "" {
-		if b, err := os.ReadFile(path); err == nil {
-			msg = strings.TrimSpace(string(b))
-		}
-	}
-	if len(msg) > 2000 {
-		msg = msg[len(msg)-2000:]
-	}
-	return msg
-}
-
-func waitPlaylistReady(ctx context.Context, job *DashJob, workDir string, timeout time.Duration, stderr *bytes.Buffer, stderrPath string) error {
+func waitPlaylistReady(ctx context.Context, job *DashJob, workDir string, timeout time.Duration, stderr *ffmpegStderr) error {
 	deadline := time.Now().Add(timeout)
 	index := filepath.Join(workDir, "index.m3u8")
 	for time.Now().Before(deadline) {
@@ -496,7 +481,7 @@ func waitPlaylistReady(ctx context.Context, job *DashJob, workDir string, timeou
 			job.mu.Lock()
 			err := job.err
 			job.mu.Unlock()
-			msg := tailLog(stderr, stderrPath)
+			msg := stderr.tail()
 			if err == nil {
 				err = fmt.Errorf("ffmpeg exited before playlist ready")
 			}
@@ -507,7 +492,7 @@ func waitPlaylistReady(ctx context.Context, job *DashJob, workDir string, timeou
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	msg := tailLog(stderr, stderrPath)
+	msg := stderr.tail()
 	if msg != "" {
 		return fmt.Errorf("timeout waiting for hls playlist: %s", msg)
 	}
