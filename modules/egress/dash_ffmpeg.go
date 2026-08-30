@@ -786,6 +786,11 @@ func (j *DashJob) Stop() error {
 	if j == nil {
 		return nil
 	}
+	select {
+	case <-j.done:
+		return nil
+	default:
+	}
 	j.mu.Lock()
 	j.intentional = true
 	pid := j.pid

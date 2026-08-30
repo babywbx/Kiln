@@ -103,6 +103,17 @@ func TestStartPlaylistWatchdogStopsWithoutFailure(t *testing.T) {
 	}
 }
 
+func TestStopCompletedDashJobIsNoop(t *testing.T) {
+	job := &DashJob{
+		done:   make(chan struct{}),
+		cancel: func() { t.Fatal("attempted to stop a reaped packager") },
+	}
+	close(job.done)
+	if err := job.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPlaylistStallTimeoutUsesSegmentWindowAndBounds(t *testing.T) {
 	tests := []struct {
 		name     string
