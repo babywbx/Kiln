@@ -330,16 +330,32 @@ docker run --rm -p 8080:8080 --read-only \
 
 ### 健康检查一直不通
 
-**判断**：`core` 与 `full` 的 `HEALTHCHECK` 用 `wget --no-check-certificate` 先探 HTTPS，再回退 HTTP；`lite` 基于 `scratch`，用二进制子命令探 HTTP。按镜像手工复现：
+先按镜像手动运行探针。Core 与 Full 使用第一条命令，Lite 使用第二条。
 
 ```bash
-docker exec kiln sh -c 'wget -q --no-check-certificate -O /dev/null https://127.0.0.1:8080/healthz || wget -q -O /dev/null http://127.0.0.1:8080/healthz'
-docker exec kiln kiln -healthcheck http://127.0.0.1:8080/healthz
+docker exec kiln /usr/local/bin/kiln -healthcheck local
+docker exec kiln /usr/local/bin/kiln -healthcheck http://127.0.0.1:8080/healthz
 ```
 
-如果手工 `-healthcheck` 指向自动生成的自签名 HTTPS，默认校验会失败。分离监听优先检查明文端口，HTTPS-only 则配置匹配部署主机名的证书或使用上面的镜像探测方式，详见 [HTTPS 与分离监听](/guide/https/)。
+显式指定 HTTPS 地址时，Kiln 会校验证书，默认不信任自动生成的自签名证书。详见 [HTTPS 与分离监听](/guide/https/)。
 
 `/healthz` 通而 `/readyz` 不通，说明是兼容引擎缺失，回到上面的 [ffmpeg 不可用](#ffmpeg-不可用)。
+
+### 1.1.1 的健康端点返回 200，但容器显示 unhealthy
+
+Core 与 Full 1.1.1 的 `wget` 探针会启动 TLS 辅助进程 `ssl_client`。如果退出的辅助进程没有被回收，`docker stats` 中的 PIDS 会持续增长，最终可能出现 `exec: resource temporarily unavailable`。
+
+1.1.1 尚不支持 `-healthcheck local`。如果容器内的 8080 端口提供明文 HTTP（包括分离监听），可将以下设置合并到现有 Compose 服务中，保留原有镜像和挂载。仅提供 HTTPS 时请勿使用此 HTTP 探针。
+
+```yaml
+services:
+  kiln:
+    init: true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/kiln", "-healthcheck", "http://127.0.0.1:8080/healthz"]
+```
+
+在维护窗口仅重建 `kiln` 服务使配置生效。观察多个检查周期，确认健康检查通过且 PIDS 不再逐次增长。
 
 ## 收集诊断信息
 

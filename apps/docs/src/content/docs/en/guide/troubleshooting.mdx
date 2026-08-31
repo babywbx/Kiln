@@ -330,16 +330,32 @@ docker run --rm -p 8080:8080 --read-only \
 
 ### Health check never passes
 
-**How to tell**: the `core` and `full` health checks use `wget --no-check-certificate` to try HTTPS first and then HTTP. Scratch-based `lite` uses the binary subcommand against HTTP. Reproduce the check for the image you run:
+Run the first command for Core or Full and the second for Lite.
 
 ```bash
-docker exec kiln sh -c 'wget -q --no-check-certificate -O /dev/null https://127.0.0.1:8080/healthz || wget -q -O /dev/null http://127.0.0.1:8080/healthz'
-docker exec kiln kiln -healthcheck http://127.0.0.1:8080/healthz
+docker exec kiln /usr/local/bin/kiln -healthcheck local
+docker exec kiln /usr/local/bin/kiln -healthcheck http://127.0.0.1:8080/healthz
 ```
 
-A manual `-healthcheck` against auto-generated HTTPS fails default certificate validation. Prefer the plaintext port in split mode; for HTTPS-only mode configure a certificate issued for the deployment hostname or use the image probe above. See [HTTPS and split listeners](/en/guide/https/).
+With an explicit HTTPS URL, Kiln verifies the certificate and rejects the auto-generated self-signed certificate by default. See [HTTPS and split listeners](/en/guide/https/).
 
 If `/healthz` passes but `/readyz` does not, the compatibility engine is missing. Go back to [ffmpeg unavailable](#ffmpeg-unavailable).
+
+### Version 1.1.1 reports unhealthy despite a 200 from the health endpoint
+
+The `wget` probe in Core and Full 1.1.1 starts a TLS helper called `ssl_client`. If those helpers exit without being reaped, PIDS in `docker stats` keeps rising. Eventually, Docker may report `exec: resource temporarily unavailable`.
+
+Version 1.1.1 lacks `-healthcheck local`. If port 8080 inside the container serves plaintext HTTP, including in split mode, merge these settings into the existing Compose service and keep its image and mounts. Avoid this HTTP probe for HTTPS-only deployments.
+
+```yaml
+services:
+  kiln:
+    init: true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/kiln", "-healthcheck", "http://127.0.0.1:8080/healthz"]
+```
+
+Recreate only the `kiln` service during a maintenance window to apply the settings. Watch several probe cycles to confirm that the checks pass and PIDS stops climbing with each probe.
 
 ## Gathering diagnostics
 

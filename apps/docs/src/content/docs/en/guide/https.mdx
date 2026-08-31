@@ -77,12 +77,13 @@ A split listener needs both ports published:
 services:
   kiln:
     image: ghcr.io/babywbx/kiln:core
+    init: true
     ports:
       - "8080:8080"
       - "8443:8443"
 ```
 
-The built-in Core and Full image health checks try HTTPS first and then HTTP. A manual `kiln -healthcheck` verifies the TLS certificate; in split mode, probing `http://127.0.0.1:8080/healthz` avoids that dependency.
+Core and Full use `kiln -healthcheck local` to probe `127.0.0.1:8080/healthz`. The probe accepts self-signed certificates. It tries HTTPS first and switches to HTTP only if it detects a plaintext HTTP response. An explicit HTTPS URL still requires certificate validation. With split listeners, you can probe `http://127.0.0.1:8080/healthz` directly.
 
 ## Troubleshooting
 

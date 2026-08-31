@@ -48,7 +48,7 @@ docker pull ghcr.io/babywbx/kiln:latest   # full，内置 ffmpeg
 准备两个文件：一份 `kiln.toml` 和一份 `kiln.keys`。仓库里的 `deploy/docker/kiln.docker.toml.example` 已经按镜像的路径约定写好，`data_dir` 指向 `/var/lib/kiln/data`，`keys_file` 指向 `/etc/kiln/kiln.keys`，复制过来改上游和账号即可。
 
 ```bash
-docker run --rm -p 8080:8080 \
+docker run --rm --init -p 8080:8080 \
   -v "$PWD/kiln.toml:/etc/kiln/kiln.toml:ro" \
   -v "$PWD/kiln.keys:/etc/kiln/kiln.keys:ro" \
   -v kiln-data:/var/lib/kiln/data \
@@ -81,6 +81,7 @@ services:
   kiln:
     image: ghcr.io/babywbx/kiln:core
     container_name: kiln
+    init: true
     ports:
       - "8080:8080"
       # server.tls_listen = "0.0.0.0:8443" 时再发布这一项：
@@ -99,19 +100,23 @@ volumes:
   kiln-data:
 ```
 
+`init: true`（或 `docker run --init`）让 Docker 启动一个小型初始化进程，负责转发信号和回收被收养的子进程。
+
 几处值得留意：日志颜色设为 `never`，`docker logs` 里就不会混入 ANSI 转义；`KILN_PUBLIC_BASE_URL` 提供播放列表对外地址的启动值，但 Core 与 Full 的已有数据卷会优先使用数据库设置，修改现有实例请走设置页或 `/v1/admin/settings`；上游如果是同一个 Compose 网络里的另一个服务，把 `base_url` 写成 `http://service-name:port` 并让两者共享网络即可。分离 HTTPS 还要发布第二个端口，见 [HTTPS 与分离监听](/guide/https/)。
 
 ## 健康检查
 
 `/healthz` 与 `/readyz` 都不需要凭据。`/healthz` 表示进程活着，`/readyz` 会额外检查兼容引擎的可用性，只有当配置里存在落到 ffmpeg 引擎的 DASH 频道而 ffmpeg 不可用时才返回 503。
 
-三个镜像都自带 `HEALTHCHECK`：间隔 30 秒、超时 3 秒、启动宽限 10 秒、连续 3 次失败判定为 unhealthy。core 与 full 用 `wget --no-check-certificate` 先探测 HTTPS，再回退 HTTP；lite 基于 scratch，没有外部命令，使用二进制自带的 `-healthcheck` 探测 HTTP。这个子命令也可以在容器外单独使用：
+三个镜像的 `HEALTHCHECK` 间隔 30 秒，超时 3 秒，启动宽限 10 秒。连续 3 次失败后，Docker 会把容器标记为 `unhealthy`。
+
+Core 与 Full 直接执行 `/usr/local/bin/kiln -healthcheck local`，无需 shell 或外部工具。探针先尝试 HTTPS，只有识别出明文 HTTP 响应才改用 HTTP。Lite 直接使用下面的 HTTP 探针。
 
 ```bash
 docker exec kiln /usr/local/bin/kiln -healthcheck http://127.0.0.1:8080/healthz
 ```
 
-`-healthcheck` 会正常校验证书。自动生成的自签名证书无法通过默认校验，因此手工 HTTPS 探测会失败；分离监听优先探测明文健康端口。详见 [HTTPS 与分离监听](/guide/https/)。
+`local` 只探测 `127.0.0.1:8080/healthz`，允许自签名证书。显式指定 HTTPS 地址时仍会校验证书。详见 [HTTPS 与分离监听](/guide/https/)。
 
 ## 容器内的资源自适应
 

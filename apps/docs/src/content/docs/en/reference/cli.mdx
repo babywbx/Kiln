@@ -15,7 +15,7 @@ The full build (`kiln`) and the Lite build (`kiln-lite`) share the same flags.
 | --- | --- | --- |
 | `-config <path>` | empty | Config file path; accepts `kiln.toml` or `kiln.jsonc` |
 | `-version` | `false` | Print version information and exit |
-| `-healthcheck <url>` | empty | Probe an HTTP health endpoint and exit |
+| `-healthcheck <url>` or `-healthcheck local` | empty | Probe a URL or the local health endpoint and exit |
 | `-h`, `-help` | none | Print usage and exit |
 
 Parsing uses the Go standard library flag package, so a single dash and a double dash are equivalent, as are `-config path` and `-config=path`.
@@ -56,13 +56,16 @@ A running instance also reports its version without a credential: `GET /` return
 
 ### `-healthcheck`
 
-Issues a single GET with a 3-second timeout. A 2xx response exits 0; anything else writes the error or status line to stderr and exits 1. It reads no config file and starts no server.
+Given a URL, Kiln sends a GET request with a 3-second timeout. A 2xx response exits 0. Otherwise Kiln writes the error or status line to stderr and exits 1. Health checks read no config file and start no server.
 
 ```bash
 kiln -healthcheck http://127.0.0.1:8080/healthz
+kiln -healthcheck local
 ```
 
-It performs normal certificate validation, with no insecure or custom-CA flag. The Lite image uses this command against HTTP. Core and Full use `wget` to try HTTPS first and fall back to HTTP. An auto-generated self-signed certificate fails default validation, so a manual HTTPS probe fails.
+Lite uses the first command. With an explicit HTTPS URL, Kiln verifies the certificate and rejects the auto-generated self-signed certificate by default.
+
+Core and Full use the second command. `local` probes only `127.0.0.1:8080/healthz`, bypasses proxies, and never follows redirects. It skips certificate validation for this loopback endpoint. It tries HTTPS first and switches to HTTP only if it detects a plaintext HTTP response.
 
 ## Windows service
 

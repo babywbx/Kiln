@@ -185,7 +185,7 @@ The binary ships a health-check subcommand with a 3-second timeout. It exits wit
 kiln -healthcheck http://127.0.0.1:8080/healthz
 ```
 
-The subcommand performs normal certificate validation and has no insecure or custom-CA flag. An auto-generated self-signed certificate fails default validation, so split mode should probe the plaintext health port. The images already declare `HEALTHCHECK`: `core` and `full` use `wget --no-check-certificate` to try HTTPS before HTTP, while scratch-based `lite` uses the subcommand above against HTTP. See [HTTPS and split listeners](/en/guide/https/) for listener and certificate details.
+Lite uses the HTTP probe above. Core and Full use `kiln -healthcheck local`, which skips certificate validation only at a fixed loopback address. An explicit HTTPS URL still requires certificate validation. With split listeners, you can check the plaintext port directly. See [HTTPS and split listeners](/en/guide/https/).
 
 ## Metrics
 

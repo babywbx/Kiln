@@ -48,7 +48,7 @@ A prerelease publishes only its exact version tag and never moves `lite`, `core`
 You need two files: a `kiln.toml` and a `kiln.keys`. The repository's `deploy/docker/kiln.docker.toml.example` already matches the image's path conventions, with `data_dir` at `/var/lib/kiln/data` and `keys_file` at `/etc/kiln/kiln.keys`, so copy it and change the origin and the account.
 
 ```bash
-docker run --rm -p 8080:8080 \
+docker run --rm --init -p 8080:8080 \
   -v "$PWD/kiln.toml:/etc/kiln/kiln.toml:ro" \
   -v "$PWD/kiln.keys:/etc/kiln/kiln.keys:ro" \
   -v kiln-data:/var/lib/kiln/data \
@@ -81,6 +81,7 @@ services:
   kiln:
     image: ghcr.io/babywbx/kiln:core
     container_name: kiln
+    init: true
     ports:
       - "8080:8080"
       # Publish this too with server.tls_listen = "0.0.0.0:8443":
@@ -99,19 +100,23 @@ volumes:
   kiln-data:
 ```
 
+With `init: true` or `docker run --init`, Docker starts a small init process that forwards signals and reaps adopted children.
+
 Three details worth noting. Setting the log color to `never` keeps ANSI escapes out of `docker logs`. `KILN_PUBLIC_BASE_URL` supplies the startup value for addresses written into playlists, but an existing Core or Full data volume uses its database setting instead; change an existing instance in Settings or through `/v1/admin/settings`. If the origin is another service on the same Compose network, point `base_url` at `http://service-name:port` and attach both containers to that network. Split HTTPS also needs its second port published; see [HTTPS and split listeners](/en/guide/https/).
 
 ## Health checks
 
 Neither `/healthz` nor `/readyz` requires credentials. `/healthz` means the process is alive; `/readyz` additionally verifies the compatibility engine, returning 503 only when the config contains a DASH channel resolving to the ffmpeg engine while ffmpeg is unavailable.
 
-Every image carries a `HEALTHCHECK`: a 30-second interval, a 3-second timeout, a 10-second start period, and three consecutive failures before the container is marked unhealthy. Core and Full use `wget --no-check-certificate` to try HTTPS first and then HTTP. Lite is built on scratch and uses the binary's own `-healthcheck` subcommand against HTTP. That subcommand is useful on its own:
+All three images run a `HEALTHCHECK` every 30 seconds with a 3-second timeout and a 10-second start period. Docker marks the container `unhealthy` after three consecutive failures.
+
+Core and Full run `/usr/local/bin/kiln -healthcheck local` directly, without a shell or external tools. The probe tries HTTPS first and switches to HTTP only if it detects a plaintext HTTP response. Lite uses the HTTP probe below.
 
 ```bash
 docker exec kiln /usr/local/bin/kiln -healthcheck http://127.0.0.1:8080/healthz
 ```
 
-`-healthcheck` performs normal certificate validation. An auto-generated self-signed certificate fails default validation, so a manual HTTPS probe fails; with split listeners, prefer the plaintext health port. See [HTTPS and split listeners](/en/guide/https/).
+`local` probes only `127.0.0.1:8080/healthz` and accepts self-signed certificates. An explicit HTTPS URL still requires certificate validation. See [HTTPS and split listeners](/en/guide/https/).
 
 ## Resource adaptation inside a container
 

@@ -77,12 +77,13 @@ tls_key_file = "/etc/kiln/tls/privkey.pem"
 services:
   kiln:
     image: ghcr.io/babywbx/kiln:core
+    init: true
     ports:
       - "8080:8080"
       - "8443:8443"
 ```
 
-镜像自带的 Core 与 Full 健康检查会先探测 HTTPS，再回退到 HTTP。手动使用 `kiln -healthcheck` 时会校验证书；分离模式下可直接探测 `http://127.0.0.1:8080/healthz`，不依赖 TLS 证书。
+Core 与 Full 镜像使用 `kiln -healthcheck local` 探测 `127.0.0.1:8080/healthz`。探针接受自签名证书，先尝试 HTTPS，只有识别出明文 HTTP 响应才改用 HTTP。显式指定 HTTPS 地址时会校验证书。分离监听时可直接探测 `http://127.0.0.1:8080/healthz`。
 
 ## 排查
 

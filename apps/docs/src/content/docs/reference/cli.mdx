@@ -15,7 +15,7 @@ Kiln 以单个可执行文件运行，不依赖守护进程包装器或额外的
 | --- | --- | --- |
 | `-config <path>` | 空 | 配置文件路径，接受 `kiln.toml` 或 `kiln.jsonc` |
 | `-version` | `false` | 打印版本信息后退出 |
-| `-healthcheck <url>` | 空 | 请求指定的健康检查地址后退出 |
+| `-healthcheck <url>` 或 `-healthcheck local` | 空 | 探测指定地址或本机健康端点后退出 |
 | `-h`、`-help` | 无 | 打印用法后退出 |
 
 参数解析使用 Go 标准库的 flag 包，单横线与双横线等价，`-config path` 与 `-config=path` 也等价。
@@ -56,13 +56,16 @@ kiln version=1.1.1 commit=dev built_at=unknown variant=full
 
 ### `-healthcheck`
 
-以 3 秒超时向给定地址发起一次 GET 请求，响应状态码在 2xx 区间时退出码为 0，否则把错误或状态行写入标准错误并以 1 退出。它不读取配置文件，也不会启动服务。
+指定 URL 时，Kiln 发送 GET 请求，超时为 3 秒。收到 2xx 响应时退出码为 0，否则把错误或状态行写入标准错误并以 1 退出。健康检查不读取配置文件，也不会启动服务。
 
 ```bash
 kiln -healthcheck http://127.0.0.1:8080/healthz
+kiln -healthcheck local
 ```
 
-它会正常校验证书，没有跳过校验或自定义 CA 参数。Lite 镜像直接用这条命令探测 HTTP；Core 与 Full 则用 `wget` 先探测 HTTPS、失败后回退 HTTP。自动生成的自签名证书无法通过默认校验，因此手工 HTTPS 探测会失败。
+Lite 镜像使用第一条命令。显式指定 HTTPS 地址时，Kiln 会校验证书，默认不信任自动生成的自签名证书。
+
+Core 与 Full 镜像使用第二条命令。`local` 只访问 `127.0.0.1:8080/healthz`，不经过代理，也不跟随重定向。它跳过该回环地址的证书校验，先尝试 HTTPS，只有识别出明文 HTTP 响应才改用 HTTP。
 
 ## Windows 服务
 
