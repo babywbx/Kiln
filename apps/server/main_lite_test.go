@@ -126,7 +126,11 @@ func TestRunReturnsFailureWhenListenAddressIsUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	t.Cleanup(func() {
+		if err := listener.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	t.Setenv("KILN_PLAY_OPEN", "1")
 
 	directory := t.TempDir()
