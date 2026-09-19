@@ -833,7 +833,7 @@ func (c File) validate() error {
 			return fmt.Errorf("observe.otlp_endpoint invalid")
 		}
 	}
-	if _, err := time.LoadLocation(c.EPG.DefaultTimezone); err != nil {
+	if _, err := LoadLocation(c.EPG.DefaultTimezone); err != nil {
 		return fmt.Errorf("epg.default_timezone invalid: %w", err)
 	}
 	epgIDs := map[string]struct{}{}
@@ -852,7 +852,7 @@ func (c File) validate() error {
 			}
 		}
 		if source.Timezone != "" {
-			if _, err := time.LoadLocation(source.Timezone); err != nil {
+			if _, err := LoadLocation(source.Timezone); err != nil {
 				return fmt.Errorf("epg source %q timezone invalid: %w", source.ID, err)
 			}
 		}

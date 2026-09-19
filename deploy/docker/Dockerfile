@@ -37,6 +37,10 @@ RUN --mount=type=cache,target=/go/pkg/mod \
  && if [ -n "${GOARM64:-}" ]; then grep -Eq "build[[:space:]]+GOARM64=${GOARM64}$" /out/go-build-info; fi
 
 FROM build-base AS lite-build
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go run ./deploy/docker/zoneinfo < "$(go env GOROOT)/lib/time/zoneinfo.zip" > modules/config/zoneinfo.gz \
+ && go test -tags=lite,compacttz ./modules/config -run '^TestPackedLocations$'
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG VERSION=dev
@@ -45,14 +49,15 @@ ARG BUILT_AT=unknown
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     . ./deploy/docker/go-target-env.sh "$TARGETARCH" "$TARGETVARIANT" \
- && CGO_ENABLED=0 GOOS=linux go build -tags=lite -trimpath \
-      -ldflags="-s -w -buildid= \
+ && CGO_ENABLED=0 GOOS=linux go build -tags=lite,compacttz -trimpath \
+      -gcflags=all=-l -gcflags=github.com/babywbx/kiln/...= \
+      -ldflags="-s -w -buildid= -funcalign=4 \
         -X github.com/babywbx/kiln/modules/version.Version=${VERSION} \
         -X github.com/babywbx/kiln/modules/version.Commit=${COMMIT} \
         -X github.com/babywbx/kiln/modules/version.BuiltAt=${BUILT_AT}" \
       -o /out/kiln ./apps/server \
  && go version -m /out/kiln > /out/go-build-info \
- && grep -Eq "build[[:space:]]+-tags=lite$" /out/go-build-info \
+ && grep -Eq "build[[:space:]]+-tags=lite,compacttz$" /out/go-build-info \
  && grep -Eq "build[[:space:]]+GOARCH=${GOARCH}$" /out/go-build-info \
  && if [ -n "${GOARM:-}" ]; then grep -Eq "build[[:space:]]+GOARM=${GOARM}$" /out/go-build-info; fi \
  && if [ -n "${GOAMD64:-}" ]; then grep -Eq "build[[:space:]]+GOAMD64=${GOAMD64}$" /out/go-build-info; fi \
@@ -146,7 +151,7 @@ LABEL org.opencontainers.image.title="Kiln Full" \
 COPY --from=full-verify /verified /usr/local/share/kiln/build-verified
 USER kiln
 
-FROM ${ALPINE_IMAGE} AS lite-rootfs
+FROM --platform=$BUILDPLATFORM ${ALPINE_IMAGE} AS lite-rootfs
 RUN apk add --no-cache ca-certificates \
  && printf 'kiln:x:999:\n' > /etc/group \
  && printf 'kiln:x:999:999:Kiln:/var/lib/kiln:/sbin/nologin\n' > /etc/passwd \

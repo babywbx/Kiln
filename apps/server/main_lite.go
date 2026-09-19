@@ -14,7 +14,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	_ "time/tzdata"
 
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/filecache"
@@ -33,6 +32,11 @@ func run(args []string) int {
 }
 
 func runLiteServer(configPath string) int {
+	if name := strings.TrimPrefix(os.Getenv("TZ"), ":"); name != "" && !strings.HasPrefix(name, "/") {
+		if loc, err := config.LoadLocation(name); err == nil {
+			time.Local = loc
+		}
+	}
 	if os.Getenv("KILN_DEFAULT_PACKAGER_ENGINE") == "" {
 		_ = os.Setenv("KILN_DEFAULT_PACKAGER_ENGINE", config.EngineNative)
 	}

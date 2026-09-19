@@ -250,7 +250,7 @@ jobs:
           file: deploy/docker/Dockerfile
           target: lite
           platforms: linux/amd64
-          load: true
+          outputs: type=docker,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true
           tags: kiln:ci-lite-amd64
           build-args: |
             VERSION=ci
@@ -351,7 +351,7 @@ jobs:
           file: deploy/docker/Dockerfile
           target: lite
           platforms: linux/arm64
-          load: true
+          outputs: type=docker,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true
           tags: kiln:ci-lite-arm64
           build-args: |
             VERSION=ci

@@ -320,7 +320,7 @@ jobs:
           file: deploy/docker/Dockerfile
           target: lite
           platforms: linux/amd64,linux/arm64
-          push: true
+          outputs: type=registry,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true
           tags: ${{ steps.refs.outputs.lite }}
           build-args: |
             VERSION=${{ needs.guard.outputs.version }}

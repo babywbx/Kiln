@@ -163,7 +163,8 @@ docker-core:
 	docker buildx build --target core -f deploy/docker/Dockerfile $(BUILD_ARGS) -t $(CORE_IMAGE) --load .
 
 docker-lite:
-	docker buildx build --target lite -f deploy/docker/Dockerfile $(BUILD_ARGS) -t $(LITE_IMAGE) --load .
+	docker buildx build --target lite -f deploy/docker/Dockerfile $(BUILD_ARGS) -t $(LITE_IMAGE) \
+	  --output type=docker,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true .
 
 docker-images: docker-lite docker-core docker-full
 
