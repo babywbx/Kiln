@@ -110,6 +110,8 @@ func TestServiceGzipXMLReflectsRefreshAndSourceChanges(t *testing.T) {
 }
 
 func TestServiceInvalidatesGzipWhenSourceCommitsDuringRefresh(t *testing.T) {
+	t.Parallel()
+
 	guide := func(sourceID, title string) []byte {
 		return []byte(`<tv><channel id="` + sourceID + `"><display-name>` + title + `</display-name></channel></tv>`)
 	}
@@ -179,6 +181,8 @@ func TestServiceInvalidatesGzipWhenSourceCommitsDuringRefresh(t *testing.T) {
 }
 
 func TestServiceReportsReadErrorsOutsideStoreLock(t *testing.T) {
+	t.Parallel()
+
 	store := newTestStore(t)
 	callbackDone := make(chan struct{})
 	var service *epg.Service
@@ -253,47 +257,66 @@ func TestServiceGzipXMLReturnsIndependentPayloads(t *testing.T) {
 	}
 }
 
-func TestServiceGzipXMLCacheSurvivesNotModifiedRefresh(t *testing.T) {
+func TestServiceGzipXMLCacheSurvivesUnchangedRefresh(t *testing.T) {
+	raw := []byte(`<tv><channel id="one"><display-name>One</display-name></channel></tv>`)
 	metadata := epg.CacheMetadata{ETag: `"guide-v1"`}
-	var calls int
-	service := epg.NewService(epg.ServiceConfig{
-		Sources: []epg.Source{{ID: "source", Timezone: "Asia/Hong_Kong"}},
-	}, sourceFetcherFunc(func(context.Context, epg.Source, epg.CacheMetadata) (epg.FetchResult, error) {
-		calls++
-		if calls == 1 {
-			return epg.FetchResult{
-				Data:     []byte(`<tv><channel id="one"><display-name>One</display-name></channel></tv>`),
-				Metadata: metadata,
-			}, nil
-		}
-		return epg.FetchResult{NotModified: true, Metadata: metadata}, nil
-	}), newTestStore(t))
-	channels := []epg.ChannelRef{{ID: "kiln-one", EPGID: "one"}}
+	for _, tc := range []struct {
+		name  string
+		first epg.FetchResult
+		next  epg.FetchResult
+	}{
+		{
+			name:  "not modified",
+			first: epg.FetchResult{Data: raw, Metadata: metadata},
+			next:  epg.FetchResult{NotModified: true, Metadata: metadata},
+		},
+		{
+			name:  "identical body",
+			first: epg.FetchResult{Data: raw},
+			next:  epg.FetchResult{Data: raw},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			service := epg.NewService(epg.ServiceConfig{
+				Sources: []epg.Source{{ID: "source", Timezone: "Asia/Hong_Kong"}},
+			}, sourceFetcherFunc(func(context.Context, epg.Source, epg.CacheMetadata) (epg.FetchResult, error) {
+				calls++
+				if calls == 1 {
+					return tc.first, nil
+				}
+				return tc.next, nil
+			}), newTestStore(t))
+			channels := []epg.ChannelRef{{ID: "kiln-one", EPGID: "one"}}
 
-	if err := service.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	first := mustGzipEPG(t, service, channels)
-	refreshAllocations := testing.AllocsPerRun(5, func() {
-		if err := service.Refresh(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	})
-	_ = mustGzipEPG(t, service, channels)
-	refreshAndGzipAllocations := testing.AllocsPerRun(5, func() {
-		if err := service.Refresh(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if got := mustGzipEPG(t, service, channels); !bytes.Equal(got, first) {
-			t.Fatal("not-modified refresh changed gzip XML")
-		}
-	})
-	if added := refreshAndGzipAllocations - refreshAllocations; added > 2 {
-		t.Fatalf("GzipXML added %.0f allocations after not-modified refresh, want at most 2", added)
+			if err := service.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			first := mustGzipEPG(t, service, channels)
+			refreshAllocations := testing.AllocsPerRun(5, func() {
+				if err := service.Refresh(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			})
+			_ = mustGzipEPG(t, service, channels)
+			refreshAndGzipAllocations := testing.AllocsPerRun(5, func() {
+				if err := service.Refresh(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if got := mustGzipEPG(t, service, channels); !bytes.Equal(got, first) {
+					t.Fatalf("%s refresh changed gzip XML", tc.name)
+				}
+			})
+			if added := refreshAndGzipAllocations - refreshAllocations; added > 2 {
+				t.Fatalf("GzipXML added %.0f allocations after %s refresh, want at most 2", added, tc.name)
+			}
+		})
 	}
 }
 
 func TestServiceNotModifiedRefreshReparsesChangedTimezone(t *testing.T) {
+	t.Parallel()
+
 	raw := []byte(`<tv><channel id="one"><display-name>One</display-name></channel>` +
 		`<programme channel="one" start="20260713080000"><title>Morning</title></programme></tv>`)
 	var calls int
@@ -355,38 +378,6 @@ func TestServiceUnchangedRefreshReusesPublishedDocument(t *testing.T) {
 				t.Fatalf("unchanged refresh allocations = %.0f, want at most 64", allocations)
 			}
 		})
-	}
-}
-
-func TestServiceGzipXMLCacheSurvivesIdenticalRefresh(t *testing.T) {
-	raw := []byte(`<tv><channel id="one"><display-name>One</display-name></channel></tv>`)
-	service := epg.NewService(epg.ServiceConfig{
-		Sources: []epg.Source{{ID: "source", Timezone: "Asia/Hong_Kong"}},
-	}, sourceFetcherFunc(func(context.Context, epg.Source, epg.CacheMetadata) (epg.FetchResult, error) {
-		return epg.FetchResult{Data: raw}, nil
-	}), nil)
-	channels := []epg.ChannelRef{{ID: "kiln-one", EPGID: "one"}}
-
-	if err := service.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	first := mustGzipEPG(t, service, channels)
-	refreshAllocations := testing.AllocsPerRun(5, func() {
-		if err := service.Refresh(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	})
-	_ = mustGzipEPG(t, service, channels)
-	refreshAndGzipAllocations := testing.AllocsPerRun(5, func() {
-		if err := service.Refresh(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		if got := mustGzipEPG(t, service, channels); !bytes.Equal(got, first) {
-			t.Fatal("identical refresh changed gzip XML")
-		}
-	})
-	if added := refreshAndGzipAllocations - refreshAllocations; added > 2 {
-		t.Fatalf("GzipXML added %.0f allocations after identical refresh, want at most 2", added)
 	}
 }
 
@@ -468,6 +459,8 @@ func TestServiceNotModifiedKeepsPublishedDocumentAndRefreshesValidators(t *testi
 }
 
 func TestServiceDoesNotPromoteValidatorsFromRejectedBody(t *testing.T) {
+	t.Parallel()
+
 	var calls int
 	var validatorAfterFailure string
 	service := epg.NewService(epg.ServiceConfig{
@@ -686,7 +679,7 @@ func TestServiceRefreshHonorsMaxRefreshConcurrency(t *testing.T) {
 	select {
 	case id := <-started:
 		t.Fatalf("source %q started above the configured concurrency limit", id)
-	case <-time.After(25 * time.Millisecond):
+	case <-time.After(10 * time.Millisecond):
 	}
 
 	release <- struct{}{}

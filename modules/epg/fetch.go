@@ -10,10 +10,33 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
 const DefaultMaxSourceBytes int64 = 64 << 20
+
+const fetchReaderBufferBytes = 32 * 1024
+
+var gzipReaderPool sync.Pool
+
+type pooledGzipReader struct {
+	reader *gzip.Reader
+}
+
+func (p *pooledGzipReader) Read(buf []byte) (int, error) {
+	return p.reader.Read(buf)
+}
+
+func (p *pooledGzipReader) Close() error {
+	if p.reader == nil {
+		return nil
+	}
+	err := p.reader.Close()
+	gzipReaderPool.Put(p.reader)
+	p.reader = nil
+	return err
+}
 
 var defaultFetchClient = &http.Client{Timeout: 30 * time.Second}
 
@@ -140,7 +163,7 @@ func (f *Fetcher) Fetch(ctx context.Context, source Source, previous CacheMetada
 		return FetchResult{}, &HTTPStatusError{SourceID: source.ID, Status: response.Status, Code: response.StatusCode}
 	}
 
-	reader := bufio.NewReader(response.Body)
+	reader := bufio.NewReaderSize(response.Body, fetchReaderBufferBytes)
 	var peekTimer *time.Timer
 	if timeout > 0 {
 		peekTimer = time.AfterFunc(timeout, cancel)
@@ -167,7 +190,17 @@ func (f *Fetcher) Fetch(ctx context.Context, source Source, previous CacheMetada
 		if timeout > 0 {
 			gzipTimer = time.AfterFunc(timeout, cancel)
 		}
-		compressed, err := gzip.NewReader(reader)
+		var compressed *gzip.Reader
+		if cached := gzipReaderPool.Get(); cached != nil {
+			compressed = cached.(*gzip.Reader)
+			err = compressed.Reset(reader)
+			if err != nil {
+				gzipReaderPool.Put(compressed)
+				compressed = nil
+			}
+		} else {
+			compressed, err = gzip.NewReader(reader)
+		}
 		if gzipTimer != nil {
 			gzipTimer.Stop()
 		}
@@ -175,8 +208,9 @@ func (f *Fetcher) Fetch(ctx context.Context, source Source, previous CacheMetada
 			closeBody()
 			return FetchResult{}, fmt.Errorf("fetch EPG source %q: open gzip: %w", source.ID, err)
 		}
-		body.reader = compressed
-		body.closers = append([]io.Closer{compressed}, body.closers...)
+		pooled := &pooledGzipReader{reader: compressed}
+		body.reader = pooled
+		body.closers = append([]io.Closer{pooled}, body.closers...)
 	}
 	metadata := metadataFromResponse(response)
 	metadata.FetchedAt = time.Now().UTC()
@@ -192,19 +226,23 @@ type sourceBody struct {
 	err         error
 	cancel      context.CancelFunc
 	readTimeout time.Duration
+	timer       *time.Timer
 }
 
 func (b *sourceBody) Read(p []byte) (int, error) {
 	if b.err != nil {
 		return 0, b.err
 	}
-	var timer *time.Timer
 	if b.readTimeout > 0 {
-		timer = time.AfterFunc(b.readTimeout, b.cancel)
+		if b.timer == nil {
+			b.timer = time.AfterFunc(b.readTimeout, b.cancel)
+		} else {
+			b.timer.Reset(b.readTimeout)
+		}
 	}
 	count, err := b.reader.Read(p)
-	if timer != nil {
-		timer.Stop()
+	if b.timer != nil {
+		b.timer.Stop()
 	}
 	b.read += int64(count)
 	if b.read > b.limit {
@@ -219,6 +257,10 @@ func (b *sourceBody) Read(p []byte) (int, error) {
 }
 
 func (b *sourceBody) Close() error {
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
 	var closeErr error
 	for _, closer := range b.closers {
 		if err := closer.Close(); err != nil && closeErr == nil {

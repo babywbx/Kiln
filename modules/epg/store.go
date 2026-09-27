@@ -1,6 +1,7 @@
 package epg
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -22,9 +23,12 @@ const ingestVersion = "1"
 const storeFileName = "epg.db"
 
 type Store struct {
-	sql  *sql.DB
-	path string
-	mu   sync.RWMutex
+	sql                *sql.DB
+	path               string
+	mu                 sync.RWMutex
+	stmtChannelByID    *sql.Stmt
+	stmtChannelsByName *sql.Stmt
+	stmtProgrammes     *sql.Stmt
 }
 
 type SourceState struct {
@@ -66,7 +70,7 @@ func NewDiskStore(directory string) (*Store, error) {
 	if err := restrictStoreSidecars(path); err != nil {
 		return nil, err
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-2000)"
 	store, err := openStore(dsn, path)
 	if err != nil {
 		return nil, err
@@ -93,7 +97,30 @@ func openStore(dsn, path string) (*Store, error) {
 		_ = sqlDB.Close()
 		return nil, err
 	}
+	if err := store.prepareReadStatements(); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
 	return store, nil
+}
+
+func (s *Store) prepareReadStatements() error {
+	var err error
+	s.stmtChannelByID, err = s.sql.Prepare(`SELECT names_json, icons_json, urls_json FROM epg_channels
+	  WHERE source_id = ? AND channel_id = ?`)
+	if err != nil {
+		return err
+	}
+	s.stmtChannelsByName, err = s.sql.Prepare(`SELECT n.channel_id, c.names_json, c.icons_json, c.urls_json
+	  FROM epg_channel_names n JOIN epg_channels c
+	  ON c.source_id = n.source_id AND c.channel_id = n.channel_id
+	  WHERE n.source_id = ? AND n.normalized = ? ORDER BY n.rowid`)
+	if err != nil {
+		return err
+	}
+	s.stmtProgrammes, err = s.sql.Prepare(`SELECT start_raw, stop_raw, pdc_raw, vps_raw, showview, videoplus, clumpidx, body
+	  FROM epg_programmes WHERE source_id = ? AND channel_id = ? ORDER BY start_at, rowid`)
+	return err
 }
 
 func restrictStoreSidecars(path string) error {
@@ -108,6 +135,11 @@ func restrictStoreSidecars(path string) error {
 func (s *Store) Close() error {
 	if s == nil || s.sql == nil {
 		return nil
+	}
+	for _, stmt := range []*sql.Stmt{s.stmtChannelByID, s.stmtChannelsByName, s.stmtProgrammes} {
+		if stmt != nil {
+			_ = stmt.Close()
+		}
 	}
 	return s.sql.Close()
 }
@@ -260,16 +292,43 @@ func (s *Store) retain(sourceIDs []string) error {
 	return nil
 }
 
+const (
+	ingestProgrammeBatchSize = 64
+	ingestProgrammeCols      = 11
+	insertProgrammesPrefix   = `INSERT INTO epg_programmes(source_id, channel_id, start_at, start_raw, stop_raw, pdc_raw, vps_raw, showview, videoplus, clumpidx, body) VALUES`
+)
+
+var batchInsertProgrammesSQL string
+
+func init() {
+	var b strings.Builder
+	b.Grow(len(insertProgrammesPrefix) + ingestProgrammeBatchSize*24)
+	b.WriteString(insertProgrammesPrefix)
+	for idx := range ingestProgrammeBatchSize {
+		if idx > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?,?,?,?,?,?,?,?,?,?,?)")
+	}
+	batchInsertProgrammesSQL = b.String()
+}
+
+func insertProgrammesSQLForCount(count int) string {
+	return batchInsertProgrammesSQL[:len(insertProgrammesPrefix)+23+(count-1)*24]
+}
+
 type ingest struct {
-	store          *Store
-	tx             *sql.Tx
-	sourceID       string
-	channels       *sql.Stmt
-	names          *sql.Stmt
-	programmes     *sql.Stmt
-	channelCount   int
-	programmeCount int
-	done           bool
+	store           *Store
+	tx              *sql.Tx
+	sourceID        string
+	channels        *sql.Stmt
+	names           *sql.Stmt
+	batchProgrammes *sql.Stmt
+	batchArgs       [ingestProgrammeBatchSize * ingestProgrammeCols]any
+	batchCount      int
+	channelCount    int
+	programmeCount  int
+	done            bool
 }
 
 func (s *Store) beginIngest(sourceID string) (*ingest, error) {
@@ -296,43 +355,46 @@ func (s *Store) beginIngest(sourceID string) (*ingest, error) {
 		item.close()
 		return nil, fmt.Errorf("ingest EPG source %q: %w", sourceID, err)
 	}
-	item.programmes, err = tx.Prepare(`INSERT INTO epg_programmes(source_id, channel_id, start_at, start_raw,
-	  stop_raw, pdc_raw, vps_raw, showview, videoplus, clumpidx, body) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		item.close()
-		return nil, fmt.Errorf("ingest EPG source %q: %w", sourceID, err)
-	}
 	return item, nil
 }
 
 func (i *ingest) addChannel(channel Channel) error {
-	names, err := json.Marshal(channel.DisplayNames)
+	names, err := marshalTextsJSON(channel.DisplayNames)
 	if err != nil {
 		return err
 	}
-	icons, err := json.Marshal(channel.Icons)
+	icons, err := marshalIconsJSON(channel.Icons)
 	if err != nil {
 		return err
 	}
-	urls, err := json.Marshal(channel.URLs)
+	urls, err := marshalStringsJSON(channel.URLs)
 	if err != nil {
 		return err
 	}
-	if _, err := i.channels.Exec(i.sourceID, channel.ID, string(names), string(icons), string(urls)); err != nil {
+	if _, err := i.channels.Exec(i.sourceID, channel.ID, names, icons, urls); err != nil {
 		return err
 	}
-	seen := make(map[string]struct{}, len(channel.DisplayNames))
-	for _, name := range channel.DisplayNames {
-		normalized := NormalizeName(name.Value)
-		if normalized == "" {
-			continue
+	if len(channel.DisplayNames) == 1 {
+		normalized := NormalizeName(channel.DisplayNames[0].Value)
+		if normalized != "" {
+			if _, err := i.names.Exec(i.sourceID, channel.ID, normalized); err != nil {
+				return err
+			}
 		}
-		if _, ok := seen[normalized]; ok {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		if _, err := i.names.Exec(i.sourceID, channel.ID, normalized); err != nil {
-			return err
+	} else if len(channel.DisplayNames) > 1 {
+		seen := make(map[string]struct{}, len(channel.DisplayNames))
+		for _, name := range channel.DisplayNames {
+			normalized := NormalizeName(name.Value)
+			if normalized == "" {
+				continue
+			}
+			if _, ok := seen[normalized]; ok {
+				continue
+			}
+			seen[normalized] = struct{}{}
+			if _, err := i.names.Exec(i.sourceID, channel.ID, normalized); err != nil {
+				return err
+			}
 		}
 	}
 	i.channelCount++
@@ -340,18 +402,54 @@ func (i *ingest) addChannel(channel Channel) error {
 }
 
 func (i *ingest) addProgramme(programme Programme) error {
-	_, err := i.programmes.Exec(i.sourceID, programme.Channel, programme.Start.Time.Unix(),
-		programme.Start.Raw, optionalRaw(programme.Stop), optionalRaw(programme.PDCStart),
-		optionalRaw(programme.VPSStart), programme.ShowView, programme.VideoPlus,
-		programme.ClumpIndex, programme.InnerXML)
-	if err != nil {
-		return err
-	}
+	base := i.batchCount * ingestProgrammeCols
+	i.batchArgs[base+0] = i.sourceID
+	i.batchArgs[base+1] = programme.Channel
+	i.batchArgs[base+2] = programme.Start.Time.Unix()
+	i.batchArgs[base+3] = programme.Start.Raw
+	i.batchArgs[base+4] = optionalRaw(programme.Stop)
+	i.batchArgs[base+5] = optionalRaw(programme.PDCStart)
+	i.batchArgs[base+6] = optionalRaw(programme.VPSStart)
+	i.batchArgs[base+7] = programme.ShowView
+	i.batchArgs[base+8] = programme.VideoPlus
+	i.batchArgs[base+9] = programme.ClumpIndex
+	i.batchArgs[base+10] = programme.InnerXML
+	i.batchCount++
 	i.programmeCount++
+	if i.batchCount == ingestProgrammeBatchSize {
+		return i.flushFullProgrammeBatch()
+	}
 	return nil
 }
 
+func (i *ingest) flushFullProgrammeBatch() error {
+	if i.batchProgrammes == nil {
+		var err error
+		i.batchProgrammes, err = i.tx.Prepare(batchInsertProgrammesSQL)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := i.batchProgrammes.Exec(i.batchArgs[:]...)
+	i.batchCount = 0
+	return err
+}
+
+func (i *ingest) flushRemainingProgrammes() error {
+	if i.batchCount == 0 {
+		return nil
+	}
+	count := i.batchCount
+	i.batchCount = 0
+	_, err := i.tx.Exec(insertProgrammesSQLForCount(count), i.batchArgs[:count*ingestProgrammeCols]...)
+	return err
+}
+
 func (i *ingest) commit(digest string, metadata CacheMetadata, updatedAt time.Time) (SourceState, error) {
+	if err := i.flushRemainingProgrammes(); err != nil {
+		i.close()
+		return SourceState{}, fmt.Errorf("ingest EPG source %q: %w", i.sourceID, err)
+	}
 	_, err := i.tx.Exec(`INSERT INTO epg_sources(source_id, digest, etag, last_modified, content_type,
 	  cache_control, fetched_at, updated_at, channel_count, programme_count)
 	  VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_id) DO UPDATE SET
@@ -386,16 +484,15 @@ func (i *ingest) close() {
 	i.done = true
 	i.closeStatements()
 	_ = i.tx.Rollback()
-	i.store.checkpoint()
 }
 
 func (i *ingest) closeStatements() {
-	for _, statement := range []*sql.Stmt{i.channels, i.names, i.programmes} {
+	for _, statement := range []*sql.Stmt{i.channels, i.names, i.batchProgrammes} {
 		if statement != nil {
 			_ = statement.Close()
 		}
 	}
-	i.channels, i.names, i.programmes = nil, nil, nil
+	i.channels, i.names, i.batchProgrammes = nil, nil, nil
 }
 
 func (s *Store) checkpoint() {
@@ -408,8 +505,7 @@ func (s *Store) checkpoint() {
 }
 
 func (s *Store) channelByID(sourceID, channelID string) (storedChannel, bool, error) {
-	row := s.sql.QueryRow(`SELECT names_json, icons_json, urls_json FROM epg_channels
-	  WHERE source_id = ? AND channel_id = ?`, sourceID, channelID)
+	row := s.stmtChannelByID.QueryRow(sourceID, channelID)
 	channel := storedChannel{SourceID: sourceID, ChannelID: channelID}
 	var names, icons, urls string
 	if err := row.Scan(&names, &icons, &urls); err != nil {
@@ -425,10 +521,7 @@ func (s *Store) channelByID(sourceID, channelID string) (storedChannel, bool, er
 }
 
 func (s *Store) channelsByName(sourceID, normalized string) ([]storedChannel, error) {
-	rows, err := s.sql.Query(`SELECT n.channel_id, c.names_json, c.icons_json, c.urls_json
-	  FROM epg_channel_names n JOIN epg_channels c
-	  ON c.source_id = n.source_id AND c.channel_id = n.channel_id
-	  WHERE n.source_id = ? AND n.normalized = ? ORDER BY n.rowid`, sourceID, normalized)
+	rows, err := s.stmtChannelsByName.Query(sourceID, normalized)
 	if err != nil {
 		return nil, fmt.Errorf("match EPG channel name %q: %w", normalized, err)
 	}
@@ -451,57 +544,271 @@ func (s *Store) channelsByName(sourceID, normalized string) ([]storedChannel, er
 	return channels, nil
 }
 
+func isSafeSimpleJSONString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func marshalTextsJSON(values []Text) (string, error) {
+	if len(values) == 0 {
+		return "[]", nil
+	}
+	if len(values) == 1 && isSafeSimpleJSONString(values[0].Lang) && isSafeSimpleJSONString(values[0].Value) {
+		if values[0].Lang == "" {
+			return `[{"value":"` + values[0].Value + `"}]`, nil
+		}
+		return `[{"lang":"` + values[0].Lang + `","value":"` + values[0].Value + `"}]`, nil
+	}
+	raw, err := json.Marshal(values)
+	return string(raw), err
+}
+
+func marshalIconsJSON(values []Icon) (string, error) {
+	if len(values) == 0 {
+		return "[]", nil
+	}
+	if len(values) == 1 && values[0].Width == "" && values[0].Height == "" && isSafeSimpleJSONString(values[0].Src) {
+		return `[{"src":"` + values[0].Src + `"}]`, nil
+	}
+	raw, err := json.Marshal(values)
+	return string(raw), err
+}
+
+func marshalStringsJSON(values []string) (string, error) {
+	if len(values) == 0 {
+		return "[]", nil
+	}
+	if len(values) == 1 && isSafeSimpleJSONString(values[0]) {
+		return `["` + values[0] + `"]`, nil
+	}
+	raw, err := json.Marshal(values)
+	return string(raw), err
+}
+
 func decodeChannelPayload(channel *storedChannel, names, icons, urls string) error {
-	if err := json.Unmarshal([]byte(names), &channel.DisplayNames); err != nil {
-		return fmt.Errorf("decode EPG channel %q names: %w", channel.ChannelID, err)
+	if !fastDecodeTexts(names, &channel.DisplayNames) {
+		if err := json.Unmarshal([]byte(names), &channel.DisplayNames); err != nil {
+			return fmt.Errorf("decode EPG channel %q names: %w", channel.ChannelID, err)
+		}
 	}
-	if err := json.Unmarshal([]byte(icons), &channel.Icons); err != nil {
-		return fmt.Errorf("decode EPG channel %q icons: %w", channel.ChannelID, err)
+	if !fastDecodeIcons(icons, &channel.Icons) {
+		if err := json.Unmarshal([]byte(icons), &channel.Icons); err != nil {
+			return fmt.Errorf("decode EPG channel %q icons: %w", channel.ChannelID, err)
+		}
 	}
-	if err := json.Unmarshal([]byte(urls), &channel.URLs); err != nil {
-		return fmt.Errorf("decode EPG channel %q urls: %w", channel.ChannelID, err)
+	if !fastDecodeStrings(urls, &channel.URLs) {
+		if err := json.Unmarshal([]byte(urls), &channel.URLs); err != nil {
+			return fmt.Errorf("decode EPG channel %q urls: %w", channel.ChannelID, err)
+		}
 	}
 	return nil
 }
 
-func (s *Store) programmes(sourceID, channelID, sourceTimezone string) ([]Programme, error) {
+func fastDecodeTexts(s string, dst *[]Text) bool {
+	if s == "" || s == "[]" || s == "null" {
+		*dst = nil
+		return true
+	}
+	if strings.IndexByte(s, '\\') >= 0 {
+		return false
+	}
+	if strings.HasPrefix(s, `[{"value":"`) && strings.HasSuffix(s, `"}]`) {
+		val := s[len(`[{"value":"`) : len(s)-len(`"}]`)]
+		if strings.IndexByte(val, '"') < 0 {
+			*dst = []Text{{Value: val}}
+			return true
+		}
+	}
+	if strings.HasPrefix(s, `[{"lang":"`) && strings.HasSuffix(s, `"}]`) {
+		inner := s[len(`[{"lang":"`) : len(s)-len(`"}]`)]
+		const sep = `","value":"`
+		if cut := strings.Index(inner, sep); cut >= 0 {
+			lang := inner[:cut]
+			val := inner[cut+len(sep):]
+			if strings.IndexByte(lang, '"') < 0 && strings.IndexByte(val, '"') < 0 {
+				*dst = []Text{{Lang: lang, Value: val}}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fastDecodeIcons(s string, dst *[]Icon) bool {
+	if s == "" || s == "[]" || s == "null" {
+		*dst = nil
+		return true
+	}
+	if strings.IndexByte(s, '\\') >= 0 {
+		return false
+	}
+	if strings.HasPrefix(s, `[{"src":"`) && strings.HasSuffix(s, `"}]`) {
+		src := s[len(`[{"src":"`) : len(s)-len(`"}]`)]
+		if strings.IndexByte(src, '"') < 0 {
+			*dst = []Icon{{Src: src}}
+			return true
+		}
+	}
+	return false
+}
+
+func fastDecodeStrings(s string, dst *[]string) bool {
+	if s == "" || s == "[]" || s == "null" {
+		*dst = nil
+		return true
+	}
+	if strings.IndexByte(s, '\\') >= 0 {
+		return false
+	}
+	if strings.HasPrefix(s, `["`) && strings.HasSuffix(s, `"]`) {
+		val := s[2 : len(s)-2]
+		if strings.IndexByte(val, '"') < 0 {
+			*dst = []string{val}
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) appendProgrammes(dst *[]Programme, arena *docArena, sourceID, kilnChannelID, channelID, sourceTimezone string) error {
 	location, err := loadSourceLocation(sourceTimezone)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	rows, err := s.sql.Query(`SELECT start_raw, stop_raw, pdc_raw, vps_raw, showview, videoplus, clumpidx, body
-	  FROM epg_programmes WHERE source_id = ? AND channel_id = ? ORDER BY start_at, rowid`, sourceID, channelID)
+	rows, err := s.stmtProgrammes.Query(sourceID, channelID)
 	if err != nil {
-		return nil, fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+		return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
 	}
 	defer func() { _ = rows.Close() }()
-	var programmes []Programme
+	out := *dst
 	for rows.Next() {
 		var startRaw, stopRaw, pdcRaw, vpsRaw string
-		programme := Programme{Channel: channelID}
+		programme := Programme{Channel: kilnChannelID}
 		if err := rows.Scan(&startRaw, &stopRaw, &pdcRaw, &vpsRaw, &programme.ShowView,
 			&programme.VideoPlus, &programme.ClumpIndex, &programme.InnerXML); err != nil {
-			return nil, fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+			return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
 		}
 		programme.Start, err = parseTimestamp(startRaw, location)
 		if err != nil {
-			return nil, fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+			return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
 		}
-		if programme.Stop, err = parseOptionalTimestamp(stopRaw, location); err != nil {
-			return nil, fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+		if stopRaw != "" {
+			ts, err := parseTimestamp(stopRaw, location)
+			if err != nil {
+				return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+			}
+			programme.Stop = arena.allocTimestamp(ts)
 		}
-		if programme.PDCStart, err = parseOptionalTimestamp(pdcRaw, location); err != nil {
-			return nil, fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+		if pdcRaw != "" {
+			ts, err := parseTimestamp(pdcRaw, location)
+			if err != nil {
+				return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+			}
+			programme.PDCStart = arena.allocTimestamp(ts)
 		}
-		if programme.VPSStart, err = parseOptionalTimestamp(vpsRaw, location); err != nil {
-			return nil, fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+		if vpsRaw != "" {
+			ts, err := parseTimestamp(vpsRaw, location)
+			if err != nil {
+				return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+			}
+			programme.VPSStart = arena.allocTimestamp(ts)
 		}
-		programmes = append(programmes, programme)
+		out = append(out, programme)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+		return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
 	}
-	return programmes, nil
+	*dst = out
+	return nil
+}
+
+func (s *Store) writeChannelProgrammesXML(dst *bytes.Buffer, sourceID, kilnChannelID, channelID, sourceTimezone string) error {
+	location, err := loadSourceLocation(sourceTimezone)
+	if err != nil {
+		return err
+	}
+	rows, err := s.stmtProgrammes.Query(sourceID, channelID)
+	if err != nil {
+		return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	escapeChanID := false
+	for i := 0; i < len(kilnChannelID); i++ {
+		if needsXMLEscape(kilnChannelID[i]) {
+			escapeChanID = true
+			break
+		}
+	}
+	var tsBuf [20]byte
+	for rows.Next() {
+		var startRaw, stopRaw, pdcRaw, vpsRaw, showView, videoPlus, clumpIdx, body string
+		if err := rows.Scan(&startRaw, &stopRaw, &pdcRaw, &vpsRaw, &showView, &videoPlus, &clumpIdx, &body); err != nil {
+			return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+		}
+		dst.WriteString("\n  <programme start=\"")
+		if err := writeStoredTimestamp(dst, &tsBuf, startRaw, location); err != nil {
+			return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+		}
+		dst.WriteByte('"')
+		if stopRaw != "" {
+			dst.WriteString(` stop="`)
+			if err := writeStoredTimestamp(dst, &tsBuf, stopRaw, location); err != nil {
+				return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+			}
+			dst.WriteByte('"')
+		}
+		if pdcRaw != "" {
+			dst.WriteString(` pdc-start="`)
+			if err := writeStoredTimestamp(dst, &tsBuf, pdcRaw, location); err != nil {
+				return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+			}
+			dst.WriteByte('"')
+		}
+		if vpsRaw != "" {
+			dst.WriteString(` vps-start="`)
+			if err := writeStoredTimestamp(dst, &tsBuf, vpsRaw, location); err != nil {
+				return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+			}
+			dst.WriteByte('"')
+		}
+		dst.WriteString(` channel="`)
+		if escapeChanID {
+			writeEscapedXML(dst, kilnChannelID)
+		} else {
+			dst.WriteString(kilnChannelID)
+		}
+		dst.WriteByte('"')
+		writeOptionalAttr(dst, ` showview="`, showView)
+		writeOptionalAttr(dst, ` videoplus="`, videoPlus)
+		writeOptionalAttr(dst, ` clumpidx="`, clumpIdx)
+		dst.WriteByte('>')
+		dst.WriteString(body)
+		dst.WriteString("</programme>")
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read EPG programmes for %q: %w", channelID, err)
+	}
+	return nil
+}
+
+func writeStoredTimestamp(dst *bytes.Buffer, tsBuf *[20]byte, raw string, location *time.Location) error {
+	if isCanonicalXMLTVTimestamp(raw) {
+		dst.WriteString(raw)
+		return nil
+	}
+	parsed, err := parseTimestamp(raw, location)
+	if err != nil {
+		return err
+	}
+	n := parsed.formatInto(tsBuf)
+	writeEscapedXMLBytes(dst, tsBuf[:n])
+	return nil
 }
 
 func optionalRaw(timestamp *Timestamp) string {

@@ -18,6 +18,19 @@ const DefaultRefreshInterval = 6 * time.Hour
 
 const maxGzipOutputCacheBytes = 8 << 20
 
+var (
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			return gzip.NewWriter(io.Discard)
+		},
+	}
+	xmlBufferPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+)
+
 type ServiceConfig struct {
 	Sources               []Source
 	DefaultTimezone       string
@@ -347,7 +360,7 @@ func (s *Service) ingestSource(source Source, known knownState, fetched FetchRes
 	if streaming {
 		reader = io.TeeReader(limited, hasher)
 	}
-	scanErr := Scan(reader, s.timezoneFor(source), Handler{
+	scanErr := scanIngest(reader, s.timezoneFor(source), Handler{
 		Channel:   item.addChannel,
 		Programme: item.addProgramme,
 	})
@@ -405,17 +418,6 @@ func decodeDigest(value string) ([sha256.Size]byte, bool) {
 func (s *Service) timezoneFor(source Source) string {
 	if source.Timezone != "" {
 		return source.Timezone
-	}
-	return s.config.DefaultTimezone
-}
-
-func (s *Service) timezoneForID(sourceID string) string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, source := range s.config.Sources {
-		if source.ID == sourceID {
-			return s.timezoneFor(source)
-		}
 	}
 	return s.config.DefaultTimezone
 }
@@ -478,9 +480,28 @@ func (s *Service) Matches(channels []ChannelRef) []MatchResult {
 	return results
 }
 
+func (s *Service) snapshotSourcesAndTimezones() ([]string, map[string]string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.config.Sources) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(s.config.Sources))
+	tzs := make(map[string]string, len(s.config.Sources))
+	for i, src := range s.config.Sources {
+		ids[i] = src.ID
+		tzs[src.ID] = s.timezoneFor(src)
+	}
+	return ids, tzs
+}
+
 func (s *Service) Document(channels []ChannelRef) *Document {
 	output := &Document{GeneratorInfoName: s.config.GeneratorInfoName}
 	if s.store == nil {
+		return output
+	}
+	sourceIDs, sourceTimezones := s.snapshotSourcesAndTimezones()
+	if len(sourceIDs) == 0 || len(channels) == 0 {
 		return output
 	}
 	s.store.mu.RLock()
@@ -491,6 +512,9 @@ func (s *Service) Document(channels []ChannelRef) *Document {
 			s.reportError(err)
 		}
 	}()
+	output.Channels = make([]Channel, 0, len(channels))
+	output.Programmes = make([]Programme, 0, len(channels)*64)
+	var arena docArena
 	seenKilnIDs := make(map[string]struct{}, len(channels))
 	for _, channel := range channels {
 		if channel.ID == "" {
@@ -499,17 +523,19 @@ func (s *Service) Document(channels []ChannelRef) *Document {
 		if _, exists := seenKilnIDs[channel.ID]; exists {
 			continue
 		}
-		match, matched, err := s.matchChannel(channel)
+		source, found, err := s.matchChannelSource(channel, sourceIDs)
 		if err != nil {
 			readErrors = append(readErrors, err)
 			continue
 		}
-		if match.Status != MatchMatched || len(matched) == 0 {
+		if !found {
 			continue
 		}
-		source := matched[0]
-		programmes, err := s.store.programmes(source.SourceID, source.ChannelID, s.timezoneForID(source.SourceID))
-		if err != nil {
+		tz := sourceTimezones[source.SourceID]
+		if tz == "" {
+			tz = s.config.DefaultTimezone
+		}
+		if err := s.store.appendProgrammes(&output.Programmes, &arena, source.SourceID, channel.ID, source.ChannelID, tz); err != nil {
 			readErrors = append(readErrors, err)
 			continue
 		}
@@ -518,16 +544,91 @@ func (s *Service) Document(channels []ChannelRef) *Document {
 			ID: channel.ID, DisplayNames: source.DisplayNames,
 			URLs: source.URLs, Icons: outputIcons(channel, source),
 		})
-		for _, programme := range programmes {
-			programme.Channel = channel.ID
-			output.Programmes = append(output.Programmes, programme)
-		}
 	}
 	return output
 }
 
+func getPooledXMLBuffer() *bytes.Buffer {
+	buf := xmlBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func putPooledXMLBuffer(buf *bytes.Buffer) {
+	if buf.Cap() <= 4<<20 {
+		buf.Reset()
+		xmlBufferPool.Put(buf)
+	}
+}
+
+func (s *Service) streamChannelsAndProgrammesXML(channels []ChannelRef, chanBuf, progBuf *bytes.Buffer) bool {
+	if s.store == nil || len(channels) == 0 {
+		return false
+	}
+	sourceIDs, sourceTimezones := s.snapshotSourcesAndTimezones()
+	if len(sourceIDs) == 0 {
+		return false
+	}
+	s.store.mu.RLock()
+	var readErrors []error
+	defer func() {
+		s.store.mu.RUnlock()
+		for _, err := range readErrors {
+			s.reportError(err)
+		}
+	}()
+	hasChildren := false
+	seenKilnIDs := make(map[string]struct{}, len(channels))
+	for _, channel := range channels {
+		if channel.ID == "" {
+			continue
+		}
+		if _, exists := seenKilnIDs[channel.ID]; exists {
+			continue
+		}
+		source, found, err := s.matchChannelSource(channel, sourceIDs)
+		if err != nil {
+			readErrors = append(readErrors, err)
+			continue
+		}
+		if !found {
+			continue
+		}
+		tz := sourceTimezones[source.SourceID]
+		if tz == "" {
+			tz = s.config.DefaultTimezone
+		}
+		progSnap := progBuf.Len()
+		if err := s.store.writeChannelProgrammesXML(progBuf, source.SourceID, channel.ID, source.ChannelID, tz); err != nil {
+			progBuf.Truncate(progSnap)
+			readErrors = append(readErrors, err)
+			continue
+		}
+		seenKilnIDs[channel.ID] = struct{}{}
+		writeChannelXML(chanBuf, Channel{
+			ID: channel.ID, DisplayNames: source.DisplayNames,
+			URLs: source.URLs, Icons: outputIcons(channel, source),
+		})
+		hasChildren = true
+	}
+	return hasChildren
+}
+
 func (s *Service) XML(channels []ChannelRef) ([]byte, error) {
-	return Marshal(s.Document(channels))
+	chanBuf := getPooledXMLBuffer()
+	defer putPooledXMLBuffer(chanBuf)
+	progBuf := getPooledXMLBuffer()
+	defer putPooledXMLBuffer(progBuf)
+
+	hasChildren := s.streamChannelsAndProgrammesXML(channels, chanBuf, progBuf)
+	docHeader := Document{GeneratorInfoName: s.config.GeneratorInfoName}
+	var out bytes.Buffer
+	out.Grow(96 + len(docHeader.GeneratorInfoName) + chanBuf.Len() + progBuf.Len())
+	writeDocumentOpen(&out, &docHeader)
+	out.Write(chanBuf.Bytes())
+	out.Write(progBuf.Bytes())
+	writeDocumentClose(&out, hasChildren)
+	return out.Bytes(), nil
 }
 
 func (s *Service) GzipXML(channels []ChannelRef) ([]byte, error) {
@@ -542,13 +643,42 @@ func (s *Service) GzipXML(channels []ChannelRef) ([]byte, error) {
 		return cachedPayload, nil
 	}
 
-	payload, err := s.XML(channels)
-	if err != nil {
-		return nil, err
-	}
+	chanBuf := getPooledXMLBuffer()
+	defer putPooledXMLBuffer(chanBuf)
+	progBuf := getPooledXMLBuffer()
+	defer putPooledXMLBuffer(progBuf)
+	hasChildren := s.streamChannelsAndProgrammesXML(channels, chanBuf, progBuf)
+
+	var headerBuf bytes.Buffer
+	headerBuf.Grow(96 + len(s.config.GeneratorInfoName))
+	docHeader := Document{GeneratorInfoName: s.config.GeneratorInfoName}
+	writeDocumentOpen(&headerBuf, &docHeader)
+
 	var compressed bytes.Buffer
-	writer := gzip.NewWriter(&compressed)
-	if _, err := writer.Write(payload); err != nil {
+	compressed.Grow(max((chanBuf.Len()+progBuf.Len())/6, 128))
+	writer := gzipWriterPool.Get().(*gzip.Writer)
+	writer.Reset(&compressed)
+	defer func() {
+		writer.Reset(io.Discard)
+		gzipWriterPool.Put(writer)
+	}()
+
+	if _, err := writer.Write(headerBuf.Bytes()); err != nil {
+		return nil, fmt.Errorf("compress XMLTV: %w", err)
+	}
+	if chanBuf.Len() > 0 {
+		if _, err := writer.Write(chanBuf.Bytes()); err != nil {
+			return nil, fmt.Errorf("compress XMLTV: %w", err)
+		}
+	}
+	if progBuf.Len() > 0 {
+		if _, err := writer.Write(progBuf.Bytes()); err != nil {
+			return nil, fmt.Errorf("compress XMLTV: %w", err)
+		}
+	}
+	var closeBuf bytes.Buffer
+	writeDocumentClose(&closeBuf, hasChildren)
+	if _, err := writer.Write(closeBuf.Bytes()); err != nil {
 		return nil, fmt.Errorf("compress XMLTV: %w", err)
 	}
 	if err := writer.Close(); err != nil {
@@ -608,8 +738,8 @@ func outputIcons(channel ChannelRef, source storedChannel) []Icon {
 	if name == "" && len(source.DisplayNames) > 0 {
 		name = source.DisplayNames[0].Value
 	}
-	if candidates := LogoCandidates(name); len(candidates) > 0 {
-		return []Icon{{Src: candidates[0].URL}}
+	if logoURL, ok := firstLogoCandidateURL(name); ok {
+		return []Icon{{Src: logoURL}}
 	}
 	icons := make([]Icon, 0, len(source.Icons))
 	for _, icon := range source.Icons {

@@ -37,17 +37,85 @@ type MatchResult struct {
 	Logos      []LogoCandidate  `json:"logo_candidates,omitempty"`
 }
 
-var knownBroadcastNameFold = map[rune]rune{
-	'綫': '线', '線': '线', '臺': '台', '檯': '台',
-	'無': '无', '聞': '闻', '視': '视', '頻': '频',
-	'華': '华', '衛': '卫', '國': '国', '廣': '广',
-	'東': '东', '鳳': '凤', '灣': '湾', '財': '财',
-	'經': '经', '濟': '济', '體': '体', '綜': '综',
-	'藝': '艺', '兒': '儿', '樂': '乐', '電': '电',
-	'劇': '剧', '場': '场', '資': '资', '訊': '讯',
-	'粵': '粤', '麗': '丽', '門': '门', '亞': '亚',
-	'歐': '欧', '動': '动', '畫': '画', '戲': '戏',
-	'寶': '宝', '島': '岛', '馬': '马',
+func foldBroadcastRune(r rune) rune {
+	switch r {
+	case '綫', '線':
+		return '线'
+	case '臺', '檯':
+		return '台'
+	case '無':
+		return '无'
+	case '聞':
+		return '闻'
+	case '視':
+		return '视'
+	case '頻':
+		return '频'
+	case '華':
+		return '华'
+	case '衛':
+		return '卫'
+	case '國':
+		return '国'
+	case '廣':
+		return '广'
+	case '東':
+		return '东'
+	case '鳳':
+		return '凤'
+	case '灣':
+		return '湾'
+	case '財':
+		return '财'
+	case '經':
+		return '经'
+	case '濟':
+		return '济'
+	case '體':
+		return '体'
+	case '綜':
+		return '综'
+	case '藝':
+		return '艺'
+	case '兒':
+		return '儿'
+	case '樂':
+		return '乐'
+	case '電':
+		return '电'
+	case '劇':
+		return '剧'
+	case '場':
+		return '场'
+	case '資':
+		return '资'
+	case '訊':
+		return '讯'
+	case '粵':
+		return '粤'
+	case '麗':
+		return '丽'
+	case '門':
+		return '门'
+	case '亞':
+		return '亚'
+	case '歐':
+		return '欧'
+	case '動':
+		return '动'
+	case '畫':
+		return '画'
+	case '戲':
+		return '戏'
+	case '寶':
+		return '宝'
+	case '島':
+		return '岛'
+	case '馬':
+		return '马'
+	default:
+		return r
+	}
 }
 
 var removableBroadcastSuffixes = []string{
@@ -55,23 +123,61 @@ var removableBroadcastSuffixes = []string{
 }
 
 func NormalizeName(value string) string {
-	var folded strings.Builder
-	for _, current := range value {
-		switch {
-		case current == '\u3000':
-			current = ' '
-		case current >= '\uff01' && current <= '\uff5e':
-			current -= '\ufee0'
-		}
-		if replacement, ok := knownBroadcastNameFold[current]; ok {
-			current = replacement
-		}
-		if unicode.IsSpace(current) {
-			continue
-		}
-		folded.WriteRune(current)
+	if value == "" {
+		return ""
 	}
-	normalized := strings.ToLower(folded.String())
+	cleanLowerASCII := true
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= 0x80 || c <= ' ' || (c >= 'A' && c <= 'Z') {
+			cleanLowerASCII = false
+			break
+		}
+	}
+	var normalized string
+	if cleanLowerASCII {
+		normalized = value
+	} else {
+		var folded strings.Builder
+		folded.Grow(len(value))
+		hasUnicodeUpper := false
+		for _, current := range value {
+			if current < 0x80 {
+				if current == ' ' || current == '\t' || current == '\n' || current == '\r' || current == '\v' || current == '\f' {
+					continue
+				}
+				if current >= 'A' && current <= 'Z' {
+					current += 'a' - 'A'
+				}
+				folded.WriteByte(byte(current))
+				continue
+			}
+			switch {
+			case current == '\u3000':
+				continue
+			case current >= '\uff01' && current <= '\uff5e':
+				current -= '\ufee0'
+				if current >= 'A' && current <= 'Z' {
+					current += 'a' - 'A'
+				}
+				folded.WriteByte(byte(current))
+				continue
+			case current >= 0x4e00:
+				current = foldBroadcastRune(current)
+			}
+			if unicode.IsSpace(current) {
+				continue
+			}
+			if unicode.IsUpper(current) {
+				hasUnicodeUpper = true
+			}
+			folded.WriteRune(current)
+		}
+		normalized = folded.String()
+		if hasUnicodeUpper {
+			normalized = strings.ToLower(normalized)
+		}
+	}
 	for {
 		before := normalized
 		for _, suffix := range removableBroadcastSuffixes {
@@ -87,10 +193,12 @@ func NormalizeName(value string) string {
 }
 
 func (s *Service) matchChannel(channel ChannelRef) (MatchResult, []storedChannel, error) {
+	queryName := firstNonEmpty(channel.EPGName, channel.Title)
+	normalizedQuery := NormalizeName(queryName)
 	result := MatchResult{
 		ChannelID: channel.ID,
 		Status:    MatchUnmatched,
-		Logos:     LogoCandidates(firstNonEmpty(channel.EPGName, channel.Title)),
+		Logos:     logoCandidatesNormalized(normalizedQuery),
 	}
 	if s.store == nil {
 		return result, nil, s.storeErr
@@ -121,7 +229,6 @@ func (s *Service) matchChannel(channel ChannelRef) (MatchResult, []storedChannel
 		}
 	}
 
-	normalizedQuery := NormalizeName(firstNonEmpty(channel.EPGName, channel.Title))
 	if normalizedQuery == "" {
 		return result, nil, nil
 	}
@@ -138,6 +245,28 @@ func (s *Service) matchChannel(channel ChannelRef) (MatchResult, []storedChannel
 		result.Candidates = candidatesFor(matches)
 	}
 	return result, matches, nil
+}
+
+func (s *Service) matchChannelSource(channel ChannelRef, sources []string) (storedChannel, bool, error) {
+	if s.store == nil {
+		return storedChannel{}, false, s.storeErr
+	}
+	if channel.EPGID == "" || len(sources) == 0 {
+		return storedChannel{}, false, nil
+	}
+	for _, sourceID := range sources {
+		if channel.EPGSource != "" && sourceID != channel.EPGSource {
+			continue
+		}
+		stored, found, err := s.store.channelByID(sourceID, channel.EPGID)
+		if err != nil {
+			return storedChannel{}, false, err
+		}
+		if found {
+			return stored, true, nil
+		}
+	}
+	return storedChannel{}, false, nil
 }
 
 func (s *Service) matchableSources(sourceID string) []string {

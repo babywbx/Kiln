@@ -170,7 +170,7 @@ func TestFetcherStartsBodyTimeoutWhenStreamingStarts(t *testing.T) {
 	}))
 	defer server.Close()
 	client := server.Client()
-	client.Timeout = 50 * time.Millisecond
+	client.Timeout = 15 * time.Millisecond
 	result, err := (&epg.Fetcher{Client: client}).Fetch(
 		context.Background(), epg.Source{ID: "queued", URL: server.URL}, epg.CacheMetadata{},
 	)
@@ -193,7 +193,7 @@ func TestFetcherTimesOutStalledStreamingReads(t *testing.T) {
 	}))
 	defer server.Close()
 	client := server.Client()
-	client.Timeout = 50 * time.Millisecond
+	client.Timeout = 15 * time.Millisecond
 	result, err := (&epg.Fetcher{Client: client}).Fetch(
 		context.Background(), epg.Source{ID: "stalled", URL: server.URL}, epg.CacheMetadata{},
 	)
@@ -207,6 +207,8 @@ func TestFetcherTimesOutStalledStreamingReads(t *testing.T) {
 }
 
 func TestFetcherTimesOutStalledGzipHeader(t *testing.T) {
+	t.Parallel()
+
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Encoding", "gzip")
@@ -221,7 +223,7 @@ func TestFetcherTimesOutStalledGzipHeader(t *testing.T) {
 	defer close(release)
 
 	client := server.Client()
-	client.Timeout = 50 * time.Millisecond
+	client.Timeout = 15 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
 		result, err := (&epg.Fetcher{Client: client}).Fetch(

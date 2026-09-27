@@ -2,6 +2,7 @@ package epg
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -52,25 +53,49 @@ var knownLogoFiles = map[string][]knownLogoFile{
 	},
 }
 
+var precomputedLogoCandidates map[string][]LogoCandidate
+
+func init() {
+	precomputedLogoCandidates = make(map[string][]LogoCandidate, len(knownLogoFiles))
+	for key, files := range knownLogoFiles {
+		candidates := make([]LogoCandidate, 0, len(files))
+		seen := make(map[string]struct{}, len(files))
+		for _, file := range files {
+			candidateURL := file.baseURL + escapeLogoPath(file.path)
+			if _, ok := seen[candidateURL]; ok {
+				continue
+			}
+			seen[candidateURL] = struct{}{}
+			candidates = append(candidates, LogoCandidate{
+				SourceID: file.sourceID, Name: file.path, URL: candidateURL, Priority: file.priority,
+			})
+		}
+		precomputedLogoCandidates[key] = candidates
+	}
+}
+
 func LogoCandidates(name string) []LogoCandidate {
-	key, ok := knownLogoAliases[NormalizeName(name)]
+	return logoCandidatesNormalized(NormalizeName(name))
+}
+
+func logoCandidatesNormalized(normalized string) []LogoCandidate {
+	key, ok := knownLogoAliases[normalized]
 	if !ok {
 		return nil
 	}
-	files := knownLogoFiles[key]
-	candidates := make([]LogoCandidate, 0, len(files))
-	seen := make(map[string]struct{}, len(files))
-	for _, file := range files {
-		candidateURL := file.baseURL + escapeLogoPath(file.path)
-		if _, ok := seen[candidateURL]; ok {
-			continue
-		}
-		seen[candidateURL] = struct{}{}
-		candidates = append(candidates, LogoCandidate{
-			SourceID: file.sourceID, Name: file.path, URL: candidateURL, Priority: file.priority,
-		})
+	return slices.Clone(precomputedLogoCandidates[key])
+}
+
+func firstLogoCandidateURL(name string) (string, bool) {
+	key, ok := knownLogoAliases[NormalizeName(name)]
+	if !ok {
+		return "", false
 	}
-	return candidates
+	candidates := precomputedLogoCandidates[key]
+	if len(candidates) == 0 {
+		return "", false
+	}
+	return candidates[0].URL, true
 }
 
 func escapeLogoPath(value string) string {
