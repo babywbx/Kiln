@@ -15,6 +15,7 @@ import (
 	"github.com/babywbx/kiln/modules/apperr"
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
 )
 
 var (
@@ -27,13 +28,18 @@ var (
 )
 
 type Service struct {
-	priv     ed25519.PrivateKey
-	pub      ed25519.PublicKey
-	ttl      time.Duration
-	issuer   string
-	audience string
-	users    map[string]config.User
-	mu       sync.RWMutex
+	priv       ed25519.PrivateKey
+	pub        ed25519.PublicKey
+	ttl        time.Duration
+	issuer     string
+	audience   string
+	bcryptCost int
+	parser     *jwt.Parser
+	keyFunc    jwt.Keyfunc
+	users      map[string]config.User
+	mu         sync.RWMutex
+	cacheMu    sync.RWMutex
+	tokenCache map[[32]byte]Claims
 }
 
 type LoginResult struct {
@@ -90,12 +96,16 @@ func New(cfg config.Auth, ttl time.Duration, opts Options) (*Service, error) {
 		m[u.Username] = u
 	}
 	return &Service{
-		priv:     km.Private,
-		pub:      km.Public,
-		ttl:      ttl,
-		issuer:   issuer,
-		audience: audience,
-		users:    m,
+		priv:       km.Private,
+		pub:        km.Public,
+		ttl:        ttl,
+		issuer:     issuer,
+		audience:   audience,
+		bcryptCost: bcrypt.DefaultCost,
+		parser:     newJWTParser(issuer, audience),
+		keyFunc:    edDSAKeyFunc(km.Public),
+		users:      m,
+		tokenCache: make(map[[32]byte]Claims),
 	}, nil
 }
 
@@ -104,11 +114,16 @@ func NewForTest(users []config.User, ttl time.Duration) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return New(config.Auth{
+	svc, err := New(config.Auth{
 		TokenIssuer:   defaultIssuer,
 		TokenAudience: defaultAudience,
 		Users:         users,
 	}, ttl, Options{Keys: &km})
+	if err != nil {
+		return nil, err
+	}
+	svc.bcryptCost = bcrypt.MinCost
+	return svc, nil
 }
 
 func (s *Service) Login(username, password string) (LoginResult, error) {
@@ -188,9 +203,40 @@ func (s *Service) IssuePreview(channelID string, ttl time.Duration) (string, tim
 }
 
 func (s *Service) Parse(token string) (Claims, error) {
-	claims, err := parseJWT(s.pub, strings.TrimSpace(token), s.issuer, s.audience)
-	if err != nil || claims.Role == "preview" {
-		return claims, err
+	token = strings.TrimSpace(token)
+	if token == "" || len(token) > maxTokenBytes {
+		return Claims{}, ErrInvalidToken
+	}
+	digest := tokenDigest(token)
+	var claims Claims
+	s.cacheMu.RLock()
+	cached, hit := s.tokenCache[digest]
+	s.cacheMu.RUnlock()
+	if hit {
+		if err := validateCachedClaims(cached, time.Now()); err != nil {
+			if errors.Is(err, ErrExpiredToken) {
+				s.cacheMu.Lock()
+				delete(s.tokenCache, digest)
+				s.cacheMu.Unlock()
+			}
+			return Claims{}, err
+		}
+		claims = cached
+	} else {
+		var err error
+		claims, err = parseJWTWithParser(s.parser, s.keyFunc, s.pub, token)
+		if err != nil {
+			return Claims{}, err
+		}
+		s.cacheMu.Lock()
+		if len(s.tokenCache) >= maxJWTCacheEntries {
+			clear(s.tokenCache)
+		}
+		s.tokenCache[digest] = claims
+		s.cacheMu.Unlock()
+	}
+	if claims.Role == "preview" {
+		return claims, nil
 	}
 	s.mu.RLock()
 	user, ok := s.users[claims.Username()]
@@ -228,7 +274,7 @@ func (s *Service) ChangeCredentials(
 	updated := user
 	updated.Username = newUsername
 	if newPassword != "" {
-		hash, err := HashPassword(newPassword)
+		hash, err := hashPasswordWithCost(newPassword, s.bcryptCost)
 		if err != nil {
 			return LoginResult{}, apperr.Internal(err)
 		}
@@ -256,6 +302,10 @@ func (s *Service) ChangeCredentials(
 	s.users[newUsername] = updated
 	s.mu.Unlock()
 
+	s.cacheMu.Lock()
+	clear(s.tokenCache)
+	s.cacheMu.Unlock()
+
 	password := currentPassword
 	if newPassword != "" {
 		password = newPassword
@@ -271,11 +321,11 @@ func (s *Service) CanAccessChannel(c Claims, channelID string) bool {
 }
 
 func randomJTI() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
+	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
 func BearerToken(h string) string {

@@ -74,6 +74,17 @@ func TestScope(t *testing.T) {
 	if !AllowsChannel(s, "b") || AllowsChannel(s, "c") {
 		t.Fatal(s)
 	}
+	if _, _, err := DecodeScope("{bad"); err == nil {
+		t.Fatal("expected invalid scope error")
+	}
+	tok := VersionPrefix + string(make([]byte, RandomLength))
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = Digest(tok)
+		_ = AllowsChannel(s, "b")
+		_, _, _ = DecodeScope(s)
+	}); allocs != 0 {
+		t.Fatalf("allocs = %v, want 0", allocs)
+	}
 }
 
 func min(a, b int) int {

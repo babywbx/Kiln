@@ -12,10 +12,17 @@ var (
 )
 
 func HashPassword(plain string) (string, error) {
+	return hashPasswordWithCost(plain, bcrypt.DefaultCost)
+}
+
+func hashPasswordWithCost(plain string, cost int) (string, error) {
 	if plain == "" {
 		return "", errEmptyPassword
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(plain), bcrypt.DefaultCost)
+	if cost <= 0 {
+		cost = bcrypt.DefaultCost
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(plain), cost)
 	if err != nil {
 		return "", err
 	}

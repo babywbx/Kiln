@@ -8,12 +8,26 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 const (
-	VersionPrefix  = "v1"
-	RandomLength   = 126
-	base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	VersionPrefix        = "v1"
+	RandomLength         = 126
+	base62Alphabet       = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	maxScopeCacheEntries = 4096
+)
+
+type parsedScope struct {
+	all  bool
+	set  map[string]struct{}
+	list []string
+}
+
+var (
+	scopeCache    sync.Map
+	scopeCacheLen atomic.Int64
 )
 
 func Generate() (string, error) {
@@ -45,8 +59,17 @@ func Valid(token string) bool {
 	return true
 }
 
+func Digest(token string) [32]byte {
+	if len(token) <= 128 {
+		var buf [128]byte
+		n := copy(buf[:], token)
+		return sha256.Sum256(buf[:n])
+	}
+	return sha256.Sum256([]byte(token))
+}
+
 func Hash(token string) string {
-	sum := sha256.Sum256([]byte(token))
+	sum := Digest(token)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -70,29 +93,56 @@ func EncodeScope(channelIDs []string) string {
 	return string(b)
 }
 
+func loadOrParseScope(s string) (*parsedScope, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == ScopeAll {
+		return &parsedScope{all: true}, nil
+	}
+	if cached, ok := scopeCache.Load(s); ok {
+		return cached.(*parsedScope), nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(s), &ids); err != nil {
+		return nil, fmt.Errorf("invalid scope")
+	}
+	set := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		set[id] = struct{}{}
+	}
+	entry := &parsedScope{set: set, list: ids}
+	if scopeCacheLen.Load() >= maxScopeCacheEntries {
+		scopeCache.Clear()
+		scopeCacheLen.Store(0)
+	}
+	if _, loaded := scopeCache.LoadOrStore(s, entry); !loaded {
+		scopeCacheLen.Add(1)
+	}
+	return entry, nil
+}
+
 func DecodeScope(s string) (all bool, ids []string, err error) {
 	s = strings.TrimSpace(s)
 	if s == "" || s == ScopeAll {
 		return true, nil, nil
 	}
-	if err := json.Unmarshal([]byte(s), &ids); err != nil {
-		return false, nil, fmt.Errorf("invalid scope")
+	entry, err := loadOrParseScope(s)
+	if err != nil {
+		return false, nil, err
 	}
-	return false, ids, nil
+	return entry.all, entry.list, nil
 }
 
 func AllowsChannel(scopeJSON, channelID string) bool {
-	all, ids, err := DecodeScope(scopeJSON)
+	if scopeJSON == "" || scopeJSON == ScopeAll {
+		return true
+	}
+	entry, err := loadOrParseScope(scopeJSON)
 	if err != nil {
 		return false
 	}
-	if all {
+	if entry.all {
 		return true
 	}
-	for _, id := range ids {
-		if id == channelID {
-			return true
-		}
-	}
-	return false
+	_, ok := entry.set[channelID]
+	return ok
 }

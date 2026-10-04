@@ -1,19 +1,36 @@
 package observe
 
 import (
-	"fmt"
+	"bytes"
 	"io"
 	"sort"
 	"strconv"
-	"strings"
+	"sync"
 )
+
+var metricsBufPool = sync.Pool{
+	New: func() any {
+		b := &bytes.Buffer{}
+		b.Grow(2048)
+		return b
+	},
+}
 
 func (s *Service) WritePrometheus(w io.Writer) error {
 	snapshot := s.Snapshot()
-	if _, err := fmt.Fprintf(w, "# TYPE kiln_uptime_seconds gauge\nkiln_uptime_seconds %d\n", snapshot.UptimeSec); err != nil {
-		return err
-	}
-	metrics := []struct {
+	buf := metricsBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 64<<10 {
+			metricsBufPool.Put(buf)
+		}
+	}()
+
+	buf.WriteString("# TYPE kiln_uptime_seconds gauge\nkiln_uptime_seconds ")
+	appendUint(buf, snapshot.UptimeSec)
+	buf.WriteByte('\n')
+
+	metrics := [...]struct {
 		name  string
 		kind  string
 		value uint64
@@ -26,29 +43,36 @@ func (s *Service) WritePrometheus(w io.Writer) error {
 		{"kiln_sessions", "gauge", uint64(snapshot.SessionCount)},
 	}
 	for _, metric := range metrics {
-		if _, err := fmt.Fprintf(w, "# TYPE %s %s\n%s %d\n", metric.name, metric.kind, metric.name, metric.value); err != nil {
-			return err
-		}
+		buf.WriteString("# TYPE ")
+		buf.WriteString(metric.name)
+		buf.WriteByte(' ')
+		buf.WriteString(metric.kind)
+		buf.WriteByte('\n')
+		buf.WriteString(metric.name)
+		buf.WriteByte(' ')
+		appendUint(buf, metric.value)
+		buf.WriteByte('\n')
 	}
 	sort.Slice(snapshot.Sessions, func(i, j int) bool { return snapshot.Sessions[i].ChannelID < snapshot.Sessions[j].ChannelID })
 	for _, session := range snapshot.Sessions {
-		if _, err := fmt.Fprintf(w, "kiln_session_info{channel=%s,engine=%s,state=%s} 1\n",
-			promLabel(session.ChannelID), promLabel(session.Engine), promLabel(session.State)); err != nil {
-			return err
-		}
+		buf.WriteString("kiln_session_info{channel=")
+		writePromLabel(buf, session.ChannelID)
+		buf.WriteString(",engine=")
+		writePromLabel(buf, session.Engine)
+		buf.WriteString(",state=")
+		writePromLabel(buf, session.State)
+		buf.WriteString("} 1\n")
 		if session.Packager == nil {
 			continue
 		}
-		if err := writePackagerMetrics(w, session.ChannelID, *session.Packager); err != nil {
-			return err
-		}
+		writePackagerMetrics(buf, session.ChannelID, *session.Packager)
 	}
-	return nil
+	_, err := w.Write(buf.Bytes())
+	return err
 }
 
-func writePackagerMetrics(w io.Writer, channel string, stat PackagerStat) error {
-	label := "{channel=" + promLabel(channel) + "}"
-	counters := []struct {
+func writePackagerMetrics(buf *bytes.Buffer, channel string, stat PackagerStat) {
+	counters := [...]struct {
 		name  string
 		value uint64
 	}{
@@ -65,35 +89,72 @@ func writePackagerMetrics(w io.Writer, channel string, stat PackagerStat) error 
 		{"key_mismatches", stat.KeyMismatches},
 	}
 	for _, metric := range counters {
-		if _, err := fmt.Fprintf(w, "kiln_packager_%s_total%s %d\n", metric.name, label, metric.value); err != nil {
-			return err
-		}
+		buf.WriteString("kiln_packager_")
+		buf.WriteString(metric.name)
+		buf.WriteString("_total{channel=")
+		writePromLabel(buf, channel)
+		buf.WriteString("} ")
+		appendUint(buf, metric.value)
+		buf.WriteByte('\n')
 	}
-	gauges := []struct {
-		name  string
-		value string
-	}{
-		{"decrypt_seconds", strconv.FormatFloat(stat.DecryptSeconds, 'f', -1, 64)},
-		{"cache_bytes", strconv.FormatInt(stat.CacheBytes, 10)},
-		{"cache_items", strconv.Itoa(stat.CacheItems)},
-		{"video_frontier", strconv.FormatUint(stat.VideoFrontier, 10)},
-		{"audio_frontier", strconv.FormatUint(stat.AudioFrontier, 10)},
-		{"video_tracks", strconv.Itoa(stat.VideoTracks)},
-		{"audio_tracks", strconv.Itoa(stat.AudioTracks)},
-		{"text_tracks", strconv.Itoa(stat.TextTracks)},
-		{"clock_offset_seconds", strconv.FormatFloat(stat.ClockOffsetSeconds, 'f', -1, 64)},
-	}
-	for _, metric := range gauges {
-		if _, err := fmt.Fprintf(w, "kiln_packager_%s%s %s\n", metric.name, label, metric.value); err != nil {
-			return err
-		}
-	}
-	return nil
+
+	writePackagerFloatGauge(buf, channel, "decrypt_seconds", stat.DecryptSeconds)
+	writePackagerIntGauge(buf, channel, "cache_bytes", stat.CacheBytes)
+	writePackagerIntGauge(buf, channel, "cache_items", int64(stat.CacheItems))
+	writePackagerUintGauge(buf, channel, "video_frontier", stat.VideoFrontier)
+	writePackagerUintGauge(buf, channel, "audio_frontier", stat.AudioFrontier)
+	writePackagerIntGauge(buf, channel, "video_tracks", int64(stat.VideoTracks))
+	writePackagerIntGauge(buf, channel, "audio_tracks", int64(stat.AudioTracks))
+	writePackagerIntGauge(buf, channel, "text_tracks", int64(stat.TextTracks))
+	writePackagerFloatGauge(buf, channel, "clock_offset_seconds", stat.ClockOffsetSeconds)
 }
 
-func promLabel(value string) string {
-	value = strings.ReplaceAll(value, `\`, `\\`)
-	value = strings.ReplaceAll(value, "\n", `\n`)
-	value = strings.ReplaceAll(value, `"`, `\"`)
-	return `"` + value + `"`
+func writePackagerGaugePrefix(buf *bytes.Buffer, channel, name string) {
+	buf.WriteString("kiln_packager_")
+	buf.WriteString(name)
+	buf.WriteString("{channel=")
+	writePromLabel(buf, channel)
+	buf.WriteString("} ")
+}
+
+func writePackagerUintGauge(buf *bytes.Buffer, channel, name string, val uint64) {
+	writePackagerGaugePrefix(buf, channel, name)
+	appendUint(buf, val)
+	buf.WriteByte('\n')
+}
+
+func writePackagerIntGauge(buf *bytes.Buffer, channel, name string, val int64) {
+	writePackagerGaugePrefix(buf, channel, name)
+	b := strconv.AppendInt(buf.AvailableBuffer(), val, 10)
+	buf.Write(b)
+	buf.WriteByte('\n')
+}
+
+func writePackagerFloatGauge(buf *bytes.Buffer, channel, name string, val float64) {
+	writePackagerGaugePrefix(buf, channel, name)
+	b := strconv.AppendFloat(buf.AvailableBuffer(), val, 'f', -1, 64)
+	buf.Write(b)
+	buf.WriteByte('\n')
+}
+
+func appendUint(buf *bytes.Buffer, val uint64) {
+	b := strconv.AppendUint(buf.AvailableBuffer(), val, 10)
+	buf.Write(b)
+}
+
+func writePromLabel(buf *bytes.Buffer, value string) {
+	buf.WriteByte('"')
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '"':
+			buf.WriteString(`\"`)
+		default:
+			buf.WriteByte(value[i])
+		}
+	}
+	buf.WriteByte('"')
 }

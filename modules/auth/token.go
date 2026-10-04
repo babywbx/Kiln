@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
@@ -10,10 +11,11 @@ import (
 )
 
 const (
-	defaultIssuer   = "kiln"
-	defaultAudience = "kiln"
-	jwtLeeway       = 30 * time.Second
-	maxTokenBytes   = 8 << 10
+	defaultIssuer      = "kiln"
+	defaultAudience    = "kiln"
+	jwtLeeway          = 30 * time.Second
+	maxTokenBytes      = 8 << 10
+	maxJWTCacheEntries = 1024
 )
 
 type Claims struct {
@@ -36,24 +38,14 @@ func signJWT(priv ed25519.PrivateKey, c Claims) (string, error) {
 	return tok.SignedString(priv)
 }
 
-func parseJWT(pub ed25519.PublicKey, token string, issuer, audience string) (Claims, error) {
-	if token == "" {
-		return Claims{}, ErrInvalidToken
-	}
-	if len(token) > maxTokenBytes {
-		return Claims{}, ErrInvalidToken
-	}
-	if len(pub) != ed25519.PublicKeySize {
-		return Claims{}, ErrInvalidSigningKey
-	}
+func newJWTParser(issuer, audience string) *jwt.Parser {
 	if issuer == "" {
 		issuer = defaultIssuer
 	}
 	if audience == "" {
 		audience = defaultAudience
 	}
-
-	parser := jwt.NewParser(
+	return jwt.NewParser(
 		jwt.WithValidMethods([]string{jwt.SigningMethodEdDSA.Alg()}),
 		jwt.WithIssuer(issuer),
 		jwt.WithAudience(audience),
@@ -61,30 +53,61 @@ func parseJWT(pub ed25519.PublicKey, token string, issuer, audience string) (Cla
 		jwt.WithIssuedAt(),
 		jwt.WithLeeway(jwtLeeway),
 	)
+}
 
-	var claims Claims
-	parsed, err := parser.ParseWithClaims(token, &claims, func(t *jwt.Token) (any, error) {
+func edDSAKeyFunc(pub ed25519.PublicKey) jwt.Keyfunc {
+	return func(t *jwt.Token) (any, error) {
 		if t.Method != jwt.SigningMethodEdDSA {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return pub, nil
-	})
+	}
+}
+
+func parseJWTWithParser(parser *jwt.Parser, keyFunc jwt.Keyfunc, pub ed25519.PublicKey, token string) (Claims, error) {
+	if token == "" || len(token) > maxTokenBytes {
+		return Claims{}, ErrInvalidToken
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return Claims{}, ErrInvalidSigningKey
+	}
+	var claims Claims
+	parsed, err := parser.ParseWithClaims(token, &claims, keyFunc)
 	if err != nil {
 		return Claims{}, mapJWTError(err)
 	}
 	if !parsed.Valid {
 		return Claims{}, ErrInvalidToken
 	}
-	if claims.Subject == "" || claims.ID == "" {
-		return Claims{}, ErrInvalidToken
-	}
-	if claims.Role == "" {
+	if claims.Subject == "" || claims.ID == "" || claims.Role == "" {
 		return Claims{}, ErrInvalidToken
 	}
 	if claims.ExpiresAt == nil || claims.IssuedAt == nil {
 		return Claims{}, ErrInvalidToken
 	}
 	return claims, nil
+}
+
+func tokenDigest(token string) [32]byte {
+	if len(token) <= 1024 {
+		var buf [1024]byte
+		n := copy(buf[:], token)
+		return sha256.Sum256(buf[:n])
+	}
+	return sha256.Sum256([]byte(token))
+}
+
+func validateCachedClaims(claims Claims, now time.Time) error {
+	if claims.ExpiresAt == nil || !now.Before(claims.ExpiresAt.Add(jwtLeeway)) {
+		return ErrExpiredToken
+	}
+	if claims.NotBefore != nil && now.Before(claims.NotBefore.Add(-jwtLeeway)) {
+		return ErrInvalidToken
+	}
+	if claims.IssuedAt == nil || now.Before(claims.IssuedAt.Add(-jwtLeeway)) {
+		return ErrInvalidToken
+	}
+	return nil
 }
 
 func mapJWTError(err error) error {

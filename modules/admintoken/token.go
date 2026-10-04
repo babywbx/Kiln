@@ -7,9 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/babywbx/kiln/modules/store"
@@ -27,12 +28,36 @@ const (
 var AllScopes = []Scope{ScopeRead, ScopeWrite, ScopeDelete, ScopeRefresh}
 
 const (
-	Prefix         = "kiln_v1_"
-	randomLength   = 48
-	base62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	Prefix               = "kiln_v1_"
+	randomLength         = 48
+	base62Alphabet       = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	maxScopeCacheEntries = 512
 )
 
-var tokenPattern = regexp.MustCompile(`^kiln_v1_[0-9A-Za-z]{48}$`)
+type parsedScopes struct {
+	list []string
+	mask uint8
+}
+
+var (
+	scopeCache    sync.Map
+	scopeCacheLen atomic.Int64
+)
+
+func scopeBit(s Scope) uint8 {
+	switch s {
+	case ScopeRead:
+		return 1 << 0
+	case ScopeWrite:
+		return 1 << 1
+	case ScopeDelete:
+		return 1 << 2
+	case ScopeRefresh:
+		return 1 << 3
+	default:
+		return 0
+	}
+}
 
 func Generate() (string, error) {
 	var b strings.Builder
@@ -50,11 +75,30 @@ func Generate() (string, error) {
 }
 
 func Valid(token string) bool {
-	return tokenPattern.MatchString(token)
+	if len(token) != len(Prefix)+randomLength || !strings.HasPrefix(token, Prefix) {
+		return false
+	}
+	for i := len(Prefix); i < len(token); i++ {
+		c := token[i]
+		if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func Digest(token string) [32]byte {
+	if len(token) <= 128 {
+		var buf [128]byte
+		n := copy(buf[:], token)
+		return sha256.Sum256(buf[:n])
+	}
+	return sha256.Sum256([]byte(token))
 }
 
 func Hash(token string) string {
-	sum := sha256.Sum256([]byte(token))
+	sum := Digest(token)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -67,20 +111,21 @@ func DisplayPrefix(token string) string {
 }
 
 func NormalizeScopes(values []string) ([]string, error) {
-	seen := make(map[Scope]struct{}, len(values))
+	var mask uint8
 	for _, value := range values {
 		scope := Scope(strings.ToLower(strings.TrimSpace(value)))
-		if !slices.Contains(AllScopes, scope) {
+		bit := scopeBit(scope)
+		if bit == 0 {
 			return nil, fmt.Errorf("unknown API token permission %q", value)
 		}
-		seen[scope] = struct{}{}
+		mask |= bit
 	}
-	if len(seen) == 0 {
+	if mask == 0 {
 		return nil, fmt.Errorf("at least one API token permission is required")
 	}
-	out := make([]string, 0, len(seen))
+	out := make([]string, 0, 4)
 	for _, scope := range AllScopes {
-		if _, ok := seen[scope]; ok {
+		if mask&scopeBit(scope) != 0 {
 			out = append(out, string(scope))
 		}
 	}
@@ -99,7 +144,10 @@ func EncodeScopes(values []string) (string, error) {
 	return string(b), nil
 }
 
-func DecodeScopes(raw string) []string {
+func loadOrParseScopes(raw string) *parsedScopes {
+	if cached, ok := scopeCache.Load(raw); ok {
+		return cached.(*parsedScopes)
+	}
 	var values []string
 	if json.Unmarshal([]byte(raw), &values) != nil {
 		return nil
@@ -108,7 +156,36 @@ func DecodeScopes(raw string) []string {
 	if err != nil {
 		return nil
 	}
-	return normalized
+	var mask uint8
+	for _, v := range normalized {
+		mask |= scopeBit(Scope(v))
+	}
+	entry := &parsedScopes{list: normalized, mask: mask}
+	if scopeCacheLen.Load() >= maxScopeCacheEntries {
+		scopeCache.Clear()
+		scopeCacheLen.Store(0)
+	}
+	if _, loaded := scopeCache.LoadOrStore(raw, entry); !loaded {
+		scopeCacheLen.Add(1)
+	}
+	return entry
+}
+
+func DecodeScopes(raw string) []string {
+	entry := loadOrParseScopes(raw)
+	if entry == nil {
+		return nil
+	}
+	return entry.list
+}
+
+func DecodeAndAllows(raw string, required Scope) ([]string, bool) {
+	entry := loadOrParseScopes(raw)
+	if entry == nil {
+		return nil, false
+	}
+	bit := scopeBit(required)
+	return entry.list, bit != 0 && entry.mask&bit != 0
 }
 
 func Allows(scopes []string, required Scope) bool {

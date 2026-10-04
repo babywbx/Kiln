@@ -59,81 +59,138 @@ func (h *consoleHandler) WithGroup(name string) slog.Handler {
 	return &cp
 }
 
+type flatAttr struct {
+	key string
+	val slog.Value
+}
+
+type consoleBuf struct {
+	out   []byte
+	attrs []flatAttr
+}
+
+var consoleBufPool = sync.Pool{
+	New: func() any {
+		return &consoleBuf{
+			out:   make([]byte, 0, 256),
+			attrs: make([]flatAttr, 0, 16),
+		}
+	},
+}
+
+func (cb *consoleBuf) addAttr(prefix string, a slog.Attr) {
+	a.Value = a.Value.Resolve()
+	key := a.Key
+	if prefix != "" {
+		key = prefix + "." + key
+	}
+	if a.Value.Kind() == slog.KindGroup {
+		for _, ga := range a.Value.Group() {
+			cb.addAttr(key, ga)
+		}
+		return
+	}
+	if key == "" || key == "service" {
+		return
+	}
+	for i := range cb.attrs {
+		if cb.attrs[i].key == key {
+			cb.attrs[i].val = a.Value
+			return
+		}
+	}
+	cb.attrs = append(cb.attrs, flatAttr{key: key, val: a.Value})
+}
+
 func (h *consoleHandler) Handle(_ context.Context, r slog.Record) error {
-	var b strings.Builder
-	b.Grow(192)
+	cb := consoleBufPool.Get().(*consoleBuf)
+	cb.out = cb.out[:0]
+	cb.attrs = cb.attrs[:0]
+	defer func() {
+		if cap(cb.out) <= 16<<10 && cap(cb.attrs) <= 64 {
+			clear(cb.attrs[:cap(cb.attrs)])
+			consoleBufPool.Put(cb)
+		}
+	}()
 
 	ts := r.Time
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	b.WriteString(ts.Format("2006-01-02 15:04:05"))
-	b.WriteString("  ")
+	cb.out = ts.AppendFormat(cb.out, "2006-01-02 15:04:05")
+	cb.out = append(cb.out, "  "...)
 
 	lvl := levelTag(r.Level)
 	if h.color {
-		b.WriteString(levelColor(r.Level))
-		b.WriteString(lvl)
-		b.WriteString(ansiReset)
+		cb.out = append(cb.out, levelColor(r.Level)...)
+		cb.out = append(cb.out, lvl...)
+		cb.out = append(cb.out, ansiReset...)
 	} else {
-		b.WriteString(lvl)
+		cb.out = append(cb.out, lvl...)
 	}
-	b.WriteString("  ")
+	cb.out = append(cb.out, "  "...)
 
-	attrs := make([]slog.Attr, 0, len(h.attrs)+8)
-	attrs = append(attrs, h.attrs...)
+	for _, a := range h.attrs {
+		cb.addAttr(h.group, a)
+	}
 	r.Attrs(func(a slog.Attr) bool {
-		attrs = append(attrs, a)
+		cb.addAttr(h.group, a)
 		return true
 	})
-	kv := flatten(attrs, h.group)
-	delete(kv, "service")
 
-	if ch := take(kv, "channel"); ch != "" {
-		if h.color {
-			b.WriteString(ansiDim)
+	for i := range cb.attrs {
+		if cb.attrs[i].key == "channel" {
+			ch := valueString(cb.attrs[i].val)
+			copy(cb.attrs[i:], cb.attrs[i+1:])
+			cb.attrs = cb.attrs[:len(cb.attrs)-1]
+			if ch != "" {
+				if h.color {
+					cb.out = append(cb.out, ansiDim...)
+				}
+				cb.out = append(cb.out, '[')
+				cb.out = append(cb.out, ch...)
+				cb.out = append(cb.out, ']')
+				if h.color {
+					cb.out = append(cb.out, ansiReset...)
+				}
+				cb.out = append(cb.out, ' ')
+			}
+			break
 		}
-		b.WriteByte('[')
-		b.WriteString(ch)
-		b.WriteByte(']')
-		if h.color {
-			b.WriteString(ansiReset)
-		}
-		b.WriteByte(' ')
 	}
 
 	if h.color {
-		b.WriteString(ansiBold)
+		cb.out = append(cb.out, ansiBold...)
 	}
-	b.WriteString(strings.TrimSpace(r.Message))
+	cb.out = append(cb.out, strings.TrimSpace(r.Message)...)
 	if h.color {
-		b.WriteString(ansiReset)
+		cb.out = append(cb.out, ansiReset...)
 	}
 
-	writeFields(&b, kv, h.color)
+	cb.out = appendFields(cb.out, cb.attrs, h.color)
 
 	if h.opts.AddSource && r.PC != 0 {
 		fs := runtime.CallersFrames([]uintptr{r.PC})
 		f, _ := fs.Next()
 		if f.File != "" {
-			b.WriteByte(' ')
+			cb.out = append(cb.out, ' ')
 			if h.color {
-				b.WriteString(ansiDim)
+				cb.out = append(cb.out, ansiDim...)
 			}
-			b.WriteString(shortSource(f.File))
-			b.WriteByte(':')
-			b.WriteString(strconv.Itoa(f.Line))
+			cb.out = append(cb.out, shortSource(f.File)...)
+			cb.out = append(cb.out, ':')
+			cb.out = strconv.AppendInt(cb.out, int64(f.Line), 10)
 			if h.color {
-				b.WriteString(ansiReset)
+				cb.out = append(cb.out, ansiReset...)
 			}
 		}
 	}
 
-	b.WriteByte('\n')
+	cb.out = append(cb.out, '\n')
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	_, err := io.WriteString(h.w, b.String())
+	_, err := h.w.Write(cb.out)
 	return err
 }
 
@@ -159,87 +216,115 @@ var fieldOrder = []string{
 	"err", "error", "panic", "stderr", "signal",
 }
 
-func writeFields(b *strings.Builder, kv map[string]string, color bool) {
-	if len(kv) == 0 {
-		return
-	}
-	b.WriteString("  ")
-	first := true
-	emit := func(k, v string) {
-		if !first {
-			b.WriteByte(' ')
-		}
-		first = false
-		writeField(b, k, v, color)
-	}
-	for _, k := range fieldOrder {
-		v, ok := kv[k]
-		if !ok {
-			continue
-		}
-		delete(kv, k)
-		emit(k, v)
-	}
-	for _, k := range sortedKeys(kv) {
-		emit(k, kv[k])
+var fieldOrderRank map[string]int
+
+func init() {
+	fieldOrderRank = make(map[string]int, len(fieldOrder))
+	for i, name := range fieldOrder {
+		fieldOrderRank[name] = i
 	}
 }
 
-func writeField(b *strings.Builder, key, val string, color bool) {
-	if color {
-		b.WriteString(ansiDim)
+func attrLess(a, b flatAttr) bool {
+	ra, oka := fieldOrderRank[a.key]
+	rb, okb := fieldOrderRank[b.key]
+	if oka && okb {
+		return ra < rb
 	}
-	b.WriteString(key)
-	b.WriteByte('=')
+	if oka != okb {
+		return oka
+	}
+	return a.key < b.key
+}
+
+func appendFields(dst []byte, attrs []flatAttr, color bool) []byte {
+	if len(attrs) == 0 {
+		return dst
+	}
+	for i := 1; i < len(attrs); i++ {
+		j := i
+		for j > 0 && attrLess(attrs[j], attrs[j-1]) {
+			attrs[j-1], attrs[j] = attrs[j], attrs[j-1]
+			j--
+		}
+	}
+	dst = append(dst, "  "...)
+	for i, a := range attrs {
+		if i > 0 {
+			dst = append(dst, ' ')
+		}
+		dst = appendField(dst, a.key, a.val, color)
+	}
+	return dst
+}
+
+func appendField(dst []byte, key string, val slog.Value, color bool) []byte {
 	if color {
-		b.WriteString(ansiReset)
+		dst = append(dst, ansiDim...)
+	}
+	dst = append(dst, key...)
+	dst = append(dst, '=')
+	if color {
+		dst = append(dst, ansiReset...)
 	}
 	if color && (key == "err" || key == "error" || key == "panic") {
-		b.WriteString(ansiRed)
-		b.WriteString(quoteIfNeeded(val))
-		b.WriteString(ansiReset)
-		return
+		dst = append(dst, ansiRed...)
+		dst = appendAttrValue(dst, val)
+		dst = append(dst, ansiReset...)
+		return dst
 	}
-	b.WriteString(quoteIfNeeded(val))
+	return appendAttrValue(dst, val)
 }
 
-func quoteIfNeeded(s string) string {
+func needsQuote(s string) bool {
 	if s == "" {
-		return `""`
+		return true
 	}
 	for _, r := range s {
 		if r <= ' ' || r == '=' || r == '"' || r == '\\' {
-			return strconv.Quote(s)
+			return true
 		}
 	}
-	return s
+	return false
 }
 
-func flatten(attrs []slog.Attr, group string) map[string]string {
-	out := make(map[string]string, len(attrs))
-	var walk func(prefix string, a slog.Attr)
-	walk = func(prefix string, a slog.Attr) {
-		a.Value = a.Value.Resolve()
-		key := a.Key
-		if prefix != "" {
-			key = prefix + "." + key
-		}
-		if a.Value.Kind() == slog.KindGroup {
-			for _, ga := range a.Value.Group() {
-				walk(key, ga)
-			}
-			return
-		}
-		if key == "" {
-			return
-		}
-		out[key] = valueString(a.Value)
+func appendQuotedIfNeeded(dst []byte, s string) []byte {
+	if s == "" {
+		return append(dst, `""`...)
 	}
-	prefix := group
-	for _, a := range attrs {
-		walk(prefix, a)
+	if needsQuote(s) {
+		return strconv.AppendQuote(dst, s)
 	}
-	return out
+	return append(dst, s...)
+}
+
+func appendAttrValue(dst []byte, v slog.Value) []byte {
+	switch v.Kind() {
+	case slog.KindString:
+		return appendQuotedIfNeeded(dst, v.String())
+	case slog.KindInt64:
+		return strconv.AppendInt(dst, v.Int64(), 10)
+	case slog.KindUint64:
+		return strconv.AppendUint(dst, v.Uint64(), 10)
+	case slog.KindFloat64:
+		return strconv.AppendFloat(dst, v.Float64(), 'f', -1, 64)
+	case slog.KindBool:
+		if v.Bool() {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+	case slog.KindDuration:
+		return appendQuotedIfNeeded(dst, v.Duration().String())
+	case slog.KindTime:
+		return v.Time().AppendFormat(dst, time.RFC3339)
+	case slog.KindAny:
+		if err, ok := v.Any().(error); ok && err != nil {
+			return appendQuotedIfNeeded(dst, err.Error())
+		}
+		return appendQuotedIfNeeded(dst, fmt.Sprint(v.Any()))
+	default:
+		return appendQuotedIfNeeded(dst, v.String())
+	}
 }
 
 func valueString(v slog.Value) string {
@@ -269,30 +354,6 @@ func valueString(v slog.Value) string {
 	default:
 		return v.String()
 	}
-}
-
-func take(kv map[string]string, key string) string {
-	v, ok := kv[key]
-	if !ok {
-		return ""
-	}
-	delete(kv, key)
-	return v
-}
-
-func sortedKeys(kv map[string]string) []string {
-	keys := make([]string, 0, len(kv))
-	for k := range kv {
-		keys = append(keys, k)
-	}
-	for i := 1; i < len(keys); i++ {
-		j := i
-		for j > 0 && keys[j-1] > keys[j] {
-			keys[j-1], keys[j] = keys[j], keys[j-1]
-			j--
-		}
-	}
-	return keys
 }
 
 func shortSource(file string) string {

@@ -3,18 +3,41 @@ package auth
 import (
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
+)
+
+var (
+	oldPasswordHash = sync.OnceValue(func() string {
+		h, err := hashPasswordWithCost("old-password", bcrypt.MinCost)
+		if err != nil {
+			panic(err)
+		}
+		return h
+	})
+	secretPasswordHash = sync.OnceValue(func() string {
+		h, err := hashPasswordWithCost("secret", bcrypt.MinCost)
+		if err != nil {
+			panic(err)
+		}
+		return h
+	})
+	shortPasswordHash = sync.OnceValue(func() string {
+		h, err := hashPasswordWithCost("x", bcrypt.MinCost)
+		if err != nil {
+			panic(err)
+		}
+		return h
+	})
 )
 
 func TestChangeCredentialsInvalidatesOldTokenAndPersistsReplacement(t *testing.T) {
-	hash, err := HashPassword("old-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := oldPasswordHash()
 	svc, err := NewForTest([]config.User{{
 		Username: "admin", PasswordHash: hash, Role: "admin", Revision: 1, ConfigName: "admin",
 	}}, time.Hour)
@@ -23,6 +46,9 @@ func TestChangeCredentialsInvalidatesOldTokenAndPersistsReplacement(t *testing.T
 	}
 	oldSession, err := svc.Login("admin", "old-password")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Parse(oldSession.Token); err != nil {
 		t.Fatal(err)
 	}
 	var persisted config.User
@@ -46,16 +72,21 @@ func TestChangeCredentialsInvalidatesOldTokenAndPersistsReplacement(t *testing.T
 	if err != nil || claims.Username() != "kiln-admin" || claims.AuthRevision != 2 {
 		t.Fatalf("new claims = %+v, err = %v", claims, err)
 	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, parseErr := svc.Parse(newSession.Token); parseErr != nil {
+			t.Fatal(parseErr)
+		}
+	}); allocs != 0 {
+		t.Fatalf("cached Parse allocs = %v, want 0", allocs)
+	}
 	if _, err := svc.Login("admin", "old-password"); !errors.Is(err, ErrInvalidCredentials) {
 		t.Fatalf("old login error = %v", err)
 	}
 }
 
 func TestChangeCredentialsValidatesNoOpAndPasswordByteLimit(t *testing.T) {
-	hash, err := HashPassword("old-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	hash := oldPasswordHash()
 	newService := func() *Service {
 		svc, serviceErr := NewForTest([]config.User{{Username: "admin", PasswordHash: hash, Role: "admin"}}, time.Hour)
 		if serviceErr != nil {
@@ -80,10 +111,8 @@ func TestChangeCredentialsValidatesNoOpAndPasswordByteLimit(t *testing.T) {
 }
 
 func TestChangeCredentialsKeepsMemoryUnchangedWhenPersistenceFails(t *testing.T) {
-	hash, err := HashPassword("old-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	hash := oldPasswordHash()
 	svc, err := NewForTest([]config.User{{Username: "admin", PasswordHash: hash, Role: "admin"}}, time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -99,10 +128,8 @@ func TestChangeCredentialsKeepsMemoryUnchangedWhenPersistenceFails(t *testing.T)
 }
 
 func TestLoginAndParseEdDSA(t *testing.T) {
-	hash, err := HashPassword("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	hash := secretPasswordHash()
 	if !strings.HasPrefix(hash, "$2") {
 		t.Fatalf("expected bcrypt hash, got %s", hash)
 	}
@@ -138,10 +165,8 @@ func TestLoginAndParseEdDSA(t *testing.T) {
 }
 
 func TestRejectWrongAlgAndTamper(t *testing.T) {
-	hash, err := HashPassword("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	hash := secretPasswordHash()
 	svc, err := NewForTest([]config.User{{
 		Username:     "alice",
 		PasswordHash: hash,
@@ -186,10 +211,8 @@ func TestRejectWrongAlgAndTamper(t *testing.T) {
 }
 
 func TestExpiredToken(t *testing.T) {
-	hash, err := HashPassword("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	hash := secretPasswordHash()
 	svc, err := NewForTest([]config.User{{
 		Username:     "alice",
 		PasswordHash: hash,
@@ -214,12 +237,13 @@ func TestExpiredToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Parse(tok); err == nil {
-		t.Fatal("expected expired")
+	if _, err := svc.Parse(tok); !errors.Is(err, ErrExpiredToken) {
+		t.Fatalf("expected expired, got %v", err)
 	}
 }
 
 func TestIssuePreviewTokenScopesOneChannel(t *testing.T) {
+	t.Parallel()
 	svc, err := NewForTest(nil, time.Hour)
 	if err != nil {
 		t.Fatal(err)
@@ -247,11 +271,9 @@ func TestIssuePreviewTokenScopesOneChannel(t *testing.T) {
 }
 
 func TestAutoKeyMaterial(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	hash, err := HashPassword("x")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := shortPasswordHash()
 	svc1, err := New(config.Auth{
 		Users: []config.User{{Username: "u", PasswordHash: hash, Role: "admin"}},
 	}, time.Hour, Options{DataDir: dir})
@@ -274,6 +296,7 @@ func TestAutoKeyMaterial(t *testing.T) {
 }
 
 func TestKeyMismatch(t *testing.T) {
+	t.Parallel()
 	a, err := GenerateEd25519()
 	if err != nil {
 		t.Fatal(err)
