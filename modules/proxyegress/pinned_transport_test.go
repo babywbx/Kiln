@@ -24,6 +24,7 @@ import (
 )
 
 func TestPinnedTransportUsesSeparateTLSNamesForHTTPSProxyAndTarget(t *testing.T) {
+	t.Parallel()
 	proxyCertificate, proxyLeaf := testCertificate(t, "127.0.0.1")
 	targetCertificate, targetLeaf := testCertificate(t, "localhost")
 
@@ -103,6 +104,7 @@ func TestPinnedTransportUsesSeparateTLSNamesForHTTPSProxyAndTarget(t *testing.T)
 }
 
 func TestPinnedTransportDialsTheValidatedAddress(t *testing.T) {
+	t.Parallel()
 	receivedHost := make(chan string, 1)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedHost <- r.Host
@@ -142,6 +144,7 @@ func TestPinnedTransportDialsTheValidatedAddress(t *testing.T) {
 }
 
 func TestPinnedTransportReusesConnectionAfterRepinning(t *testing.T) {
+	t.Parallel()
 	certificate, leaf := testCertificate(t, "origin.example")
 	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "ok")
@@ -194,6 +197,7 @@ func TestPinnedTransportReusesConnectionAfterRepinning(t *testing.T) {
 }
 
 func TestPinnedTransportKeepsTLSHandshakeTimeout(t *testing.T) {
+	t.Parallel()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -210,7 +214,7 @@ func TestPinnedTransportKeepsTLSHandshakeTimeout(t *testing.T) {
 		<-release
 	}()
 
-	transport := newPinnedTransport(&http.Transport{TLSHandshakeTimeout: 100 * time.Millisecond}, nil, "", nil,
+	transport := newPinnedTransport(&http.Transport{TLSHandshakeTimeout: 25 * time.Millisecond}, nil, "", nil,
 		func(_ context.Context, rawURL string, _ map[string]struct{}) (*url.URL, error) {
 			pinned, err := url.Parse(rawURL)
 			if err != nil {
@@ -239,6 +243,7 @@ func TestPinnedTransportKeepsTLSHandshakeTimeout(t *testing.T) {
 }
 
 func TestPinnedTransportReplacesStaleCachedTransports(t *testing.T) {
+	t.Parallel()
 	base := &http.Transport{}
 	transport := newPinnedTransport(base, nil, "", nil,
 		func(context.Context, string, map[string]struct{}) (*url.URL, error) { return nil, nil }).(*pinnedTransport)
@@ -268,6 +273,7 @@ func TestPinnedTransportReplacesStaleCachedTransports(t *testing.T) {
 }
 
 func TestPinnedTransportRejectsRebindingBeforeReuse(t *testing.T) {
+	t.Parallel()
 	hits := 0
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits++
@@ -342,6 +348,7 @@ func testCertificate(t *testing.T, host string) (tls.Certificate, *x509.Certific
 }
 
 func TestPinnedTransportPinsConnectTargetThroughHTTPProxy(t *testing.T) {
+	t.Parallel()
 	connectTarget := make(chan string, 1)
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		connectTarget <- request.Host
@@ -380,6 +387,7 @@ func TestPinnedTransportPinsConnectTargetThroughHTTPProxy(t *testing.T) {
 }
 
 func TestPinnedTransportRejectsPlainHTTPThroughHTTPProxy(t *testing.T) {
+	t.Parallel()
 	reached := make(chan struct{}, 1)
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		reached <- struct{}{}
@@ -415,6 +423,7 @@ func TestPinnedTransportRejectsPlainHTTPThroughHTTPProxy(t *testing.T) {
 }
 
 func TestPinnedTransportPoolIsBounded(t *testing.T) {
+	t.Parallel()
 	base := &http.Transport{}
 	transport := &pinnedTransport{transports: map[pinnedTransportKey]pinnedTransportEntry{}}
 	for i := range maxPinnedTransports + 1 {
@@ -429,6 +438,7 @@ func TestPinnedTransportPoolIsBounded(t *testing.T) {
 }
 
 func TestPinnedTransportPreservesLegacyTLSDialer(t *testing.T) {
+	t.Parallel()
 	base := &http.Transport{}
 	base.DialTLS = func(string, string) (net.Conn, error) { //nolint:staticcheck // Exercise the legacy hook.
 		return nil, errors.New("legacy dialer")
@@ -445,6 +455,7 @@ func TestPinnedTransportPreservesLegacyTLSDialer(t *testing.T) {
 }
 
 func TestPinnedTransportPinsTargetThroughSOCKSProxy(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		scheme string
 		want   string
@@ -454,6 +465,7 @@ func TestPinnedTransportPinsTargetThroughSOCKSProxy(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.scheme, func(t *testing.T) {
+			t.Parallel()
 			connectTarget := make(chan string, 1)
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -539,6 +551,7 @@ func TestPinnedTransportPinsTargetThroughSOCKSProxy(t *testing.T) {
 }
 
 func TestPinnedTransportAppliesLocalSSRFValidationBeforeProxying(t *testing.T) {
+	t.Parallel()
 	proxyURL := &url.URL{Scheme: "http", Host: "127.0.0.1:1"}
 	transport := newPinnedTransport(&http.Transport{
 		Proxy: http.ProxyURL(proxyURL),
@@ -556,6 +569,7 @@ func TestPinnedTransportAppliesLocalSSRFValidationBeforeProxying(t *testing.T) {
 }
 
 func TestPinnedTransportBoundsRebuildsUnderConcurrentReloads(t *testing.T) {
+	t.Parallel()
 	router, err := NewRouter(Config{Default: Direct})
 	if err != nil {
 		t.Fatal(err)
@@ -600,6 +614,7 @@ func refusingPinner(t *testing.T) destinationPinner {
 }
 
 func TestPinnedTransportHandsHostnameToATrustedProxy(t *testing.T) {
+	t.Parallel()
 	seen := make(chan string, 1)
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		seen <- request.Host
@@ -627,6 +642,7 @@ func TestPinnedTransportHandsHostnameToATrustedProxy(t *testing.T) {
 }
 
 func TestTrustedProxyStillRejectsSpecialHostnames(t *testing.T) {
+	t.Parallel()
 	reached := make(chan struct{}, 1)
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		reached <- struct{}{}
@@ -657,6 +673,7 @@ func TestTrustedProxyStillRejectsSpecialHostnames(t *testing.T) {
 }
 
 func TestTrustedProxyTransportDelegatesOnlyWhenAProxyIsConfigured(t *testing.T) {
+	t.Parallel()
 	seen := make(chan string, 1)
 	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		seen <- request.Host

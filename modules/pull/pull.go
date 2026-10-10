@@ -6,8 +6,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/babywbx/kiln/modules/apperr"
@@ -104,11 +107,7 @@ func (c *Client) Get(ctx context.Context, req Request) (Result, error) {
 }
 
 func (c *Client) Do(ctx context.Context, method string, req Request) (result Result, resultErr error) {
-	host := ""
-	if parsed, err := url.Parse(req.URL); err == nil {
-		host = parsed.Hostname()
-	}
-	ctx, trace := startRequestTrace(ctx, method, host)
+	ctx, trace := startRequestTrace(ctx, method)
 	defer func() {
 		trace.finish(result.StatusCode, resultErr)
 	}()
@@ -118,15 +117,22 @@ func (c *Client) Do(ctx context.Context, method string, req Request) (result Res
 			abandon()
 		}
 	}()
-	if err := security.MediaHostOK(req.URL, c.allowed); err != nil {
+	httpReq, reqErr := http.NewRequestWithContext(proxyegress.WithChannelID(ctx, req.ChannelID), method, req.URL, nil)
+	if reqErr != nil {
+		if err := security.MediaHostOK(req.URL, c.allowed); err != nil {
+			return Result{}, apperr.Wrap(apperr.CodeForbidden, 403, "upstream host not allowed", err)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			return Result{}, apperr.New(apperr.CodeInvalid, 400, "unsupported upstream method")
+		}
+		return Result{}, apperr.Wrap(apperr.CodeInvalid, 400, "bad upstream url", reqErr)
+	}
+	trace.setHost(httpReq.URL.Hostname())
+	if err := security.MediaHostURLOK(httpReq.URL, c.allowed); err != nil {
 		return Result{}, apperr.Wrap(apperr.CodeForbidden, 403, "upstream host not allowed", err)
 	}
 	if method != http.MethodGet && method != http.MethodHead {
 		return Result{}, apperr.New(apperr.CodeInvalid, 400, "unsupported upstream method")
-	}
-	httpReq, err := http.NewRequestWithContext(proxyegress.WithChannelID(ctx, req.ChannelID), method, req.URL, nil)
-	if err != nil {
-		return Result{}, apperr.Wrap(apperr.CodeInvalid, 400, "bad upstream url", err)
 	}
 	if req.UserAgent != "" {
 		httpReq.Header.Set("User-Agent", req.UserAgent)
@@ -138,8 +144,13 @@ func (c *Client) Do(ctx context.Context, method string, req Request) (result Res
 			}
 		}
 	}
-	headerOrigin := req.HeaderOrigin
-	if headerOrigin != "" && sameOrigin(req.URL, headerOrigin) {
+	var originURL *url.URL
+	if req.HeaderOrigin != "" {
+		if parsedOrigin, err := url.Parse(req.HeaderOrigin); err == nil {
+			originURL = parsedOrigin
+		}
+	}
+	if originURL != nil && len(req.Headers) > 0 && sameOriginURL(httpReq.URL, originURL) {
 		for k, v := range req.Headers {
 			if k != "" && v != "" {
 				httpReq.Header.Set(k, v)
@@ -151,10 +162,10 @@ func (c *Client) Do(ctx context.Context, method string, req Request) (result Res
 	proxyID := proxyegress.Direct
 	reason := "fallback"
 	if c.router != nil {
-		d := c.router.Resolve(req.URL, req.ChannelID)
+		d := c.router.ResolveURL(httpReq.URL, req.URL, req.ChannelID)
 		proxyID, reason = d.ProxyID, d.Reason
 	}
-	client := c.pinnedClient(headerOrigin, req.Headers, req.StopRedirect, req.UpgradeInsecureRedirects)
+	client := c.pinnedClient(originURL, req.Headers, req.StopRedirect, req.UpgradeInsecureRedirects)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -181,7 +192,7 @@ func (c *Client) Do(ctx context.Context, method string, req Request) (result Res
 	}
 	return Result{
 		Body:          resp.Body,
-		Header:        resp.Header.Clone(),
+		Header:        resp.Header,
 		StatusCode:    resp.StatusCode,
 		ContentLength: resp.ContentLength,
 		ContentType:   resp.Header.Get("Content-Type"),
@@ -343,7 +354,7 @@ func (c *Client) UpgradeInsecureURL(u *url.URL) bool {
 }
 
 func (c *Client) pinnedClient(
-	headerOrigin string,
+	originURL *url.URL,
 	customHeaders map[string]string,
 	stopRedirect bool,
 	upgradeInsecure bool,
@@ -368,7 +379,7 @@ func (c *Client) pinnedClient(
 			if len(via) >= 8 {
 				return fmt.Errorf("too many redirects")
 			}
-			if !sameOrigin(req.URL.String(), headerOrigin) {
+			if !sameOriginURL(req.URL, originURL) {
 				for name := range customHeaders {
 					req.Header.Del(name)
 				}
@@ -405,24 +416,24 @@ func isLocalOrSpecialHost(host string) bool {
 	if strings.Contains(host, "%") || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
 		return false
 	}
-	return !security.IsPublicIP(ip)
+	return !security.IsPublicAddr(addr)
 }
 
-func sameOrigin(left, right string) bool {
-	a, err := url.Parse(left)
-	if err != nil || a.Hostname() == "" {
+func sameOriginURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
 		return false
 	}
-	b, err := url.Parse(right)
-	if err != nil || b.Hostname() == "" {
+	hostA := a.Hostname()
+	hostB := b.Hostname()
+	if hostA == "" || hostB == "" {
 		return false
 	}
 	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		strings.EqualFold(strings.TrimSuffix(a.Hostname(), "."), strings.TrimSuffix(b.Hostname(), ".")) &&
+		strings.EqualFold(strings.TrimSuffix(hostA, "."), strings.TrimSuffix(hostB, ".")) &&
 		originPort(a) == originPort(b)
 }
 
@@ -440,17 +451,48 @@ func originPort(u *url.URL) string {
 }
 
 type stallGuard struct {
-	rc      io.ReadCloser
-	obs     *observe.Service
-	stall   time.Duration
-	watch   *time.Timer
-	abandon context.CancelFunc
+	rc           io.ReadCloser
+	obs          *observe.Service
+	stall        time.Duration
+	started      time.Time
+	lastActivity atomic.Int64
+	closed       atomic.Bool
+	mu           sync.Mutex
+	watch        *time.Timer
+	abandon      context.CancelFunc
 }
 
 func newStallGuard(
 	rc io.ReadCloser, obs *observe.Service, stall time.Duration, abandon context.CancelFunc,
 ) *stallGuard {
-	return &stallGuard{rc: rc, obs: obs, stall: stall, watch: time.AfterFunc(stall, abandon), abandon: abandon}
+	s := &stallGuard{
+		rc:      rc,
+		obs:     obs,
+		stall:   stall,
+		started: time.Now(),
+		abandon: abandon,
+	}
+	s.mu.Lock()
+	s.watch = time.AfterFunc(stall, s.checkStall)
+	s.mu.Unlock()
+	return s
+}
+
+func (s *stallGuard) checkStall() {
+	if s.closed.Load() {
+		return
+	}
+	elapsed := time.Since(s.started) - time.Duration(s.lastActivity.Load())
+	rem := s.stall - elapsed
+	if rem <= 0 {
+		s.abandon()
+		return
+	}
+	s.mu.Lock()
+	if !s.closed.Load() && s.watch != nil {
+		s.watch.Reset(rem)
+	}
+	s.mu.Unlock()
 }
 
 func (s *stallGuard) Read(p []byte) (int, error) {
@@ -459,13 +501,18 @@ func (s *stallGuard) Read(p []byte) (int, error) {
 		if s.obs != nil {
 			s.obs.AddBytesIn(int64(n))
 		}
-		s.watch.Reset(s.stall)
+		s.lastActivity.Store(int64(time.Since(s.started)))
 	}
 	return n, err
 }
 
 func (s *stallGuard) Close() error {
-	s.watch.Stop()
+	s.closed.Store(true)
+	s.mu.Lock()
+	if s.watch != nil {
+		s.watch.Stop()
+	}
+	s.mu.Unlock()
 	s.abandon()
 	return s.rc.Close()
 }

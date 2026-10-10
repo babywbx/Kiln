@@ -1,6 +1,9 @@
 package egress
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestRewritePlaylistProxiesWhenDecisionSaysSo(t *testing.T) {
 	in := `#EXTM3U
@@ -11,15 +14,15 @@ https://cdn.example/x.ts
 `
 	allowed := map[string]struct{}{"origin.example": {}}
 	out, err := RewritePlaylist(in, "http://origin.example/live/index.m3u8", "/v1/play/ch/u/", allowed, func(abs string) bool {
-		return !contains(abs, "cdn.example")
+		return !strings.Contains(abs, "cdn.example")
 	}, func(string) string { return "signed" })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(out, "/v1/play/ch/u/") {
+	if !strings.Contains(out, "/v1/play/ch/u/") {
 		t.Fatalf("expected proxy rewrite: %s", out)
 	}
-	if !contains(out, "https://cdn.example/x.ts") {
+	if !strings.Contains(out, "https://cdn.example/x.ts") {
 		t.Fatalf("expected external host left intact: %s", out)
 	}
 }
@@ -36,7 +39,7 @@ https://cdn.example/x.ts
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(out, "/v1/play/ch/u/") {
+	if !strings.Contains(out, "/v1/play/ch/u/") {
 		t.Fatalf("expected rewrite all: %s", out)
 	}
 }
@@ -66,7 +69,7 @@ func TestRewritePlaylistFailsClosedForForbiddenTargets(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected forbidden target error")
 			}
-			if contains(out, test.target) {
+			if strings.Contains(out, test.target) {
 				t.Fatalf("forbidden target leaked in output: %s", out)
 			}
 		})
@@ -88,7 +91,7 @@ func TestRewritePlaylistAllowsExplicitPrivateTarget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !contains(out, "/v1/play/ch/u/") || contains(out, test.target) {
+		if !strings.Contains(out, "/v1/play/ch/u/") || strings.Contains(out, test.target) {
 			t.Fatalf("explicit private target was not rewritten: %s", out)
 		}
 	}
@@ -103,22 +106,9 @@ func TestRewritePlaylistPassthroughKeepsForbiddenTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(out, target) {
+	if !strings.Contains(out, target) {
 		t.Fatalf("passthrough target changed: %s", out)
 	}
-}
-
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && indexOf(s, sub) >= 0
-}
-
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
 }
 
 func TestUpstreamRoundTripKeepsMediaExtension(t *testing.T) {
@@ -135,7 +125,7 @@ func TestUpstreamRoundTripKeepsMediaExtension(t *testing.T) {
 	}
 	for _, test := range tests {
 		encoded := EncodeUpstream(test.absolute)
-		if test.suffix != "" && !hasSuffix(encoded, test.suffix) {
+		if test.suffix != "" && !strings.HasSuffix(encoded, test.suffix) {
 			t.Fatalf("EncodeUpstream(%q) = %q, want suffix %q", test.absolute, encoded, test.suffix)
 		}
 		decoded, err := DecodeUpstream(encoded)
@@ -146,8 +136,4 @@ func TestUpstreamRoundTripKeepsMediaExtension(t *testing.T) {
 			t.Fatalf("round trip = %q, want %q", decoded, test.absolute)
 		}
 	}
-}
-
-func hasSuffix(s, suffix string) bool {
-	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }

@@ -9,9 +9,11 @@ import (
 
 type requestTrace struct{}
 
-func startRequestTrace(ctx context.Context, _, _ string) (context.Context, requestTrace) {
+func startRequestTrace(ctx context.Context, _ string) (context.Context, requestTrace) {
 	return ctx, requestTrace{}
 }
+
+func (requestTrace) setHost(string) {}
 
 func (requestTrace) finish(int, error) {}
 

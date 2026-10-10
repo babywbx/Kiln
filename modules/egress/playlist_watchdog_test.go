@@ -17,11 +17,11 @@ func TestWatchPlaylistProgressAcceptsAdvancingPlaylist(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- watchPlaylistProgress(ctx, index, 10*time.Millisecond, 300*time.Millisecond)
+		done <- watchPlaylistProgress(ctx, index, 3*time.Millisecond, 80*time.Millisecond)
 	}()
 
 	for sequence := 11; sequence <= 14; sequence++ {
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(12 * time.Millisecond)
 		writeMediaPlaylist(t, index, sequence, "seg_"+strconv.Itoa(sequence)+".ts")
 	}
 

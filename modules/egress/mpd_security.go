@@ -3,9 +3,12 @@ package egress
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,7 +21,19 @@ import (
 	"github.com/babywbx/kiln/modules/pull"
 )
 
-const maxFFmpegMPDBytes = 8 << 20
+const (
+	maxFFmpegMPDBytes                          = 8 << 20
+	tlsAlertHandshakeFailureMPD tls.AlertError = 40
+	tlsAlertInternalErrorMPD    tls.AlertError = 80
+)
+
+type transientMPDStatusError struct {
+	statusCode int
+	err        error
+}
+
+func (e *transientMPDStatusError) Error() string { return e.err.Error() }
+func (e *transientMPDStatusError) Unwrap() error { return e.err }
 
 var safeFFmpegRepresentationID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
@@ -39,15 +54,50 @@ func fetchPinnedMPD(ctx context.Context, opt DashOptions) (string, string, error
 		if ctx.Err() != nil {
 			return "", "", ctx.Err()
 		}
-		if attempt < 6 {
-			select {
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			case <-time.After(time.Duration(attempt) * 300 * time.Millisecond):
-			}
+		if attempt >= 6 || !transientMPDFetchError(err) {
+			return "", "", err
+		}
+		timer := time.NewTimer(time.Duration(attempt) * 300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", "", ctx.Err()
+		case <-timer.C:
 		}
 	}
 	return "", "", lastErr
+}
+
+func transientMPDFetchError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var statusErr *transientMPDStatusError
+	if errors.As(err, &statusErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsTimeout || dnsErr.IsTemporary
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return false
+	}
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return alertErr == tlsAlertInternalErrorMPD || alertErr == tlsAlertHandshakeFailureMPD
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if opErr.Op == "proxyconnect" {
+			return transientMPDFetchError(opErr.Err)
+		}
+		return true
+	}
+	var netErr net.Error
+	return (errors.As(err, &netErr) && netErr.Timeout()) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func fetchPinnedMPDAttempt(ctx context.Context, opt DashOptions, startURL string) (string, string, error) {
@@ -82,6 +132,13 @@ func fetchPinnedMPDAttempt(ctx context.Context, opt DashOptions, startURL string
 			next := base.ResolveReference(reference)
 			currentURL = next.String()
 			continue
+		}
+		if res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests {
+			_ = res.Body.Close()
+			return "", "", &transientMPDStatusError{
+				statusCode: res.StatusCode,
+				err:        fmt.Errorf("resolve mpd: upstream status %d", res.StatusCode),
+			}
 		}
 		body, err := io.ReadAll(io.LimitReader(res.Body, maxFFmpegMPDBytes+1))
 		_ = res.Body.Close()

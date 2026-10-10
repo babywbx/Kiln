@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,15 +156,30 @@ func TestFFmpegProxyFollowsRedirectsForInsecureUpgrade(t *testing.T) {
 	}
 }
 
-func TestFFprobeRoutesNestedDASHRequestsThroughGuardedProxy(t *testing.T) {
+var detectFFprobeDASH = sync.OnceValues(func() (string, error) {
 	ffprobe, err := exec.LookPath("ffprobe")
 	if err != nil {
-		t.Skip("ffprobe is not installed")
+		return "", errors.New("ffprobe is not installed")
 	}
 	demuxers, err := exec.Command(ffprobe, "-v", "quiet", "-demuxers").Output()
 	if err != nil || !strings.Contains(string(demuxers), " D  dash ") {
-		t.Skip("ffprobe does not include the DASH demuxer")
+		return "", errors.New("ffprobe does not include the DASH demuxer")
 	}
+	return ffprobe, nil
+})
+
+func requireFFprobeDASH(t *testing.T) string {
+	t.Helper()
+	ffprobe, err := detectFFprobeDASH()
+	if err != nil {
+		t.Skip(err.Error())
+	}
+	return ffprobe
+}
+
+func TestFFprobeRoutesNestedDASHRequestsThroughGuardedProxy(t *testing.T) {
+	t.Parallel()
+	ffprobe := requireFFprobeDASH(t)
 	var authorized atomic.Int64
 	var unauthorized atomic.Int64
 	files := http.FileServer(http.Dir(filepath.Join("..", "..", "testdata", "cenc", "h264")))
@@ -222,14 +238,8 @@ func TestFFprobeRoutesNestedDASHRequestsThroughGuardedProxy(t *testing.T) {
 }
 
 func TestFFprobeSendsHeadersToHTTPSDASHSegments(t *testing.T) {
-	ffprobe, err := exec.LookPath("ffprobe")
-	if err != nil {
-		t.Skip("ffprobe is not installed")
-	}
-	demuxers, err := exec.Command(ffprobe, "-v", "quiet", "-demuxers").Output()
-	if err != nil || !strings.Contains(string(demuxers), " D  dash ") {
-		t.Skip("ffprobe does not include the DASH demuxer")
-	}
+	t.Parallel()
+	ffprobe := requireFFprobeDASH(t)
 	var authorized atomic.Int64
 	var unauthorized atomic.Int64
 	files := http.FileServer(http.Dir(filepath.Join("..", "..", "testdata", "cenc", "h264")))
@@ -481,12 +491,17 @@ func TestRefreshFFmpegMPDReplacesDynamicSnapshot(t *testing.T) {
 }
 
 func TestRefreshFFmpegMPDKeepsSnapshotAfterHeaderOriginChange(t *testing.T) {
+	var attempts atomic.Int64
+	refreshedTwice := make(chan struct{})
 	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `<MPD type="dynamic"><Period/></MPD>`)
+		if attempts.Add(1) == 2 {
+			close(refreshedTwice)
+		}
 	}))
 	defer destination.Close()
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Redirect(w, nil, destination.URL+"/live.mpd", http.StatusFound)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, destination.URL+"/live.mpd", http.StatusFound)
 	}))
 	defer origin.Close()
 
@@ -502,9 +517,20 @@ func TestRefreshFFmpegMPDKeepsSnapshotAfterHeaderOriginChange(t *testing.T) {
 		Pull:      pull.New(pull.Options{Allowed: map[string]struct{}{"127.0.0.1": {}}}),
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	go refreshFFmpegMPD(ctx, options, path, origin.URL, options.Headers, nil, 10*time.Millisecond, logger)
-	time.Sleep(100 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		refreshFFmpegMPD(ctx, options, path, origin.URL, options.Headers, nil, 2*time.Millisecond, logger)
+		close(done)
+	}()
+	select {
+	case <-refreshedTwice:
+	case <-time.After(2 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for cross-origin refresh attempts")
+	}
 	cancel()
+	<-done
 	body, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

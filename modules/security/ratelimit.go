@@ -8,11 +8,12 @@ import (
 const maxLimiterBuckets = 65536
 
 type Limiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	buckets map[string]*bucket
-	nextGC  time.Time
+	mu         sync.Mutex
+	limit      int
+	maxBuckets int
+	window     time.Duration
+	buckets    map[string]*bucket
+	nextGC     time.Time
 }
 
 type bucket struct {
@@ -21,14 +22,22 @@ type bucket struct {
 }
 
 func NewLimiter(perMin int) *Limiter {
+	return newLimiter(perMin, maxLimiterBuckets)
+}
+
+func newLimiter(perMin, maxBuckets int) *Limiter {
 	if perMin <= 0 {
 		perMin = 20
 	}
+	if maxBuckets <= 0 {
+		maxBuckets = maxLimiterBuckets
+	}
 	return &Limiter{
-		limit:   perMin,
-		window:  time.Minute,
-		buckets: map[string]*bucket{},
-		nextGC:  time.Now().Add(time.Minute),
+		limit:      perMin,
+		maxBuckets: maxBuckets,
+		window:     time.Minute,
+		buckets:    map[string]*bucket{},
+		nextGC:     time.Now().Add(time.Minute),
 	}
 }
 
@@ -46,11 +55,12 @@ func (l *Limiter) Allow(key string) bool {
 	}
 	b, ok := l.buckets[key]
 	if ok && now.Sub(b.start) >= l.window {
-		l.buckets[key] = &bucket{count: 1, start: now}
+		b.count = 1
+		b.start = now
 		return true
 	}
 	if !ok {
-		if len(l.buckets) >= maxLimiterBuckets {
+		if len(l.buckets) >= l.maxBuckets {
 			return false
 		}
 		l.buckets[key] = &bucket{count: 1, start: now}

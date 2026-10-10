@@ -11,6 +11,7 @@ import (
 
 type videoRep struct {
 	full      string
+	spanIdx   int
 	id        string
 	bandwidth int
 	height    int
@@ -18,28 +19,47 @@ type videoRep struct {
 }
 
 type audioRep struct {
-	full string
-	id   string
+	full    string
+	spanIdx int
+	id      string
 }
 
 var (
 	repTagRe            = regexp.MustCompile(`(?s)<Representation\b[^>]*?/>|<Representation\b[^>]*>.*?</Representation>`)
 	attrRe              = regexp.MustCompile(`(\w+)="([^"]*)"`)
 	baseURLRe           = regexp.MustCompile(`(?i)<BaseURL>[^<]*</BaseURL>`)
+	baseURLInnerRe      = regexp.MustCompile(`(?i)<BaseURL>([^<]*)</BaseURL>`)
 	segmentTimelineRe   = regexp.MustCompile(`(?is)<SegmentTimeline>\s*(.*?)\s*</SegmentTimeline>`)
 	segmentTimelineSRe  = regexp.MustCompile(`(?is)<S\b[^>]*?/>`)
 	adaptationSetRe     = regexp.MustCompile(`(?is)<AdaptationSet\b[^>]*?/>|<AdaptationSet\b[^>]*>.*?</AdaptationSet>`)
+	xmlEscaper          = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
 	defaultTimelineKeep = 10
 )
 
 func dropEmptyAdaptationSets(mpd string) string {
-	out := mpd
-	for _, set := range adaptationSetRe.FindAllString(mpd, -1) {
-		if !repTagRe.MatchString(set) {
-			out = strings.Replace(out, set, "", 1)
-		}
+	spans := adaptationSetRe.FindAllStringIndex(mpd, -1)
+	if len(spans) == 0 {
+		return mpd
 	}
-	return out
+	var b strings.Builder
+	cursor := 0
+	dropped := false
+	for _, span := range spans {
+		if repTagRe.MatchString(mpd[span[0]:span[1]]) {
+			continue
+		}
+		if !dropped {
+			b.Grow(len(mpd))
+			dropped = true
+		}
+		b.WriteString(mpd[cursor:span[0]])
+		cursor = span[1]
+	}
+	if !dropped {
+		return mpd
+	}
+	b.WriteString(mpd[cursor:])
+	return b.String()
 }
 
 type StreamPick struct {
@@ -133,16 +153,22 @@ func PickStreamsWithSelection(mpd string, preferHeight int, videoID, audioID str
 }
 
 func isDynamicMPD(mpd string) bool {
-	lower := strings.ToLower(mpd)
-	i := strings.Index(lower, "<mpd")
+	i := strings.Index(mpd, "<MPD")
 	if i < 0 {
-		return false
+		i = strings.Index(mpd, "<mpd")
+		if i < 0 {
+			lower := strings.ToLower(mpd)
+			i = strings.Index(lower, "<mpd")
+			if i < 0 {
+				return false
+			}
+		}
 	}
-	end := strings.Index(lower[i:], ">")
+	end := strings.IndexByte(mpd[i:], '>')
 	if end < 0 {
 		return false
 	}
-	open := lower[i : i+end+1]
+	open := strings.ToLower(mpd[i : i+end+1])
 	return strings.Contains(open, `type="dynamic"`)
 }
 
@@ -154,15 +180,16 @@ func FilterMPDForPackWithSelection(mpd, mpdURL string, preferHeight int, videoID
 	if !strings.Contains(mpd, "<MPD") && !strings.Contains(mpd, "<mpd") {
 		return "", "", fmt.Errorf("not an mpd document")
 	}
-	reps := repTagRe.FindAllString(mpd, -1)
-	if len(reps) == 0 {
+	repSpans := repTagRe.FindAllStringIndex(mpd, -1)
+	if len(repSpans) == 0 {
 		return mpd, "passthrough", nil
 	}
 
 	var videos []videoRep
 	var audios []audioRep
-	for _, r := range reps {
-		openEnd := strings.Index(r, ">")
+	for spanIdx, span := range repSpans {
+		r := mpd[span[0]:span[1]]
+		openEnd := strings.IndexByte(r, '>')
 		if openEnd < 0 {
 			continue
 		}
@@ -185,11 +212,11 @@ func FilterMPDForPackWithSelection(mpd, mpdURL string, preferHeight int, videoID
 			continue
 		}
 		if isAudio && !isVideo {
-			audios = append(audios, audioRep{full: r, id: id})
+			audios = append(audios, audioRep{full: r, spanIdx: spanIdx, id: id})
 			continue
 		}
 		if isVideo {
-			videos = append(videos, videoRep{full: r, id: id, bandwidth: bw, height: h, trick: trick})
+			videos = append(videos, videoRep{full: r, spanIdx: spanIdx, id: id, bandwidth: bw, height: h, trick: trick})
 			continue
 		}
 	}
@@ -201,10 +228,10 @@ func FilterMPDForPackWithSelection(mpd, mpdURL string, preferHeight int, videoID
 	if videoID != "" && chosenVideo == nil {
 		return "", "", fmt.Errorf("selected video representation %q is not present", videoID)
 	}
-	var keep []string
+	chosenVideoSpan := -1
 	note := "none"
 	if chosenVideo != nil {
-		keep = append(keep, chosenVideo.full)
+		chosenVideoSpan = chosenVideo.spanIdx
 		note = fmt.Sprintf("video id=%s height=%d bw=%d", chosenVideo.id, chosenVideo.height, chosenVideo.bandwidth)
 	}
 	chosenAudio := firstAudioByID(audios, audioID)
@@ -214,23 +241,24 @@ func FilterMPDForPackWithSelection(mpd, mpdURL string, preferHeight int, videoID
 	if audioID != "" && chosenAudio == nil {
 		return "", "", fmt.Errorf("selected audio representation %q is not present", audioID)
 	}
+	chosenAudioSpan := -1
 	if chosenAudio != nil {
-		keep = append(keep, chosenAudio.full)
+		chosenAudioSpan = chosenAudio.spanIdx
 		note += " +audio"
 	}
 
-	out := mpd
-	keepSet := map[string]struct{}{}
-	for _, k := range keep {
-		keepSet[k] = struct{}{}
-	}
-	for _, r := range reps {
-		if _, ok := keepSet[r]; ok {
+	var b strings.Builder
+	b.Grow(len(mpd))
+	cursor := 0
+	for spanIdx, span := range repSpans {
+		if spanIdx == chosenVideoSpan || spanIdx == chosenAudioSpan {
 			continue
 		}
-		out = strings.Replace(out, r, "", 1)
+		b.WriteString(mpd[cursor:span[0]])
+		cursor = span[1]
 	}
-	out = dropEmptyAdaptationSets(out)
+	b.WriteString(mpd[cursor:])
+	out := dropEmptyAdaptationSets(b.String())
 
 	base := resolveBaseURL(mpd, mpdURL)
 	if base != "" {
@@ -320,7 +348,7 @@ func trimSegmentTimelines(mpd string, keep int) (string, int) {
 }
 
 func resolveBaseURL(mpd, mpdURL string) string {
-	inner := regexp.MustCompile(`(?i)<BaseURL>([^<]*)</BaseURL>`).FindStringSubmatch(mpd)
+	inner := baseURLInnerRe.FindStringSubmatch(mpd)
 	ref := ""
 	if len(inner) == 2 {
 		ref = strings.TrimSpace(inner[1])
@@ -412,6 +440,5 @@ func dirURL(raw string) string {
 }
 
 func xmlEscape(s string) string {
-	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
-	return r.Replace(s)
+	return xmlEscaper.Replace(s)
 }

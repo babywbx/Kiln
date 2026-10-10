@@ -3,6 +3,7 @@ package egress
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -25,16 +26,16 @@ func TestFilterMPDForPackPrefer1080(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(out, `id="v5000000"`) {
+	if !strings.Contains(out, `id="v5000000"`) {
 		t.Fatalf("want 1080 kept: %s note=%s", out, note)
 	}
-	if contains(out, "TrickMode") || contains(out, `id="v1500000"`) {
+	if strings.Contains(out, "TrickMode") || strings.Contains(out, `id="v1500000"`) {
 		t.Fatalf("trick/low should drop: %s", out)
 	}
-	if !contains(out, "au1") {
+	if !strings.Contains(out, "au1") {
 		t.Fatalf("audio missing: %s", out)
 	}
-	if !contains(out, "http://cdn.example/live/6/") {
+	if !strings.Contains(out, "http://cdn.example/live/6/") {
 		t.Fatalf("resolved baseurl missing: %s", out)
 	}
 }
@@ -73,7 +74,7 @@ func TestFilterMPDForPackDropsEmptyAdaptationSets(t *testing.T) {
 			t.Fatalf("empty adaptation set survived:\n%s", s)
 		}
 	}
-	if contains(out, "TrickMode") || contains(out, `id="a128001"`) {
+	if strings.Contains(out, "TrickMode") || strings.Contains(out, `id="a128001"`) {
 		t.Fatalf("dropped representations still present:\n%s", out)
 	}
 }
@@ -125,7 +126,7 @@ func TestExplicitStreamSelectionIsUsedByFilterAndRemoteMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(out, `id="v50"`) || !contains(out, `id="a-yue"`) || contains(out, `id="v25"`) || contains(out, `id="a-en"`) {
+	if !strings.Contains(out, `id="v50"`) || !strings.Contains(out, `id="a-yue"`) || strings.Contains(out, `id="v25"`) || strings.Contains(out, `id="a-en"`) {
 		t.Fatalf("unexpected filtered MPD: %s", out)
 	}
 	pick, err := PickStreamsWithSelection(mpd, 0, "v50", "a-yue")
@@ -202,10 +203,10 @@ func TestTrimSegmentTimelinesKeepsTail(t *testing.T) {
 	if dropped != 3 {
 		t.Fatalf("dropped=%d want 3", dropped)
 	}
-	if contains(out, `t="1"`) || contains(out, `t="11"`) || contains(out, `t="21"`) {
+	if strings.Contains(out, `t="1"`) || strings.Contains(out, `t="11"`) || strings.Contains(out, `t="21"`) {
 		t.Fatalf("old S kept: %s", out)
 	}
-	if !contains(out, `t="31"`) || !contains(out, `t="41"`) {
+	if !strings.Contains(out, `t="31"`) || !strings.Contains(out, `t="41"`) {
 		t.Fatalf("tail missing: %s", out)
 	}
 }

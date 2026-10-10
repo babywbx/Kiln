@@ -19,6 +19,7 @@ import (
 )
 
 func TestClientReusesPinnedConnections(t *testing.T) {
+	t.Parallel()
 	const parallel = 8
 	var connections atomic.Int32
 	arrived := [2]chan struct{}{make(chan struct{}, parallel), make(chan struct{}, parallel)}
@@ -78,6 +79,7 @@ func TestClientReusesPinnedConnections(t *testing.T) {
 }
 
 func TestClientSharedTransportKeepsChannelRouting(t *testing.T) {
+	t.Parallel()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "direct")
 	}))
@@ -117,6 +119,7 @@ func TestClientSharedTransportKeepsChannelRouting(t *testing.T) {
 }
 
 func TestDefaultRequestRejectsHostnameResolvingToPrivateAddress(t *testing.T) {
+	t.Parallel()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("private"))
 	}))
@@ -132,6 +135,7 @@ func TestDefaultRequestRejectsHostnameResolvingToPrivateAddress(t *testing.T) {
 }
 
 func TestDefaultRequestRejectsSpecialDestinations(t *testing.T) {
+	t.Parallel()
 	client := New(Options{})
 	for _, rawURL := range []string{
 		"http://10.0.0.1/private",
@@ -148,6 +152,7 @@ func TestDefaultRequestRejectsSpecialDestinations(t *testing.T) {
 }
 
 func TestDefaultRequestRejectsPrivateRedirectDestination(t *testing.T) {
+	t.Parallel()
 	var origin *httptest.Server
 	origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/redirect" {
@@ -165,6 +170,7 @@ func TestDefaultRequestRejectsPrivateRedirectDestination(t *testing.T) {
 }
 
 func TestCustomHeadersFollowOnlyTheAuthorizedOrigin(t *testing.T) {
+	t.Parallel()
 	targetHeader := make(chan string, 1)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetHeader <- r.Header.Get("X-Channel-Secret")
@@ -209,6 +215,7 @@ func TestCustomHeadersFollowOnlyTheAuthorizedOrigin(t *testing.T) {
 }
 
 func TestCustomHeadersRequireAnExplicitOrigin(t *testing.T) {
+	t.Parallel()
 	received := make(chan string, 1)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		received <- r.Header.Get("X-Channel-Secret")
@@ -231,6 +238,7 @@ func TestCustomHeadersRequireAnExplicitOrigin(t *testing.T) {
 }
 
 func TestCrossOriginRedirectDoesNotForwardSourceQueryInReferer(t *testing.T) {
+	t.Parallel()
 	referer := make(chan string, 1)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		referer <- r.Referer()
@@ -255,6 +263,7 @@ func TestCrossOriginRedirectDoesNotForwardSourceQueryInReferer(t *testing.T) {
 }
 
 func TestMediaErrorPreservationIsNarrowAndOptIn(t *testing.T) {
+	t.Parallel()
 	const upstreamBody = "upstream-secret-body"
 	var connections atomic.Int32
 	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -338,6 +347,7 @@ func TestMediaErrorPreservationIsNarrowAndOptIn(t *testing.T) {
 }
 
 func TestPreservedMediaErrorDoesNotWaitForTricklingBody(t *testing.T) {
+	t.Parallel()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(errorBodyDrainLimit))
 		w.WriteHeader(http.StatusNotFound)
@@ -372,17 +382,18 @@ func TestPreservedMediaErrorDoesNotWaitForTricklingBody(t *testing.T) {
 }
 
 func TestSlowSegmentOutlivesTheStallWindowWhileBytesKeepArriving(t *testing.T) {
+	t.Parallel()
 	const chunks = 8
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		for range chunks {
 			_, _ = w.Write(make([]byte, 4<<10))
 			w.(http.Flusher).Flush()
-			time.Sleep(40 * time.Millisecond)
+			time.Sleep(10 * time.Millisecond)
 		}
 	}))
 	defer origin.Close()
 
-	client := New(Options{Allowed: map[string]struct{}{"127.0.0.1": {}}, StallTimeout: 150 * time.Millisecond})
+	client := New(Options{Allowed: map[string]struct{}{"127.0.0.1": {}}, StallTimeout: 45 * time.Millisecond})
 	data, _, err := client.GetBytesLimit(context.Background(), Request{URL: origin.URL}, 1<<20)
 	if err != nil {
 		t.Fatalf("steady transfer longer than the stall window failed: %v", err)
@@ -393,6 +404,7 @@ func TestSlowSegmentOutlivesTheStallWindowWhileBytesKeepArriving(t *testing.T) {
 }
 
 func TestStalledBodyFailsAfterTheStallWindow(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(make([]byte, 4<<10))
@@ -402,7 +414,7 @@ func TestStalledBodyFailsAfterTheStallWindow(t *testing.T) {
 	defer origin.Close()
 	defer close(release)
 
-	client := New(Options{Allowed: map[string]struct{}{"127.0.0.1": {}}, StallTimeout: 100 * time.Millisecond})
+	client := New(Options{Allowed: map[string]struct{}{"127.0.0.1": {}}, StallTimeout: 30 * time.Millisecond})
 	start := time.Now()
 	if _, _, err := client.GetBytesLimit(context.Background(), Request{URL: origin.URL}, 1<<20); err == nil {
 		t.Fatal("stalled upstream body was accepted")
@@ -413,6 +425,7 @@ func TestStalledBodyFailsAfterTheStallWindow(t *testing.T) {
 }
 
 func TestStalledNonSuccessBodiesStayBounded(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -433,7 +446,7 @@ func TestStalledNonSuccessBodiesStayBounded(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	client := New(Options{Allowed: map[string]struct{}{"127.0.0.1": {}}, StallTimeout: 100 * time.Millisecond})
+	client := New(Options{Allowed: map[string]struct{}{"127.0.0.1": {}}, StallTimeout: 30 * time.Millisecond})
 	start := time.Now()
 	if _, err := client.Get(ctx, Request{URL: origin.URL + "/error"}); err == nil {
 		t.Fatal("stalled upstream error body was accepted")
@@ -453,6 +466,7 @@ func TestStalledNonSuccessBodiesStayBounded(t *testing.T) {
 }
 
 func TestGetBytesReservesOldAndNewBuffersDuringGrowth(t *testing.T) {
+	t.Parallel()
 	body := make([]byte, 40<<10)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(body)
@@ -479,6 +493,7 @@ func TestGetBytesReservesOldAndNewBuffersDuringGrowth(t *testing.T) {
 }
 
 func TestGetBytesUsesKnownContentLengthAsOneExactAllocation(t *testing.T) {
+	t.Parallel()
 	body := make([]byte, 40<<10)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))

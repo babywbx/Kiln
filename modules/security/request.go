@@ -3,7 +3,16 @@ package security
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
+)
+
+var (
+	corsAllowWildcard = []string{"*"}
+	corsVaryOrigin    = []string{"Origin"}
+	corsAllowMethods  = []string{"GET, POST, PUT, DELETE, OPTIONS"}
+	corsAllowHeaders  = []string{"Authorization, Content-Type, X-Request-ID"}
+	corsMaxAge        = []string{"600"}
 )
 
 func ClientIP(r *http.Request) string {
@@ -18,7 +27,40 @@ func IsLocalHealthRequest(r *http.Request) bool {
 	if r.URL.Path != "/healthz" && r.URL.Path != "/readyz" {
 		return false
 	}
-	return net.ParseIP(ClientIP(r)).IsLoopback()
+	addr, err := netip.ParseAddr(ClientIP(r))
+	return err == nil && addr.Zone() == "" && addr.Unmap().IsLoopback()
+}
+
+func NormalizePublicHosts(allowed []string) []string {
+	if len(allowed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(allowed))
+	for _, candidate := range allowed {
+		candidate = strings.ToLower(strings.TrimSpace(candidate))
+		if candidate == "*" {
+			return []string{"*"}
+		}
+		out = append(out, strings.Trim(candidate, "[]"))
+	}
+	return out
+}
+
+func RequestHostAllowedNormalized(r *http.Request, normalized []string) bool {
+	if len(normalized) == 0 || normalized[0] == "*" {
+		return true
+	}
+	host := r.Host
+	if parsed, _, err := net.SplitHostPort(host); err == nil {
+		host = parsed
+	}
+	host = strings.Trim(host, "[]")
+	for _, candidate := range normalized {
+		if strings.EqualFold(candidate, host) {
+			return true
+		}
+	}
+	return false
 }
 
 func RequestHostAllowed(r *http.Request, allowed []string) bool {
@@ -29,10 +71,10 @@ func RequestHostAllowed(r *http.Request, allowed []string) bool {
 	if parsed, _, err := net.SplitHostPort(host); err == nil {
 		host = parsed
 	}
-	host = strings.ToLower(strings.Trim(host, "[]"))
+	host = strings.Trim(host, "[]")
 	for _, candidate := range allowed {
-		candidate = strings.ToLower(strings.TrimSpace(candidate))
-		if candidate == "*" || strings.Trim(candidate, "[]") == host {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" || strings.EqualFold(strings.Trim(candidate, "[]"), host) {
 			return true
 		}
 	}
@@ -60,13 +102,14 @@ func ApplyCORS(w http.ResponseWriter, r *http.Request, allowed []string) {
 	if !matched {
 		return
 	}
+	h := w.Header()
 	if len(allowed) == 1 && allowed[0] == "*" {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		h["Access-Control-Allow-Origin"] = corsAllowWildcard
 	} else {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Vary", "Origin")
+		h["Access-Control-Allow-Origin"] = []string{origin}
+		h["Vary"] = corsVaryOrigin
 	}
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID")
-	w.Header().Set("Access-Control-Max-Age", "600")
+	h["Access-Control-Allow-Methods"] = corsAllowMethods
+	h["Access-Control-Allow-Headers"] = corsAllowHeaders
+	h["Access-Control-Max-Age"] = corsMaxAge
 }

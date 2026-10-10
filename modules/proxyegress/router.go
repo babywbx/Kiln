@@ -1,6 +1,7 @@
 package proxyegress
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"fmt"
@@ -8,8 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -69,20 +72,31 @@ type Decision struct {
 	ProxyResolves bool
 }
 
-type Router struct {
-	mu         sync.RWMutex
+type compiledRule struct {
+	kind      RuleKind
+	pattern   string
+	lowerHost string
+	dotSuffix string
+	regex     *regexp.Regexp
+	proxyID   string
+	reason    string
+}
+
+type routerSnapshot struct {
 	generation uint64
 	cfg        Config
 	profiles   map[string]*url.URL
-	rules      []Rule
-	clients    map[string]*http.Client
+	rules      []compiledRule
+	transports map[string]*http.Transport
+}
+
+type Router struct {
+	reloadMu sync.Mutex
+	snap     atomic.Pointer[routerSnapshot]
 }
 
 func NewRouter(cfg Config) (*Router, error) {
-	r := &Router{
-		profiles: map[string]*url.URL{},
-		clients:  map[string]*http.Client{},
-	}
+	r := &Router{}
 	if err := r.Reload(cfg); err != nil {
 		return nil, err
 	}
@@ -104,7 +118,7 @@ func (r *Router) Reload(cfg Config) error {
 	default:
 		return fmt.Errorf("invalid playlist policy %q", cfg.PlaylistPolicy)
 	}
-	profs := map[string]*url.URL{}
+	profs := make(map[string]*url.URL, len(cfg.Profiles))
 	for _, p := range cfg.Profiles {
 		if p.Disabled {
 			continue
@@ -132,6 +146,7 @@ func (r *Router) Reload(cfg Config) error {
 		}
 	}
 	rules := append([]Rule(nil), cfg.Rules...)
+	regexByRule := make([]*regexp.Regexp, len(rules))
 	for i := range rules {
 		rule := &rules[i]
 		if rule.Disabled {
@@ -154,105 +169,176 @@ func (r *Router) Reload(cfg Config) error {
 		switch rule.Kind {
 		case KindHostSuffix, KindHostExact, KindChannel:
 		case KindHostRegex, KindURLRegex:
-			if _, err := regexp.Compile(rule.Pattern); err != nil {
+			re, err := regexp.Compile(rule.Pattern)
+			if err != nil {
 				return fmt.Errorf("egress rule %q pattern: %w", rule.ID, err)
 			}
+			regexByRule[i] = re
 		default:
 			return fmt.Errorf("egress rule %q has invalid kind %q", rule.ID, rule.Kind)
 		}
 	}
-	for i := 0; i < len(rules); i++ {
-		for j := i + 1; j < len(rules); j++ {
-			if rules[j].Priority < rules[i].Priority {
-				rules[i], rules[j] = rules[j], rules[i]
-			}
-		}
+	type indexedRule struct {
+		rule Rule
+		re   *regexp.Regexp
 	}
-	r.mu.Lock()
-	oldClients := r.clients
-	r.cfg = cfg
-	r.profiles = profs
-	r.rules = rules
-	r.clients = map[string]*http.Client{}
-	r.generation++
-	r.mu.Unlock()
-	for _, client := range oldClients {
-		client.CloseIdleConnections()
+	indexed := make([]indexedRule, len(rules))
+	for i, rule := range rules {
+		indexed[i] = indexedRule{rule: rule, re: regexByRule[i]}
 	}
-	return nil
-}
-
-func (r *Router) Config() Config {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.cfg
-}
-
-func (r *Router) Resolve(targetURL, channelID string) Decision {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.resolveLocked(targetURL, channelID)
-}
-
-func (r *Router) resolveLocked(targetURL, channelID string) Decision {
-	u, err := url.Parse(targetURL)
-	if err != nil || u.Host == "" {
-		return Decision{ProxyID: Direct, Reason: "invalid-url", Rewrite: r.cfg.PlaylistPolicy == PolicyRewrite}
-	}
-	host := strings.ToLower(u.Hostname())
-	proxyID := r.cfg.Default
-	reason := "default"
-
-	for _, rule := range r.rules {
+	slices.SortStableFunc(indexed, func(a, b indexedRule) int {
+		return cmp.Compare(a.rule.Priority, b.rule.Priority)
+	})
+	compiled := make([]compiledRule, 0, len(indexed))
+	for _, item := range indexed {
+		rule := item.rule
 		if rule.Disabled {
 			continue
 		}
 		if rule.Pattern == "" && rule.Kind != KindChannel {
 			continue
 		}
-		match := false
 		kind := rule.Kind
 		if kind == "" {
 			kind = KindHostSuffix
 		}
+		proxyID := rule.ProxyID
+		if proxyID == "" {
+			proxyID = Direct
+		}
+		cr := compiledRule{
+			kind:    kind,
+			pattern: rule.Pattern,
+			regex:   item.re,
+			proxyID: proxyID,
+			reason:  string(kind) + ":" + rule.Pattern,
+		}
 		switch kind {
 		case KindHostExact:
-			match = host == strings.ToLower(rule.Pattern)
+			cr.lowerHost = strings.ToLower(rule.Pattern)
 		case KindHostSuffix:
-			match = matchHostSuffix(host, rule.Pattern)
-		case KindHostRegex:
-			if re, err := regexp.Compile(rule.Pattern); err == nil {
-				match = re.MatchString(host)
+			trimmed := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(rule.Pattern, ".")))
+			if trimmed == "" {
+				continue
 			}
+			cr.lowerHost = trimmed
+			cr.dotSuffix = "." + trimmed
+		}
+		compiled = append(compiled, cr)
+	}
+
+	transports := make(map[string]*http.Transport, len(profs)+1)
+	directClient, err := buildClient(nil, 0)
+	if err != nil {
+		return err
+	}
+	transports[Direct] = directClient.Transport.(*http.Transport)
+	for id, proxyURL := range profs {
+		client, buildErr := buildClient(proxyURL, 0)
+		if buildErr != nil {
+			return buildErr
+		}
+		transports[id] = client.Transport.(*http.Transport)
+	}
+
+	r.reloadMu.Lock()
+	old := r.snap.Load()
+	var gen uint64 = 1
+	if old != nil {
+		gen = old.generation + 1
+	}
+	r.snap.Store(&routerSnapshot{
+		generation: gen,
+		cfg:        cfg,
+		profiles:   profs,
+		rules:      compiled,
+		transports: transports,
+	})
+	r.reloadMu.Unlock()
+
+	if old != nil {
+		for _, tr := range old.transports {
+			tr.CloseIdleConnections()
+		}
+	}
+	return nil
+}
+
+func (r *Router) Config() Config {
+	snap := r.snap.Load()
+	if snap == nil {
+		return Config{}
+	}
+	return snap.cfg
+}
+
+func (r *Router) Resolve(targetURL, channelID string) Decision {
+	snap := r.snap.Load()
+	if snap == nil {
+		return Decision{ProxyID: Direct, Reason: "uninitialized"}
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil || u.Host == "" {
+		return Decision{ProxyID: Direct, Reason: "invalid-url", Rewrite: snap.cfg.PlaylistPolicy == PolicyRewrite}
+	}
+	return snap.resolveParsed(u, targetURL, channelID)
+}
+
+func (r *Router) ResolveURL(u *url.URL, rawURL, channelID string) Decision {
+	snap := r.snap.Load()
+	if snap == nil {
+		return Decision{ProxyID: Direct, Reason: "uninitialized"}
+	}
+	if u == nil || u.Host == "" {
+		return Decision{ProxyID: Direct, Reason: "invalid-url", Rewrite: snap.cfg.PlaylistPolicy == PolicyRewrite}
+	}
+	return snap.resolveParsed(u, rawURL, channelID)
+}
+
+func (s *routerSnapshot) resolveParsed(u *url.URL, rawURL, channelID string) Decision {
+	host := strings.ToLower(u.Hostname())
+	proxyID := s.cfg.Default
+	reason := "default"
+
+	for i := range s.rules {
+		rule := &s.rules[i]
+		match := false
+		switch rule.kind {
+		case KindHostExact:
+			match = host == rule.lowerHost
+		case KindHostSuffix:
+			match = host != "" && (host == rule.lowerHost || strings.HasSuffix(host, rule.dotSuffix))
+		case KindHostRegex:
+			match = rule.regex != nil && rule.regex.MatchString(host)
 		case KindChannel:
-			match = channelID != "" && channelID == rule.Pattern
+			match = channelID != "" && channelID == rule.pattern
 		case KindURLRegex:
-			if re, err := regexp.Compile(rule.Pattern); err == nil {
-				match = re.MatchString(targetURL)
+			if rule.regex != nil {
+				if rawURL == "" {
+					rawURL = u.String()
+				}
+				match = rule.regex.MatchString(rawURL)
 			}
 		}
 		if !match {
 			continue
 		}
-		proxyID = rule.ProxyID
-		if proxyID == "" {
-			proxyID = Direct
-		}
-		reason = string(kind) + ":" + rule.Pattern
+		proxyID = rule.proxyID
+		reason = rule.reason
 		break
 	}
 
 	d := Decision{ProxyID: proxyID, Reason: reason}
 	if proxyID != Direct {
-		if u, ok := r.profiles[proxyID]; ok {
-			d.ProxyURL = u
+		if proxyURL, ok := s.profiles[proxyID]; ok {
+			d.ProxyURL = proxyURL
 		} else {
 			d.ProxyID = Direct
 			d.Reason = reason + "|missing-profile"
 		}
 	}
-	d.ProxyResolves = r.cfg.TrustProxyDNS && d.ProxyURL != nil
-	switch r.cfg.PlaylistPolicy {
+	d.ProxyResolves = s.cfg.TrustProxyDNS && d.ProxyURL != nil
+	switch s.cfg.PlaylistPolicy {
 	case PolicyPassthrough:
 		d.Rewrite = false
 	case PolicyAuto:
@@ -283,21 +369,20 @@ func (r *Router) ClientForProxy(proxyID string, timeout time.Duration) (*http.Cl
 	if proxyID == "" {
 		proxyID = Direct
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	decision := Decision{ProxyID: proxyID}
+	snap := r.snap.Load()
+	if snap == nil {
+		return nil, fmt.Errorf("router uninitialized")
+	}
 	if proxyID != Direct {
-		proxyURL, ok := r.profiles[proxyID]
-		if !ok {
+		if _, ok := snap.profiles[proxyID]; !ok {
 			return nil, fmt.Errorf("unknown proxy %q", proxyID)
 		}
-		decision.ProxyURL = proxyURL
 	}
-	fixed, err := r.fixedClientLocked(decision)
-	if err != nil {
-		return nil, err
+	transport, ok := snap.transports[proxyID]
+	if !ok {
+		return nil, fmt.Errorf("unknown proxy %q", proxyID)
 	}
-	return &http.Client{Timeout: timeout, Transport: fixed.Transport}, nil
+	return &http.Client{Timeout: timeout, Transport: transport}, nil
 }
 
 type routingTransport struct {
@@ -306,42 +391,41 @@ type routingTransport struct {
 }
 
 func (t *routingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	_, transport, _, err := t.router.transportFor(req.URL.String(), t.channelID)
+	_, transport, _, err := t.router.transportForRequest(req.URL, "", t.channelID)
 	if err != nil {
 		return nil, err
 	}
 	return transport.RoundTrip(req)
 }
 
-func (r *Router) fixedClientLocked(d Decision) (*http.Client, error) {
-	key := d.ProxyID
+func (r *Router) transportFor(targetURL, channelID string) (Decision, *http.Transport, uint64, error) {
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		u = nil
+	}
+	return r.transportForRequest(u, targetURL, channelID)
+}
+
+func (r *Router) transportForRequest(u *url.URL, rawURL, channelID string) (Decision, *http.Transport, uint64, error) {
+	snap := r.snap.Load()
+	if snap == nil {
+		return Decision{}, nil, 0, fmt.Errorf("router uninitialized")
+	}
+	var decision Decision
+	if u == nil || u.Host == "" {
+		decision = Decision{ProxyID: Direct, Reason: "invalid-url", Rewrite: snap.cfg.PlaylistPolicy == PolicyRewrite}
+	} else {
+		decision = snap.resolveParsed(u, rawURL, channelID)
+	}
+	key := decision.ProxyID
 	if key == "" {
 		key = Direct
 	}
-	if c, ok := r.clients[key]; ok {
-		return c, nil
-	}
-	c, err := buildClient(d.ProxyURL, 0)
-	if err != nil {
-		return nil, err
-	}
-	r.clients[key] = c
-	return c, nil
-}
-
-func (r *Router) transportFor(targetURL, channelID string) (Decision, *http.Transport, uint64, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	decision := r.resolveLocked(targetURL, channelID)
-	client, err := r.fixedClientLocked(decision)
-	if err != nil {
-		return Decision{}, nil, 0, err
-	}
-	transport, ok := client.Transport.(*http.Transport)
+	transport, ok := snap.transports[key]
 	if !ok {
-		return Decision{}, nil, 0, fmt.Errorf("unsupported transport %T", client.Transport)
+		return Decision{}, nil, 0, fmt.Errorf("unknown proxy %q", key)
 	}
-	return decision, transport, r.generation, nil
+	return decision, transport, snap.generation, nil
 }
 
 func buildClient(proxyURL *url.URL, dialTimeout time.Duration) (*http.Client, error) {
@@ -401,15 +485,17 @@ func compatTLSForProxy(tr *http.Transport) {
 	tr.TLSClientConfig = UpstreamTLSConfig()
 }
 
-func matchHostSuffix(host, pattern string) bool {
-	host = strings.ToLower(strings.TrimSpace(host))
-	pattern = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(pattern, ".")))
-	if host == "" || pattern == "" {
-		return false
-	}
-	return host == pattern || strings.HasSuffix(host, "."+pattern)
-}
-
 func (r *Router) ShouldRewriteURL(abs, channelID string) bool {
-	return r.Resolve(abs, channelID).Rewrite
+	snap := r.snap.Load()
+	if snap == nil {
+		return true
+	}
+	switch snap.cfg.PlaylistPolicy {
+	case PolicyPassthrough:
+		return false
+	case PolicyAuto:
+		return r.Resolve(abs, channelID).Rewrite
+	default:
+		return true
+	}
 }

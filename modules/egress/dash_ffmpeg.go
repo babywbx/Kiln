@@ -470,9 +470,21 @@ func redactLogError(err error) string {
 func waitPlaylistReady(ctx context.Context, job *DashJob, workDir string, timeout time.Duration, stderr *ffmpegStderr) error {
 	deadline := time.Now().Add(timeout)
 	index := filepath.Join(workDir, "index.m3u8")
+	poll := 30 * time.Millisecond
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for time.Now().Before(deadline) {
 		if readyPlaylist(index, workDir) {
 			return nil
+		}
+		if timer == nil {
+			timer = time.NewTimer(poll)
+		} else {
+			timer.Reset(poll)
 		}
 		select {
 		case <-ctx.Done():
@@ -489,7 +501,10 @@ func waitPlaylistReady(ctx context.Context, job *DashJob, workDir string, timeou
 				return fmt.Errorf("%w: %s", err, msg)
 			}
 			return err
-		case <-time.After(150 * time.Millisecond):
+		case <-timer.C:
+		}
+		if poll < 150*time.Millisecond {
+			poll = min(poll*2, 150*time.Millisecond)
 		}
 	}
 	msg := stderr.tail()

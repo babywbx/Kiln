@@ -6,11 +6,10 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strings"
 )
 
-var fixedSpecialUsePrefixes = []netip.Prefix{
+var fixedSpecialUsePrefixes4 = [...]netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("192.0.0.0/24"),
@@ -23,6 +22,9 @@ var fixedSpecialUsePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+var fixedSpecialUsePrefixes6 = [...]netip.Prefix{
 	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("100::/64"),
@@ -36,7 +38,15 @@ var fixedSpecialUsePrefixes = []netip.Prefix{
 }
 
 func MediaHostOK(rawURL string, allowedPrivate map[string]struct{}) error {
-	_, host, err := parseMediaURL(rawURL)
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid url")
+	}
+	return MediaHostURLOK(u, allowedPrivate)
+}
+
+func MediaHostURLOK(u *url.URL, allowedPrivate map[string]struct{}) error {
+	host, err := validateMediaURL(u)
 	if err != nil {
 		return err
 	}
@@ -44,9 +54,8 @@ func MediaHostOK(rawURL string, allowedPrivate map[string]struct{}) error {
 	if !mediaHostnameAllowed(host, explicitlyAllowed) {
 		return fmt.Errorf("host not allowed: %s", host)
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		address, ok := canonicalIP(ip)
-		if !ok || fixedDestination(address) {
+	if address, ok := parseHostAddr(host); ok {
+		if fixedDestination(address) {
 			return fmt.Errorf("host not allowed: %s", host)
 		}
 		if address.IsLoopback() || address.IsPrivate() {
@@ -54,7 +63,6 @@ func MediaHostOK(rawURL string, allowedPrivate map[string]struct{}) error {
 				return fmt.Errorf("private host not allowlisted: %s", host)
 			}
 		}
-		return nil
 	}
 	return nil
 }
@@ -74,12 +82,12 @@ func PinPublicProbeURL(ctx context.Context, rawURL string, allowedPrivate map[st
 	if !mediaHostnameAllowed(host, explicitlyAllowed) {
 		return nil, fmt.Errorf("probe target is not public")
 	}
-	var selected net.IP
-	if ip := net.ParseIP(host); ip != nil {
-		if !probeIPAllowed(ip, explicitlyAllowed) {
+	var selected netip.Addr
+	if address, ok := parseHostAddr(host); ok {
+		if !probeAddrAllowed(address, explicitlyAllowed) {
 			return nil, fmt.Errorf("probe target is not public")
 		}
-		selected = ip
+		selected = address
 	} else {
 		addresses, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if lookupErr != nil {
@@ -89,25 +97,27 @@ func PinPublicProbeURL(ctx context.Context, rawURL string, allowedPrivate map[st
 			return nil, fmt.Errorf("probe target dns lookup failed")
 		}
 		for _, address := range addresses {
-			if !probeIPAllowed(address.IP, explicitlyAllowed) {
+			addr, ok := canonicalIP(address.IP)
+			if !ok || !probeAddrAllowed(addr, explicitlyAllowed) {
 				return nil, fmt.Errorf("probe target resolved to a non-public address")
 			}
-			if selected == nil {
-				selected = address.IP
+			if !selected.IsValid() {
+				selected = addr
 			}
 		}
 	}
-	if selected == nil {
+	if !selected.IsValid() {
 		return nil, fmt.Errorf("probe target dns lookup failed")
 	}
 	pinned := *u
 	port := u.Port()
+	selectedStr := selected.String()
 	if port != "" {
-		pinned.Host = net.JoinHostPort(selected.String(), port)
-	} else if selected.To4() == nil {
-		pinned.Host = "[" + selected.String() + "]"
+		pinned.Host = net.JoinHostPort(selectedStr, port)
+	} else if selected.Is6() {
+		pinned.Host = "[" + selectedStr + "]"
 	} else {
-		pinned.Host = selected.String()
+		pinned.Host = selectedStr
 	}
 	return &pinned, nil
 }
@@ -117,14 +127,33 @@ func parseMediaURL(rawURL string) (*url.URL, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("invalid url")
 	}
+	host, err := validateMediaURL(u)
+	if err != nil {
+		return nil, "", err
+	}
+	return u, host, nil
+}
+
+func validateMediaURL(u *url.URL) (string, error) {
+	if u == nil {
+		return "", fmt.Errorf("invalid url")
+	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, "", fmt.Errorf("scheme not allowed")
+		return "", fmt.Errorf("scheme not allowed")
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	if host == "" {
-		return nil, "", fmt.Errorf("empty host")
+		return "", fmt.Errorf("empty host")
 	}
-	return u, host, nil
+	return host, nil
+}
+
+func parseHostAddr(host string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
 }
 
 func mediaHostnameAllowed(host string, explicitlyAllowed bool) bool {
@@ -135,9 +164,8 @@ func mediaHostnameAllowed(host string, explicitlyAllowed bool) bool {
 		!strings.HasSuffix(host, ".local") && !strings.HasSuffix(host, ".internal")
 }
 
-func probeIPAllowed(ip net.IP, explicitlyAllowed bool) bool {
-	address, ok := canonicalIP(ip)
-	if !ok || fixedDestination(address) {
+func probeAddrAllowed(address netip.Addr, explicitlyAllowed bool) bool {
+	if !address.IsValid() || fixedDestination(address) {
 		return false
 	}
 	if address.IsLoopback() || address.IsPrivate() {
@@ -146,8 +174,16 @@ func probeIPAllowed(ip net.IP, explicitlyAllowed bool) bool {
 	return address.IsGlobalUnicast()
 }
 
+func IsPublicAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	return probeAddrAllowed(addr.Unmap(), false)
+}
+
 func IsPublicIP(ip net.IP) bool {
-	return probeIPAllowed(ip, false)
+	address, ok := canonicalIP(ip)
+	return ok && probeAddrAllowed(address, false)
 }
 
 func canonicalIP(ip net.IP) (netip.Addr, bool) {
@@ -162,7 +198,15 @@ func fixedDestination(ip netip.Addr) bool {
 	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
 		return true
 	}
-	for _, prefix := range fixedSpecialUsePrefixes {
+	if ip.Is4() {
+		for _, prefix := range fixedSpecialUsePrefixes4 {
+			if prefix.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, prefix := range fixedSpecialUsePrefixes6 {
 		if prefix.Contains(ip) {
 			return true
 		}
@@ -171,6 +215,16 @@ func fixedDestination(ip netip.Addr) bool {
 }
 
 func metadataHost(host string) bool {
-	return host == "metadata.google.internal" ||
-		strings.HasSuffix(host, ".internal") && slices.Contains(strings.Split(host, "."), "metadata")
+	if host == "metadata.google.internal" {
+		return true
+	}
+	if !strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	for part := range strings.SplitSeq(host, ".") {
+		if part == "metadata" {
+			return true
+		}
+	}
+	return false
 }

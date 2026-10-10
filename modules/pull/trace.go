@@ -18,10 +18,14 @@ type requestTrace struct {
 	span trace.Span
 }
 
-func startRequestTrace(ctx context.Context, method, host string) (context.Context, requestTrace) {
+func startRequestTrace(ctx context.Context, method string) (context.Context, requestTrace) {
 	ctx, span := otel.Tracer("kiln/pull").Start(ctx, "upstream.request")
-	span.SetAttributes(attribute.String("http.request.method", method), attribute.String("server.address", host))
+	span.SetAttributes(attribute.String("http.request.method", method))
 	return ctx, requestTrace{span: span}
+}
+
+func (t requestTrace) setHost(host string) {
+	t.span.SetAttributes(attribute.String("server.address", host))
 }
 
 func (t requestTrace) finish(status int, err error) {

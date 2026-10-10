@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	readyDelay      = 400 * time.Millisecond
-	readyDelayShell = "0.4"
+	readyDelay      = 120 * time.Millisecond
+	readyDelayShell = "0.12"
 )
 
 type recordingGate struct {

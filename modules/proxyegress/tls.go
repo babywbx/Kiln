@@ -2,6 +2,7 @@ package proxyegress
 
 import (
 	"crypto/tls"
+	"sync"
 	"sync/atomic"
 )
 
@@ -12,6 +13,15 @@ var rsaKeyExchangeSuites = []uint16{
 	tls.TLS_RSA_WITH_AES_128_CBC_SHA,
 	tls.TLS_RSA_WITH_AES_256_CBC_SHA,
 }
+
+var cachedRSACipherSuites = sync.OnceValue(func() []uint16 {
+	modern := tls.CipherSuites()
+	suites := make([]uint16, 0, len(modern)+len(rsaKeyExchangeSuites))
+	for _, suite := range modern {
+		suites = append(suites, suite.ID)
+	}
+	return append(suites, rsaKeyExchangeSuites...)
+})
 
 // HTTP/2 is off behind a proxy, so every parallel track fetch needs its own connection.
 const upstreamIdleConnsPerHost = 32
@@ -39,11 +49,6 @@ func upstreamTLSConfig(rsaKeyExchange bool) *tls.Config {
 	if !rsaKeyExchange {
 		return config
 	}
-	modern := tls.CipherSuites()
-	suites := make([]uint16, 0, len(modern)+len(rsaKeyExchangeSuites))
-	for _, suite := range modern {
-		suites = append(suites, suite.ID)
-	}
-	config.CipherSuites = append(suites, rsaKeyExchangeSuites...)
+	config.CipherSuites = cachedRSACipherSuites()
 	return config
 }

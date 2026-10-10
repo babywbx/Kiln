@@ -78,7 +78,7 @@ type pinnedTransport struct {
 	allowedPrivate map[string]struct{}
 	pin            destinationPinner
 	trustProxyDNS  bool
-	mu             sync.Mutex
+	mu             sync.RWMutex
 	generation     uint64
 	transports     map[pinnedTransportKey]pinnedTransportEntry
 }
@@ -99,8 +99,8 @@ type pinnedTransportEntry struct {
 }
 
 func (t *pinnedTransport) CloseIdleConnections() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	for _, entry := range t.transports {
 		entry.transport.CloseIdleConnections()
 	}
@@ -122,7 +122,7 @@ func (t *pinnedTransport) RoundTrip(request *http.Request) (*http.Response, erro
 		var selectedProxy *url.URL
 		proxyResolves := false
 		if t.router != nil {
-			decision, selected, selectedGeneration, err := t.router.transportFor(originalURL, channelID)
+			decision, selected, selectedGeneration, err := t.router.transportForRequest(request.URL, originalURL, channelID)
 			if err != nil {
 				return nil, err
 			}
@@ -152,9 +152,10 @@ func (t *pinnedTransport) RoundTrip(request *http.Request) (*http.Response, erro
 			(strings.EqualFold(selectedProxy.Scheme, "http") || strings.EqualFold(selectedProxy.Scheme, "https")) {
 			return nil, ErrUnpinnableProxyTarget
 		}
-		dialHost := request.URL.Hostname()
+		serverName := request.URL.Hostname()
+		dialHost := serverName
 		if proxyResolves {
-			if err := security.MediaHostOK(originalURL, t.allowedPrivate); err != nil {
+			if err := security.MediaHostURLOK(request.URL, t.allowedPrivate); err != nil {
 				return nil, err
 			}
 		} else {
@@ -171,7 +172,7 @@ func (t *pinnedTransport) RoundTrip(request *http.Request) (*http.Response, erro
 			base:              base,
 			scheme:            request.URL.Scheme,
 			authority:         request.URL.Host,
-			serverName:        request.URL.Hostname(),
+			serverName:        serverName,
 			proxy:             proxyKey,
 			proxyViaTransport: proxyViaTransport,
 			proxyResolves:     proxyResolves,
@@ -182,9 +183,10 @@ func (t *pinnedTransport) RoundTrip(request *http.Request) (*http.Response, erro
 		}
 		pinnedRequest := request
 		if !proxyResolves {
-			pinnedRequest = request.Clone(request.Context())
-			pinnedRequest.URL = pinnedURL
-			pinnedRequest.Host = request.URL.Host
+			shallow := *request
+			shallow.URL = pinnedURL
+			shallow.Host = request.URL.Host
+			pinnedRequest = &shallow
 		}
 		response, err := transport.RoundTrip(pinnedRequest)
 		if response != nil {
@@ -196,6 +198,19 @@ func (t *pinnedTransport) RoundTrip(request *http.Request) (*http.Response, erro
 }
 
 func (t *pinnedTransport) transport(key pinnedTransportKey, pinnedHost string, generation uint64) *http.Transport {
+	t.mu.RLock()
+	if generation == t.generation {
+		if entry, ok := t.transports[key]; ok && entry.pinnedHost == pinnedHost {
+			tr := entry.transport
+			t.mu.RUnlock()
+			return tr
+		}
+	} else if generation < t.generation {
+		t.mu.RUnlock()
+		return nil
+	}
+	t.mu.RUnlock()
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if generation < t.generation {
@@ -215,7 +230,6 @@ func (t *pinnedTransport) transport(key pinnedTransportKey, pinnedHost string, g
 		entry.transport.CloseIdleConnections()
 	}
 	if len(t.transports) >= maxPinnedTransports {
-		// ponytail: flush at cap; use LRU if churn matters.
 		for _, entry := range t.transports {
 			entry.transport.CloseIdleConnections()
 		}

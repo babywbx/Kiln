@@ -48,8 +48,8 @@ func TestRunnerTracksPlaylistProgressAndEndpoints(t *testing.T) {
 	runner, err := New(Config{
 		BaseURL:        server.URL,
 		Channels:       []string{"news"},
-		Duration:       45 * time.Millisecond,
-		Interval:       10 * time.Millisecond,
+		Duration:       18 * time.Millisecond,
+		Interval:       4 * time.Millisecond,
 		StallTimeout:   100 * time.Millisecond,
 		RequestTimeout: time.Second,
 		StatusPath:     "/v1/status",
@@ -128,8 +128,8 @@ func TestRunnerAllowsEmptySparseSubtitleRenditions(t *testing.T) {
 	runner, err := New(Config{
 		BaseURL:              server.URL,
 		Channels:             []string{"news"},
-		Duration:             45 * time.Millisecond,
-		Interval:             5 * time.Millisecond,
+		Duration:             15 * time.Millisecond,
+		Interval:             4 * time.Millisecond,
 		StallTimeout:         100 * time.Millisecond,
 		RequestTimeout:       time.Second,
 		MaxConsecutiveErrors: 3,
@@ -238,9 +238,9 @@ func TestRunnerFailsWhenMediaSequenceStalls(t *testing.T) {
 	runner, err := New(Config{
 		BaseURL:        server.URL,
 		Channels:       []string{"news"},
-		Duration:       200 * time.Millisecond,
-		Interval:       10 * time.Millisecond,
-		StallTimeout:   35 * time.Millisecond,
+		Duration:       100 * time.Millisecond,
+		Interval:       4 * time.Millisecond,
+		StallTimeout:   15 * time.Millisecond,
 		RequestTimeout: time.Second,
 	}, WithOutput(&output))
 	if err != nil {
@@ -358,8 +358,8 @@ func TestRunnerDiscoversChannelsWithBearerToken(t *testing.T) {
 	runner, err := New(Config{
 		BaseURL:        server.URL,
 		Token:          "secret",
-		Duration:       20 * time.Millisecond,
-		Interval:       5 * time.Millisecond,
+		Duration:       10 * time.Millisecond,
+		Interval:       3 * time.Millisecond,
 		StallTimeout:   time.Second,
 		RequestTimeout: time.Second,
 	})
@@ -433,8 +433,8 @@ func TestRunnerCanLoginWithoutWritingTokenToReport(t *testing.T) {
 		BaseURL:        server.URL,
 		Username:       "admin",
 		Password:       "password",
-		Duration:       15 * time.Millisecond,
-		Interval:       5 * time.Millisecond,
+		Duration:       10 * time.Millisecond,
+		Interval:       3 * time.Millisecond,
 		StallTimeout:   time.Second,
 		RequestTimeout: time.Second,
 	}, WithOutput(&output))

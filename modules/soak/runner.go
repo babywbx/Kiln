@@ -186,10 +186,16 @@ func New(cfg Config, options ...Option) (*Runner, error) {
 	}
 	cfg.BaseURL = strings.TrimRight(baseURL.String(), "/")
 	cfg.Channels = cleanChannels(cfg.Channels)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	idlePerHost := max(cfg.Concurrency*2, 16)
+	transport.MaxIdleConnsPerHost = idlePerHost
+	if transport.MaxIdleConns < idlePerHost {
+		transport.MaxIdleConns = idlePerHost
+	}
 	runner := &Runner{
 		cfg:     cfg,
 		baseURL: baseURL,
-		client:  &http.Client{},
+		client:  &http.Client{Transport: transport},
 		output:  io.Discard,
 	}
 	for _, option := range options {
