@@ -23,6 +23,36 @@ import (
 	"time"
 )
 
+func TestDirectUpstreamNegotiatesHTTP2(t *testing.T) {
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 {
+			t.Errorf("upstream received %s, want HTTP/2", r.Proto)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	origin.EnableHTTP2 = true
+	origin.StartTLS()
+	defer origin.Close()
+
+	client, err := buildClient(nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := client.Transport.(*http.Transport)
+	base.TLSClientConfig.RootCAs = x509.NewCertPool()
+	base.TLSClientConfig.RootCAs.AddCert(origin.Certificate())
+	client.Transport = NewPinnedTransport(base, nil, "", map[string]struct{}{"127.0.0.1": {}})
+	defer client.CloseIdleConnections()
+	response, err := client.Get(origin.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.ProtoMajor != 2 || response.StatusCode != http.StatusNoContent {
+		t.Fatalf("upstream returned %s %s", response.Proto, response.Status)
+	}
+}
+
 func TestPinnedTransportUsesSeparateTLSNamesForHTTPSProxyAndTarget(t *testing.T) {
 	t.Parallel()
 	proxyCertificate, proxyLeaf := testCertificate(t, "127.0.0.1")

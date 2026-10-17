@@ -432,7 +432,7 @@ func segmentTiming(seg *mp4.MediaSegment, di mp4.DecryptInfo, trackID uint32) (u
 			}
 			samples, err := frag.GetFullSamples(trex)
 			if err != nil {
-				return 0, 0, fmt.Errorf("read samples: %w", err)
+				return 0, 0, unsupportedf(ReasonMalformed, "read samples: %v", err)
 			}
 			for _, s := range samples {
 				total += uint64(s.Dur)

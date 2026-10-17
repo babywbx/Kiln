@@ -2,7 +2,7 @@
 
 ARG FFMPEG_IMAGE=mwader/static-ffmpeg:9.0@sha256:b90574a4e2ae62b763c39c384526689e7eb435da6398f4fb3f6c3f1c6a14ce33
 ARG ALPINE_IMAGE=alpine:3.24.1@sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b
-ARG GO_IMAGE=golang:1.26.6-bookworm@sha256:116d58cbd88c1297624acc6e967a060012422bacf9930927e23fb719189c6f36
+ARG GO_IMAGE=golang:1.27.2-trixie@sha256:47667934874913a449b96faa7ef4777fa285d9ec29126ee80ed61c45b7cccf0e
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build-base
 ARG TARGETARCH
@@ -40,7 +40,8 @@ FROM build-base AS lite-build
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     go run ./deploy/docker/zoneinfo < "$(go env GOROOT)/lib/time/zoneinfo.zip" > modules/config/zoneinfo.gz \
- && go test -tags=lite,compacttz ./modules/config -run '^TestPackedLocations$'
+ && go test -tags=lite,compacttz ./modules/config ./modules/proxyegress \
+      -run '^(TestPackedLocations|TestDirectUpstreamNegotiatesHTTP2)$'
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG VERSION=dev

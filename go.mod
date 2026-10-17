@@ -1,9 +1,9 @@
 module github.com/babywbx/kiln
 
-go 1.26.6
+go 1.27.2
 
 require (
-	github.com/Eyevinn/mp4ff v0.55.0
+	github.com/Eyevinn/mp4ff v0.60.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/pelletier/go-toml/v2 v2.4.3
 	go.opentelemetry.io/otel v1.45.0

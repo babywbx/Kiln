@@ -9,6 +9,7 @@ BUILT_AT ?= $(shell date -u +%FT%TZ)
 IMAGE    ?= kiln:local
 CORE_IMAGE ?= kiln:core-local
 LITE_IMAGE ?= kiln:lite-local
+LITE_BINARY ?= dist/kiln-lite
 BUSYBOX_IMAGE ?= busybox:1.38.0@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616
 PLATFORM ?= linux/amd64,linux/arm64
 CORE_PLATFORM ?= linux/amd64,linux/arm64,linux/arm/v7,linux/arm/v6
@@ -33,9 +34,10 @@ build-release:
 	go build -trimpath -o dist/kiln -ldflags="-s -w $(LDFLAGS)" ./apps/server
 
 build-lite:
-	@mkdir -p dist
-	CGO_ENABLED=0 go build -tags=lite -trimpath -o dist/kiln-lite \
-	  -ldflags="-s -w -buildid= $(LDFLAGS)" ./apps/server
+	@mkdir -p "$(dir $(LITE_BINARY))"
+	CGO_ENABLED=0 go build -tags=lite -trimpath -o "$(LITE_BINARY)" \
+	  -gcflags=std=-l -gcflags=runtime= \
+	  -ldflags="-s -w -buildid= -funcalign=4 $(LDFLAGS)" ./apps/server
 
 test:
 	go test -race ./...
@@ -56,7 +58,7 @@ test-install:
 	scripts/install.test.sh
 
 test-lite-contract: build-lite
-	scripts/lite-contract.test.sh dist/kiln-lite
+	scripts/lite-contract.test.sh "$(LITE_BINARY)"
 
 test-lite: test-lite-contract
 	go test -race -tags=lite ./...

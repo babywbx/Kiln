@@ -184,8 +184,13 @@ jobs:
             binary="$name"
             [ "$goos" = windows ] && binary="${name}.exe"
             rm -rf stage && mkdir -p stage
-            env CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
-              go build -tags="$tags" -trimpath -ldflags="$ldflags" -o "stage/${binary}" ./apps/server
+            if [ "$tags" = lite ]; then
+              GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
+                make build-lite COMMIT="$commit" LITE_BINARY="stage/${binary}"
+            else
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
+                go build -tags="$tags" -trimpath -ldflags="$ldflags" -o "stage/${binary}" ./apps/server
+            fi
             cp LICENSE NOTICE README.md README.en.md stage/
             archive="${name}_${VERSION}_${goos}_${label}"
             if [ "$goos" = windows ]; then

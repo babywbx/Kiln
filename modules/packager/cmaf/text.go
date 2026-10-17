@@ -2,7 +2,6 @@ package cmaf
 
 import (
 	"bytes"
-	"fmt"
 	"math"
 
 	"github.com/Eyevinn/mp4ff/mp4"
@@ -52,7 +51,7 @@ func (i *Init) DecodeText(raw []byte, keys KeySet) (decoded *TextSegment, err er
 	for _, fragment := range segment.Fragments {
 		samples, err := fragment.GetFullSamples(trex)
 		if err != nil {
-			return nil, fmt.Errorf("read text samples: %w", err)
+			return nil, unsupportedf(ReasonMalformed, "read text samples: %v", err)
 		}
 		for _, sample := range samples {
 			if sample.DecodeTime > math.MaxInt64 {
