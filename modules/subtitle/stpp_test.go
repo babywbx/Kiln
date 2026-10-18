@@ -66,6 +66,28 @@ func TestDecodeSTPPSamplesRejectsPayloadOutsideMdat(t *testing.T) {
 	}
 }
 
+func TestDecodeSTPPSamplesAcrossSegments(t *testing.T) {
+	t.Parallel()
+	var raw []byte
+	payloads := [][]byte{[]byte("first"), []byte("second")}
+	for i, payload := range payloads {
+		raw = append(raw, makeSTPPSegment(t, []mp4.FullSample{{
+			Sample:     mp4.Sample{Dur: 1000, Size: uint32(len(payload))},
+			DecodeTime: uint64(i) * 1000,
+			Data:       payload,
+		}})...)
+	}
+	samples, err := DecodeSTPPSamples(raw, STPPTrack{ID: 7, Timescale: 1000})
+	if err != nil || len(samples) != len(payloads) {
+		t.Fatalf("DecodeSTPPSamples returned %d samples, err=%v", len(samples), err)
+	}
+	clear(raw)
+	for i, payload := range payloads {
+		start := time.Duration(i) * time.Second
+		assertSTPPSample(t, samples[i], start, start, time.Second, payload)
+	}
+}
+
 func TestDecodeSTPPSamplesRejectsInvalidTrackDescription(t *testing.T) {
 	t.Parallel()
 

@@ -48,8 +48,9 @@ func (i *Init) DecodeText(raw []byte, keys KeySet) (decoded *TextSegment, err er
 		Duration:  duration,
 		Events:    eventMessages(segment),
 	}
+	var samples []mp4.FullSample
 	for _, fragment := range segment.Fragments {
-		samples, err := fragment.GetFullSamples(trex)
+		samples, err = fragment.AppendFullSamples(samples[:0], trex)
 		if err != nil {
 			return nil, unsupportedf(ReasonMalformed, "read text samples: %v", err)
 		}

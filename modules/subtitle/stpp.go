@@ -35,12 +35,13 @@ func DecodeSTPPSamples(raw []byte, track STPPTrack) (samples []STPPSample, err e
 	trex.DefaultSampleSize = track.DefaultSampleSize
 	trex.DefaultSampleFlags = track.DefaultSampleFlags
 
+	var fullSamples []mp4.FullSample
 	for _, segment := range file.Segments {
 		for _, fragment := range segment.Fragments {
 			if err := loadMdat(raw, fragment); err != nil {
 				return nil, err
 			}
-			fullSamples, err := fragment.GetFullSamples(trex)
+			fullSamples, err = fragment.AppendFullSamples(fullSamples[:0], trex)
 			if err != nil {
 				return nil, fmt.Errorf("read stpp samples: %w", err)
 			}

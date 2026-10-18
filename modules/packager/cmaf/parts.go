@@ -219,6 +219,7 @@ func (i *Init) partSamples(segment *mp4.MediaSegment) ([]queuedPartSample, uint3
 	trex := trackTrex(i.di, i.Track.ID)
 	items := make([]queuedPartSample, 0)
 	fragmentEvents := eventsByFragment(segment)
+	var fragmentSamples []mp4.FullSample
 	var firstSequence uint32
 	var expectedDecodeTime uint64
 	haveExpectedDecodeTime := false
@@ -237,7 +238,8 @@ func (i *Init) partSamples(segment *mp4.MediaSegment) ([]queuedPartSample, uint3
 		if fragment.Moof.Trafs[0].Tfdt == nil {
 			return nil, 0, unsupportedf(ReasonNotFragmented, "fragment %d has no tfdt", fragmentIndex)
 		}
-		fragmentSamples, err := fragment.GetFullSamples(trex)
+		var err error
+		fragmentSamples, err = fragment.AppendFullSamples(fragmentSamples[:0], trex)
 		if err != nil {
 			return nil, 0, unsupportedf(ReasonMalformed, "read fragment %d samples: %v", fragmentIndex, err)
 		}
@@ -267,7 +269,6 @@ func (i *Init) partSamples(segment *mp4.MediaSegment) ([]queuedPartSample, uint3
 			expectedDecodeTime = sample.DecodeTime + uint64(sample.Dur)
 			haveExpectedDecodeTime = true
 			item := queuedPartSample{sample: sample}
-			item.sample.Data = bytes.Clone(sample.Data)
 			if sampleIndex == 0 {
 				item.events = fragmentEvents[fragmentIndex]
 			}
@@ -293,11 +294,7 @@ func (i *Init) encodePart(
 	for _, event := range events {
 		fragment.AddEmsg(eventBox(event))
 	}
-	for _, sample := range samples {
-		if err := fragment.AddFullSampleToTrack(sample, i.Track.ID); err != nil {
-			return Part{}, fmt.Errorf("add part sample: %w", err)
-		}
-	}
+	fragment.AddFullSamples(samples)
 	if fragment.Size() > uint64(maxInt()) {
 		return Part{}, unsupportedf(ReasonMalformed, "encoded part is too large")
 	}

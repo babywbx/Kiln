@@ -251,6 +251,38 @@ func TestSplitPartsKeepsEventsWithTheirSourceFragment(t *testing.T) {
 	}
 }
 
+func TestSplitPartsCombinesSourceFragments(t *testing.T) {
+	t.Parallel()
+	init := Init{Track: Track{ID: 1, Timescale: 1000, Kind: KindVideo}}
+	samples := []mp4.FullSample{
+		partSample(1000, 20, mp4.SyncSampleFlags, "one"),
+		partSample(1020, 20, mp4.NonSyncSampleFlags, "two"),
+		partSample(1040, 20, mp4.NonSyncSampleFlags, "three"),
+	}
+	raw := encodePartFixture(t, init.Track.ID, []partFixtureFragment{
+		{samples: samples[:2]}, {samples: samples[2:]},
+	})
+	parts, err := init.SplitParts(raw, 60*time.Millisecond)
+	if err != nil || len(parts) != 1 {
+		t.Fatalf("SplitParts returned %d parts, err=%v", len(parts), err)
+	}
+	clear(raw)
+	want, err := mp4.CreateFragment(1, init.Track.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range samples {
+		want.AddFullSample(sample)
+	}
+	var encoded bytes.Buffer
+	if err := want.Encode(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(parts[0].Data, encoded.Bytes()) {
+		t.Fatal("combined part differs from the single source fragment")
+	}
+}
+
 func TestSplitPartsRejectsInvalidInputsWithoutPanicking(t *testing.T) {
 	t.Parallel()
 
@@ -333,7 +365,7 @@ func partSample(decodeTime uint64, duration uint32, flags uint32, payload string
 	}
 }
 
-func encodePartFixture(t *testing.T, trackID uint32, fragments []partFixtureFragment) []byte {
+func encodePartFixture(t testing.TB, trackID uint32, fragments []partFixtureFragment) []byte {
 	t.Helper()
 	segment := mp4.NewMediaSegment()
 	for index, spec := range fragments {
@@ -354,6 +386,28 @@ func encodePartFixture(t *testing.T, trackID uint32, fragments []partFixtureFrag
 		t.Fatalf("encode segment: %v", err)
 	}
 	return encoded.Bytes()
+}
+
+func BenchmarkSplitParts(b *testing.B) {
+	init := Init{Track: Track{ID: 1, Timescale: 1000, Kind: KindVideo}}
+	fragments := make([]partFixtureFragment, 8)
+	payload := string(bytes.Repeat([]byte{1}, 1024))
+	var dts uint64
+	for index := range fragments {
+		for range 12 {
+			sample := partSample(dts, 20, mp4.SyncSampleFlags, payload)
+			fragments[index].samples = append(fragments[index].samples, sample)
+			dts += uint64(sample.Dur)
+		}
+	}
+	raw := encodePartFixture(b, init.Track.ID, fragments)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	for b.Loop() {
+		if _, err := init.SplitParts(raw, 200*time.Millisecond); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func decodePart(t *testing.T, raw []byte, trex *mp4.TrexBox) *mp4.File {

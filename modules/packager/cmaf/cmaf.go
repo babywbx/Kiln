@@ -317,7 +317,7 @@ func (i *Init) decryptChecked(raw []byte, keys KeySet, reserve func(int64) error
 		return nil, err
 	}
 
-	size := int64(encodedSegmentSize(seg))
+	size := int64(seg.Size())
 	if reserve != nil {
 		if err := reserve(size); err != nil {
 			return nil, err
@@ -342,20 +342,6 @@ func (i *Init) decryptChecked(raw []byte, keys KeySet, reserve func(int64) error
 		Events:          eventMessages(seg),
 		DecryptDuration: decryptDuration,
 	}, nil
-}
-
-func encodedSegmentSize(seg *mp4.MediaSegment) uint64 {
-	var size uint64
-	if seg.Styp != nil {
-		size += seg.Styp.Size()
-	}
-	for _, sidx := range seg.Sidxs {
-		size += sidx.Size()
-	}
-	for _, fragment := range seg.Fragments {
-		size += fragment.Size()
-	}
-	return size
 }
 
 func (i *Init) decodeMediaSegment(raw []byte, keys KeySet) (*mp4.MediaSegment, error) {
@@ -410,6 +396,8 @@ func decodeOwnedSegment(raw []byte) (*mp4.File, error) {
 func segmentTiming(seg *mp4.MediaSegment, di mp4.DecryptInfo, trackID uint32) (uint64, uint64, error) {
 	var base uint64
 	var total uint64
+	trex := trackTrex(di, trackID)
+	var samples []mp4.FullSample
 	found := false
 	for _, frag := range seg.Fragments {
 		for _, traf := range frag.Moof.Trafs {
@@ -423,14 +411,8 @@ func segmentTiming(seg *mp4.MediaSegment, di mp4.DecryptInfo, trackID uint32) (u
 				base = traf.Tfdt.BaseMediaDecodeTime()
 				found = true
 			}
-			var trex *mp4.TrexBox
-			for _, ti := range di.TrackInfos {
-				if ti.TrackID == trackID {
-					trex = ti.Trex
-					break
-				}
-			}
-			samples, err := frag.GetFullSamples(trex)
+			var err error
+			samples, err = frag.AppendFullSamples(samples[:0], trex)
 			if err != nil {
 				return 0, 0, unsupportedf(ReasonMalformed, "read samples: %v", err)
 			}
