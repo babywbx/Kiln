@@ -20,6 +20,22 @@ import (
 	"github.com/babywbx/kiln/modules/session"
 )
 
+func TestRedirectWithQueryPreservesRequestAndOtherValues(t *testing.T) {
+	const path = "/v1/play/news/index.m3u8?g=old&viewer=a%2Bb&item=1&item=2"
+	r := httptest.NewRequest(http.MethodGet, path, nil)
+	w := httptest.NewRecorder()
+	redirectWithQuery(w, r, "g", "new")
+	if got := r.URL.String(); got != path {
+		t.Fatal("redirect changed the original request")
+	}
+	if w.Code != http.StatusTemporaryRedirect || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("expected a non-cacheable temporary redirect")
+	}
+	if w.Header().Get("Location") != "/v1/play/news/index.m3u8?g=new&item=1&item=2&viewer=a%2Bb" {
+		t.Fatal("redirect changed unrelated query parameters")
+	}
+}
+
 func TestHandleUpstreamRejectsForgedURLWithoutLeakingChannelHeaders(t *testing.T) {
 	receivedSecret := make(chan string, 1)
 	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

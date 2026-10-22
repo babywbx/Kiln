@@ -177,9 +177,7 @@ func appendBase64RawURL(b *strings.Builder, s string, encLen int) {
 }
 
 func DecodeUpstream(encoded string) (string, error) {
-	if dot := strings.LastIndexByte(encoded, '.'); dot >= 0 {
-		encoded = encoded[:dot]
-	}
+	encoded, _, _ = strings.CutLast(encoded, ".")
 	absolute, err := base64.RawURLEncoding.DecodeString(encoded)
 	return string(absolute), err
 }

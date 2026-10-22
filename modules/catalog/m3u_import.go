@@ -50,10 +50,9 @@ var (
 )
 
 func ParseM3U(raw string) []ParsedM3UEntry {
-	lines := strings.Split(raw, "\n")
 	var out []ParsedM3UEntry
 	var pending *ParsedM3UEntry
-	for _, line := range lines {
+	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -77,8 +76,8 @@ func ParseM3U(raw string) []ParsedM3UEntry {
 						e.TvgName = value
 					}
 				}
-			} else if i := strings.LastIndex(line, ","); i >= 0 {
-				e.Title = strings.TrimSpace(line[i+1:])
+			} else if _, title, ok := strings.CutLast(line, ","); ok {
+				e.Title = strings.TrimSpace(title)
 			}
 			pending = &e
 			continue

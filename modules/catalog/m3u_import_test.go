@@ -8,6 +8,13 @@ import (
 	"github.com/babywbx/kiln/modules/store"
 )
 
+func TestParseM3UTitleWithoutDuration(t *testing.T) {
+	entries := ParseM3U("#EXTINF:tvg-name=\"City, East\", News HD \r\nhttps://example.org/news.m3u8")
+	if len(entries) != 1 || entries[0].Title != "News HD" {
+		t.Fatal("expected the title after the last comma")
+	}
+}
+
 func TestM3UImportUsesDirectSourceURLsAndKeepsAdvancedSettings(t *testing.T) {
 	cfg := config.File{Channels: []config.Channel{{
 		ID:             "demo",

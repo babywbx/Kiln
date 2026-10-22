@@ -233,7 +233,7 @@ func (h *Handler) HandleLiveFile(w http.ResponseWriter, r *http.Request) {
 	publication, generation := active.PublicationSnapshot()
 	requested := r.URL.Query().Get("g")
 	if generation != "" && (requested == "" || requested != generation && strings.HasSuffix(fileName, ".m3u8")) {
-		redirectToPublicationGeneration(w, r, generation)
+		redirectWithQuery(w, r, "g", generation)
 		return
 	}
 	if requested != "" && requested != generation {
@@ -470,12 +470,7 @@ func (h *Handler) ensureViewerLease(w http.ResponseWriter, r *http.Request, chan
 	}
 	viewerID := hex.EncodeToString(nonce[:])
 	lease := viewerID + "." + h.viewerSignature(channelID, viewerID)
-	target := *r.URL
-	query := target.Query()
-	query.Set(viewerQuery, lease)
-	target.RawQuery = query.Encode()
-	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
+	redirectWithQuery(w, r, viewerQuery, lease)
 	return "", false
 }
 
@@ -677,10 +672,10 @@ func playlistForRequest(r *http.Request, publication packager.Publication, name 
 	return view.Body, ok, nil
 }
 
-func redirectToPublicationGeneration(w http.ResponseWriter, r *http.Request, generation string) {
-	target := *r.URL
+func redirectWithQuery(w http.ResponseWriter, r *http.Request, key, value string) {
+	target := r.URL.Clone()
 	query := target.Query()
-	query.Set("g", generation)
+	query.Set(key, value)
 	target.RawQuery = query.Encode()
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, target.String(), http.StatusTemporaryRedirect)
