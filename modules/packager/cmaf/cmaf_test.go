@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Eyevinn/mp4ff/mp4"
@@ -500,11 +501,29 @@ func TestMultiKIDRefusesAPartialKeySet(t *testing.T) {
 	}
 }
 
+var cachedEncryptedFrameCRC sync.Map
+
+func encryptedFixtureFrameCRC(t *testing.T, cacheKey string, encrypted []byte, key string) string {
+	t.Helper()
+	if cached, ok := cachedEncryptedFrameCRC.Load(cacheKey); ok {
+		return cached.(string)
+	}
+	encPath := filepath.Join(t.TempDir(), "encrypted.mp4")
+	if err := os.WriteFile(encPath, encrypted, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	crc := frameCRC(t, encPath, key)
+	actual, _ := cachedEncryptedFrameCRC.LoadOrStore(cacheKey, crc)
+	return actual.(string)
+}
+
 func TestDecryptMatchesFFmpeg(t *testing.T) {
 	requireFFmpeg(t)
+	t.Parallel()
 	keys := testKeys(t)
 	for _, f := range fixtures {
 		t.Run(f.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 
 			var encrypted bytes.Buffer
@@ -526,16 +545,12 @@ func TestDecryptMatchesFFmpeg(t *testing.T) {
 				clear.Write(seg.Clear)
 			}
 
-			encPath := filepath.Join(dir, "encrypted.mp4")
 			clearPath := filepath.Join(dir, "clear.mp4")
-			if err := os.WriteFile(encPath, encrypted.Bytes(), 0o600); err != nil {
-				t.Fatalf("write: %v", err)
-			}
 			if err := os.WriteFile(clearPath, clear.Bytes(), 0o600); err != nil {
 				t.Fatalf("write: %v", err)
 			}
 
-			want := frameCRC(t, encPath, fixtureKey)
+			want := encryptedFixtureFrameCRC(t, f.dir+"/"+f.init, encrypted.Bytes(), fixtureKey)
 			got := frameCRC(t, clearPath, "")
 			if want == "" {
 				t.Fatal("ffmpeg reference decryption produced no frames")

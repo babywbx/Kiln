@@ -2,11 +2,14 @@ package cmaf
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Eyevinn/mp4ff/bits"
@@ -64,11 +67,17 @@ type Track struct {
 	Scheme     string
 }
 
+type cachedCipher struct {
+	key   [aes.BlockSize]byte
+	block cipher.Block
+}
+
 type Init struct {
 	Clear []byte
 	Track Track
 
-	di mp4.DecryptInfo
+	di          mp4.DecryptInfo
+	cipherCache *atomic.Pointer[cachedCipher]
 }
 
 func ParseInit(raw []byte) (init *Init, err error) {
@@ -145,7 +154,29 @@ func parseInit(raw []byte) (*Init, error) {
 	if err := f.Init.Encode(&buf); err != nil {
 		return nil, fmt.Errorf("encode clear init: %w", err)
 	}
-	return &Init{Clear: buf.Bytes(), Track: track, di: di}, nil
+	return &Init{
+		Clear:       buf.Bytes(),
+		Track:       track,
+		di:          di,
+		cipherCache: &atomic.Pointer[cachedCipher]{},
+	}, nil
+}
+
+func (i *Init) aesBlock(key []byte) (cipher.Block, error) {
+	if len(key) == aes.BlockSize && i.cipherCache != nil {
+		var k [aes.BlockSize]byte
+		copy(k[:], key)
+		if cached := i.cipherCache.Load(); cached != nil && cached.key == k {
+			return cached.block, nil
+		}
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil, err
+		}
+		i.cipherCache.Store(&cachedCipher{key: k, block: block})
+		return block, nil
+	}
+	return aes.NewCipher(key)
 }
 
 func prepareTextProtection(stsd *mp4.StsdBox, trackID uint32, di *mp4.DecryptInfo) error {
@@ -274,6 +305,9 @@ func (i *Init) DecryptOwnedTo(raw []byte, keys KeySet, dst io.Writer) (segment *
 			segment, err = nil, unsupportedf(ReasonMalformed, "media segment crashed the box parser: %v", recovered)
 		}
 	}()
+	if fastSeg, handled, fastErr := i.tryFastDecryptTo(raw, keys, dst); handled {
+		return fastSeg, fastErr
+	}
 	started := time.Now()
 	media, err := i.decodeMediaSegment(raw, keys)
 	if err != nil {
@@ -305,6 +339,9 @@ func (i *Init) decryptOwnedReserved(raw []byte, keys KeySet, reserve func(int64)
 }
 
 func (i *Init) decryptChecked(raw []byte, keys KeySet, reserve func(int64) error) (*Segment, error) {
+	if fastSeg, handled, fastErr := i.tryFastDecryptReserved(raw, keys, reserve); handled {
+		return fastSeg, fastErr
+	}
 	started := time.Now()
 	seg, err := i.decodeMediaSegment(raw, keys)
 	if err != nil {
@@ -362,7 +399,7 @@ func (i *Init) decodeMediaSegment(raw []byte, keys KeySet) (*mp4.MediaSegment, e
 		if !ok {
 			return nil, unsupportedf(ReasonMissingKey, "no key for kid %s", i.Track.KID)
 		}
-		err = decryptProtectedWithKey(seg, i.di, key, i.Track.Scheme)
+		err = i.decryptProtectedWithKey(seg, key, i.Track.Scheme)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt segment (kid %s): %w", i.Track.KID, err)
 		}
@@ -372,22 +409,19 @@ func (i *Init) decodeMediaSegment(raw []byte, keys KeySet) (*mp4.MediaSegment, e
 }
 
 func decodeOwnedSegment(raw []byte) (*mp4.File, error) {
-	f, err := mp4.DecodeFile(bytes.NewReader(raw), mp4.WithDecodeMode(mp4.DecModeLazyMdat))
+	sr := bits.NewFixedSliceReader(raw)
+	f, err := mp4.DecodeFileSR(sr)
 	if err != nil {
 		return nil, err
 	}
+	if accErr := sr.AccError(); accErr != nil {
+		return nil, accErr
+	}
 	for _, segment := range f.Segments {
 		for _, fragment := range segment.Fragments {
-			mdat := fragment.Mdat
-			if mdat == nil {
+			if fragment == nil || fragment.Mdat == nil {
 				return nil, errors.New("fragment has no mdat")
 			}
-			start := mdat.PayloadAbsoluteOffset()
-			size := mdat.GetLazyDataSize()
-			if start > uint64(len(raw)) || size > uint64(len(raw))-start {
-				return nil, errors.New("mdat payload is outside the segment")
-			}
-			mdat.SetData(raw[start : start+size : start+size])
 		}
 	}
 	return f, nil
@@ -397,11 +431,10 @@ func segmentTiming(seg *mp4.MediaSegment, di mp4.DecryptInfo, trackID uint32) (u
 	var base uint64
 	var total uint64
 	trex := trackTrex(di, trackID)
-	var samples []mp4.FullSample
 	found := false
 	for _, frag := range seg.Fragments {
 		for _, traf := range frag.Moof.Trafs {
-			if traf.Tfhd.TrackID != trackID {
+			if traf.Tfhd == nil || traf.Tfhd.TrackID != trackID {
 				continue
 			}
 			if traf.Tfdt == nil {
@@ -411,13 +444,14 @@ func segmentTiming(seg *mp4.MediaSegment, di mp4.DecryptInfo, trackID uint32) (u
 				base = traf.Tfdt.BaseMediaDecodeTime()
 				found = true
 			}
-			var err error
-			samples, err = frag.AppendFullSamples(samples[:0], trex)
-			if err != nil {
-				return 0, 0, unsupportedf(ReasonMalformed, "read samples: %v", err)
+			var defaultDur uint32
+			if traf.Tfhd.HasDefaultSampleDuration() {
+				defaultDur = traf.Tfhd.DefaultSampleDuration
+			} else if trex != nil {
+				defaultDur = trex.DefaultSampleDuration
 			}
-			for _, s := range samples {
-				total += uint64(s.Dur)
+			for _, trun := range traf.Truns {
+				total += trun.Duration(defaultDur)
 			}
 		}
 	}

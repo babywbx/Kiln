@@ -22,7 +22,14 @@ type TextSegment struct {
 	Events    []EventMessage
 }
 
-func (i *Init) DecodeText(raw []byte, keys KeySet) (decoded *TextSegment, err error) {
+func (i *Init) DecodeText(raw []byte, keys KeySet) (*TextSegment, error) {
+	if i.Track.Kind != KindText {
+		return nil, unsupportedf(ReasonHandler, "track kind %s is not text", i.Track.Kind)
+	}
+	return i.DecodeTextOwned(bytes.Clone(raw), keys)
+}
+
+func (i *Init) DecodeTextOwned(raw []byte, keys KeySet) (decoded *TextSegment, err error) {
 	if i.Track.Kind != KindText {
 		return nil, unsupportedf(ReasonHandler, "track kind %s is not text", i.Track.Kind)
 	}
@@ -33,7 +40,7 @@ func (i *Init) DecodeText(raw []byte, keys KeySet) (decoded *TextSegment, err er
 		}
 	}()
 
-	segment, err := i.decodeMediaSegment(bytes.Clone(raw), keys)
+	segment, err := i.decodeMediaSegment(raw, keys)
 	if err != nil {
 		return nil, err
 	}
