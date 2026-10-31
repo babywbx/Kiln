@@ -128,7 +128,8 @@ func TestFetchManifestRetriesTransientErrors(t *testing.T) {
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"><Period/></MPD>`
 	calls := 0
 	opts := Options{
-		ManifestURL: "https://origin.example/live.mpd",
+		ManifestURL:        "https://origin.example/live.mpd",
+		manifestRetryDelay: 2 * time.Millisecond,
 		Fetcher: fetcherFunc(func(_ context.Context, rawURL string) ([]byte, string, error) {
 			calls++
 			switch calls {
@@ -154,7 +155,8 @@ func TestFetchManifestRetriesTransientErrors(t *testing.T) {
 func TestFetchManifestDoesNotRetryParseErrors(t *testing.T) {
 	calls := 0
 	opts := Options{
-		ManifestURL: "https://origin.example/live.mpd",
+		ManifestURL:        "https://origin.example/live.mpd",
+		manifestRetryDelay: 2 * time.Millisecond,
 		Fetcher: fetcherFunc(func(_ context.Context, rawURL string) ([]byte, string, error) {
 			calls++
 			return nil, rawURL, nil
@@ -432,7 +434,7 @@ func TestNativeRejectsMissingKey(t *testing.T) {
 		t.Fatal("expected StartNative to fail without a matching key")
 	}
 	var fb *FallbackError
-	if !asFallback(err, &fb) {
+	if !errors.As(err, &fb) {
 		t.Fatalf("err = %v, want a FallbackError", err)
 	}
 	if fb.Reason != ReasonMissingKey {
@@ -440,8 +442,34 @@ func TestNativeRejectsMissingKey(t *testing.T) {
 	}
 }
 
+var cachedNativeEncryptedCRCs sync.Map
+
+func sourceFixtureFrameCRCs(t *testing.T, dir, playlist string, parts []string, key string) []string {
+	t.Helper()
+	cacheKey := dir + "/" + playlist
+	if cached, ok := cachedNativeEncryptedCRCs.Load(cacheKey); ok {
+		return cached.([]string)
+	}
+	encrypted := filepath.Join(t.TempDir(), "source-"+playlist+".mp4")
+	var raw bytes.Buffer
+	for _, p := range parts {
+		b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "cenc", dir, p))
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		raw.Write(b)
+	}
+	if err := os.WriteFile(encrypted, raw.Bytes(), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	crcs := frameCRCs(t, encrypted, key)
+	actual, _ := cachedNativeEncryptedCRCs.LoadOrStore(cacheKey, crcs)
+	return actual.([]string)
+}
+
 func TestNativeOutputMatchesFFmpegDecodeOfSource(t *testing.T) {
 	requireFFmpeg(t)
+	t.Parallel()
 	type sourceTrack struct {
 		parts []string
 		key   string
@@ -471,6 +499,7 @@ func TestNativeOutputMatchesFFmpegDecodeOfSource(t *testing.T) {
 
 	for dir, tracks := range sources {
 		t.Run(dir, func(t *testing.T) {
+			t.Parallel()
 			job, out := runNative(t, dir)
 			waitForStaticCompletion(t, job)
 			if err := job.Err(); err != nil {
@@ -479,20 +508,7 @@ func TestNativeOutputMatchesFFmpegDecodeOfSource(t *testing.T) {
 			writePlaylists(t, job, out)
 
 			for playlist, source := range tracks {
-				encrypted := filepath.Join(out, "source-"+playlist+".mp4")
-				var raw bytes.Buffer
-				for _, p := range source.parts {
-					b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "cenc", dir, p))
-					if err != nil {
-						t.Fatalf("read %s: %v", p, err)
-					}
-					raw.Write(b)
-				}
-				if err := os.WriteFile(encrypted, raw.Bytes(), 0o600); err != nil {
-					t.Fatalf("write: %v", err)
-				}
-
-				want := frameCRCs(t, encrypted, source.key)
+				want := sourceFixtureFrameCRCs(t, dir, playlist, source.parts, source.key)
 				got := frameCRCs(t, filepath.Join(out, playlist), "")
 				if len(want) == 0 {
 					t.Fatalf("%s: ffmpeg produced no reference frames", playlist)
@@ -683,23 +699,50 @@ func TestLoadInitUsesTheSharedReservationPath(t *testing.T) {
 	}
 }
 
-func TestDownloadPoolAllowsTwoPeakGrowthsByDefault(t *testing.T) {
-	n := &Native{opts: Options{MaxSegmentBytes: defaultMaxSegmentBytes}, gate: newByteGate(defaultInflightBytes)}
-	if got := cap(n.downloadPool()); got != 2 {
-		t.Fatalf("download slots = %d, want 2", got)
+func TestDownloadPoolSlotCalculations(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name            string
+		budget          int64
+		maxSegmentBytes int64
+		useNativePool   bool
+		wantSlots       int
+	}{
+		{
+			name:            "allows two peak growths by default",
+			budget:          defaultInflightBytes,
+			maxSegmentBytes: defaultMaxSegmentBytes,
+			useNativePool:   true,
+			wantSlots:       2,
+		},
+		{
+			name:            "allows one oversized segment",
+			budget:          8 << 20,
+			maxSegmentBytes: 64 << 20,
+			useNativePool:   true,
+			wantSlots:       1,
+		},
+		{
+			name:            "leaves room for decrypt growth",
+			budget:          1 << 20,
+			maxSegmentBytes: 32 << 10,
+			wantSlots:       31,
+		},
 	}
-}
-
-func TestDownloadPoolAllowsOneOversizedSegment(t *testing.T) {
-	n := &Native{opts: Options{MaxSegmentBytes: 64 << 20}, gate: newByteGate(8 << 20)}
-	if got := cap(n.downloadPool()); got != 1 {
-		t.Fatalf("download slots = %d, want 1", got)
-	}
-}
-
-func TestDownloadPoolLeavesRoomForDecryptGrowth(t *testing.T) {
-	if got := downloadSlots(1<<20, 32<<10); got != 31 {
-		t.Fatalf("download slots = %d, want 31", got)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var got int
+			if tc.useNativePool {
+				n := &Native{opts: Options{MaxSegmentBytes: tc.maxSegmentBytes}, gate: newByteGate(tc.budget)}
+				got = cap(n.downloadPool())
+			} else {
+				got = downloadSlots(tc.budget, tc.maxSegmentBytes)
+			}
+			if got != tc.wantSlots {
+				t.Fatalf("download slots = %d, want %d", got, tc.wantSlots)
+			}
+		})
 	}
 }
 
@@ -834,7 +877,7 @@ func TestPrepareDecryptMetricExcludesStagingLatency(t *testing.T) {
 	n.gate = newByteGate(int64(len(data)) * 4)
 	n.opts.MaxSegmentBytes = int64(len(data))
 	n.stagePrepare = func() error {
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(30 * time.Millisecond)
 		return nil
 	}
 
@@ -844,7 +887,7 @@ func TestPrepareDecryptMetricExcludesStagingLatency(t *testing.T) {
 		t.Fatal(result.err)
 	}
 	defer n.pub.Discard(result.staged)
-	if got := n.Stats().DecryptSeconds; got < 0 || got >= 0.1 {
+	if got := n.Stats().DecryptSeconds; got < 0 || got >= 0.015 {
 		t.Fatalf("decrypt seconds = %.3f, want only CMAF decrypt work", got)
 	}
 }
@@ -1007,43 +1050,92 @@ func TestPublishSegmentsRefillsOneSlotAfterEachCommit(t *testing.T) {
 	assertNoStages(t, out)
 }
 
-func TestPublishSegmentsPreservesMediaOrder(t *testing.T) {
-	f := &controlledSegmentFetcher{data: fixtureSegment(t), starts: make(chan string, 10), release: map[string]chan struct{}{}, errs: map[string]error{}}
-	n, ts, segs, out := pipelineNative(t, 3, f)
-	if err := n.publishSegments(context.Background(), ts, segs); err != nil {
-		t.Fatal(err)
-	}
-	if ts.nextSeq != 7 || ts.lastTime != 5 {
-		t.Fatalf("state = seq %d time %d", ts.nextSeq, ts.lastTime)
-	}
-	assertNoStages(t, out)
-}
+func TestPublishSegmentsOrderingAndFailureCleanup(t *testing.T) {
+	t.Parallel()
+	boomHead := errors.New("head")
+	boomSecond := errors.New("second")
+	boomFirst := errors.New("first")
+	boomLater := errors.New("later")
 
-func TestPublishSegmentsCancelsWindowAfterHeadFailure(t *testing.T) {
-	block := make(chan struct{})
-	boom := errors.New("head")
-	f := &controlledSegmentFetcher{data: fixtureSegment(t), starts: make(chan string, 10), release: map[string]chan struct{}{"segment-2": block, "segment-3": block}, errs: map[string]error{"segment-1": boom}}
-	n, ts, segs, out := pipelineNative(t, 3, f)
-	if err := n.publishSegments(context.Background(), ts, segs); !errors.Is(err, boom) {
-		t.Fatalf("err = %v", err)
+	tests := []struct {
+		name          string
+		segCount      int
+		blockTail     bool
+		errs          map[string]error
+		wantErr       error
+		wantNextSeq   uint64
+		wantLastTime  uint64
+		checkLastTime bool
+		wantCommitted string
+	}{
+		{
+			name:          "preserves media order",
+			segCount:      6,
+			wantNextSeq:   7,
+			wantLastTime:  5,
+			checkLastTime: true,
+		},
+		{
+			name:        "cancels window after head failure",
+			segCount:    6,
+			blockTail:   true,
+			errs:        map[string]error{"segment-1": boomHead},
+			wantErr:     boomHead,
+			wantNextSeq: 1,
+		},
+		{
+			name:          "discards stages after failure while keeping committed file",
+			segCount:      3,
+			errs:          map[string]error{"segment-2": boomSecond},
+			wantErr:       boomSecond,
+			wantCommitted: "video-main-000001.m4s",
+		},
+		{
+			name:     "returns first error in media order",
+			segCount: 3,
+			errs:     map[string]error{"segment-2": boomFirst, "segment-3": boomLater},
+			wantErr:  boomFirst,
+		},
 	}
-	if ts.nextSeq != 1 {
-		t.Fatalf("next seq = %d", ts.nextSeq)
-	}
-	assertNoStages(t, out)
-}
 
-func TestPublishSegmentsDiscardsStagesAfterFailure(t *testing.T) {
-	boom := errors.New("second")
-	f := &controlledSegmentFetcher{data: fixtureSegment(t), starts: make(chan string, 10), release: map[string]chan struct{}{}, errs: map[string]error{"segment-2": boom}}
-	n, ts, segs, out := pipelineNative(t, 3, f)
-	if err := n.publishSegments(context.Background(), ts, segs[:3]); !errors.Is(err, boom) {
-		t.Fatalf("err = %v", err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			release := map[string]chan struct{}{}
+			if tc.blockTail {
+				block := make(chan struct{})
+				release["segment-2"] = block
+				release["segment-3"] = block
+			}
+			errs := tc.errs
+			if errs == nil {
+				errs = map[string]error{}
+			}
+			f := &controlledSegmentFetcher{
+				data:    fixtureSegment(t),
+				starts:  make(chan string, 10),
+				release: release,
+				errs:    errs,
+			}
+			n, ts, segs, out := pipelineNative(t, 3, f)
+			err := n.publishSegments(context.Background(), ts, segs[:tc.segCount])
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantNextSeq != 0 && ts.nextSeq != tc.wantNextSeq {
+				t.Fatalf("next seq = %d, want %d", ts.nextSeq, tc.wantNextSeq)
+			}
+			if tc.checkLastTime && ts.lastTime != tc.wantLastTime {
+				t.Fatalf("last time = %d, want %d", ts.lastTime, tc.wantLastTime)
+			}
+			if tc.wantCommitted != "" {
+				if _, statErr := os.Stat(filepath.Join(out, tc.wantCommitted)); statErr != nil {
+					t.Fatalf("committed file removed: %v", statErr)
+				}
+			}
+			assertNoStages(t, out)
+		})
 	}
-	if _, err := os.Stat(filepath.Join(out, "video-main-000001.m4s")); err != nil {
-		t.Fatalf("committed file removed: %v", err)
-	}
-	assertNoStages(t, out)
 }
 
 func TestPublishSegmentsDiscardsStagesAfterCancellation(t *testing.T) {
@@ -1075,16 +1167,6 @@ func TestPublishSegmentsDiscardsStagesAfterCancellation(t *testing.T) {
 	assertNoStages(t, out)
 }
 
-func TestPublishSegmentsReturnsFirstErrorInMediaOrder(t *testing.T) {
-	first, later := errors.New("first"), errors.New("later")
-	f := &controlledSegmentFetcher{data: fixtureSegment(t), starts: make(chan string, 10), release: map[string]chan struct{}{}, errs: map[string]error{"segment-2": first, "segment-3": later}}
-	n, ts, segs, out := pipelineNative(t, 3, f)
-	if err := n.publishSegments(context.Background(), ts, segs[:3]); !errors.Is(err, first) {
-		t.Fatalf("err = %v", err)
-	}
-	assertNoStages(t, out)
-}
-
 func TestLongStaticPublicationAdvancesBeforeTailIsPrepared(t *testing.T) {
 	tail := make(chan struct{})
 	f := &controlledSegmentFetcher{data: fixtureSegment(t), starts: make(chan string, 10), release: map[string]chan struct{}{"segment-3": tail}, errs: map[string]error{}}
@@ -1108,21 +1190,6 @@ func TestLongStaticPublicationAdvancesBeforeTailIsPrepared(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertNoStages(t, out)
-}
-
-func asFallback(err error, target **FallbackError) bool {
-	for err != nil {
-		if fb, ok := err.(*FallbackError); ok {
-			*target = fb
-			return true
-		}
-		u, ok := err.(interface{ Unwrap() error })
-		if !ok {
-			return false
-		}
-		err = u.Unwrap()
-	}
-	return false
 }
 
 func requireFFmpeg(t *testing.T) {
@@ -1210,7 +1277,7 @@ func TestFetchSegmentCapsSlowLiveDownloads(t *testing.T) {
 	n := &Native{
 		opts:     Options{Fetcher: blocked, MaxSegmentBytes: 1024},
 		gate:     newByteGate(4096),
-		fetchCap: 30 * time.Millisecond,
+		fetchCap: 8 * time.Millisecond,
 		log:      slog.Default(),
 	}
 	if _, _, err := n.fetchSegment(context.Background(), "https://edge.example/seg.m4s"); err == nil {

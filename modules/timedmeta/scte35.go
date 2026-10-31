@@ -399,10 +399,27 @@ func (r *bitReader) read(count int) (uint64, error) {
 	if count < 0 || count > 64 || count > r.remainingBits() {
 		return 0, errors.New("SCTE-35 bit field is truncated")
 	}
+	if count == 0 {
+		return 0, nil
+	}
 	var value uint64
-	for range count {
-		value = value<<1 | uint64(r.data[r.bit/8]>>(7-r.bit%8)&1)
-		r.bit++
+	remaining := count
+	if bitOffset := r.bit & 7; bitOffset != 0 {
+		take := min(8-bitOffset, remaining)
+		shift := 8 - bitOffset - take
+		mask := byte((uint(1) << take) - 1)
+		value = uint64((r.data[r.bit>>3] >> shift) & mask)
+		r.bit += take
+		remaining -= take
+	}
+	for remaining >= 8 {
+		value = value<<8 | uint64(r.data[r.bit>>3])
+		r.bit += 8
+		remaining -= 8
+	}
+	if remaining > 0 {
+		value = value<<remaining | uint64(r.data[r.bit>>3]>>(8-remaining))
+		r.bit += remaining
 	}
 	return value, nil
 }
@@ -427,10 +444,10 @@ func requireConsumed(r bitReader, name string) error {
 
 func uint64Ptr(value uint64) *uint64 { return &value }
 
-func mpegCRC32(data []byte) uint32 {
-	crc := uint32(0xffffffff)
-	for _, value := range data {
-		crc ^= uint32(value) << 24
+var mpegCRC32Table = func() [256]uint32 {
+	var table [256]uint32
+	for i := range 256 {
+		crc := uint32(i) << 24
 		for range 8 {
 			if crc&0x80000000 != 0 {
 				crc = crc<<1 ^ 0x04c11db7
@@ -438,6 +455,15 @@ func mpegCRC32(data []byte) uint32 {
 				crc <<= 1
 			}
 		}
+		table[i] = crc
+	}
+	return table
+}()
+
+func mpegCRC32(data []byte) uint32 {
+	crc := uint32(0xffffffff)
+	for _, value := range data {
+		crc = (crc << 8) ^ mpegCRC32Table[byte(crc>>24)^value]
 	}
 	return crc
 }

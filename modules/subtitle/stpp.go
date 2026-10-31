@@ -6,6 +6,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/Eyevinn/mp4ff/bits"
 	"github.com/Eyevinn/mp4ff/mp4"
 )
 
@@ -23,9 +24,13 @@ func DecodeSTPPSamples(raw []byte, track STPPTrack) (samples []STPPSample, err e
 		}
 	}()
 
-	file, err := mp4.DecodeFile(bytes.NewReader(raw), mp4.WithDecodeMode(mp4.DecModeLazyMdat))
+	sr := bits.NewFixedSliceReader(raw)
+	file, err := mp4.DecodeFileSR(sr)
 	if err != nil {
 		return nil, fmt.Errorf("decode stpp media segment: %w", err)
+	}
+	if accErr := sr.AccError(); accErr != nil {
+		return nil, fmt.Errorf("decode stpp media segment: %w", accErr)
 	}
 	if len(file.Segments) == 0 {
 		return nil, fmt.Errorf("decode stpp media segment: no media segment")
@@ -38,8 +43,8 @@ func DecodeSTPPSamples(raw []byte, track STPPTrack) (samples []STPPSample, err e
 	var fullSamples []mp4.FullSample
 	for _, segment := range file.Segments {
 		for _, fragment := range segment.Fragments {
-			if err := loadMdat(raw, fragment); err != nil {
-				return nil, err
+			if fragment == nil || fragment.Mdat == nil {
+				return nil, fmt.Errorf("decode stpp media segment: fragment has no mdat")
 			}
 			fullSamples, err = fragment.AppendFullSamples(fullSamples[:0], trex)
 			if err != nil {
@@ -69,19 +74,6 @@ func ParseSTPPSample(sample STPPSample, timing TimingParameters) ([]Cue, error) 
 		return nil, err
 	}
 	return ClipCues(cues, sample.Start, sample.End), nil
-}
-
-func loadMdat(raw []byte, fragment *mp4.Fragment) error {
-	if fragment == nil || fragment.Mdat == nil {
-		return fmt.Errorf("decode stpp media segment: fragment has no mdat")
-	}
-	start := fragment.Mdat.PayloadAbsoluteOffset()
-	size := fragment.Mdat.GetLazyDataSize()
-	if start > uint64(len(raw)) || size > uint64(len(raw))-start {
-		return fmt.Errorf("decode stpp media segment: mdat payload is outside the segment")
-	}
-	fragment.Mdat.SetData(raw[start : start+size : start+size])
-	return nil
 }
 
 func decodeSTPPSample(sample mp4.FullSample, timescale uint32) (STPPSample, error) {

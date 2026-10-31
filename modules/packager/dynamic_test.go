@@ -34,8 +34,9 @@ type liveOrigin struct {
 
 	prefix string
 
-	videoID string
-	static  bool
+	videoID      string
+	updatePeriod string
+	static       bool
 }
 
 type audioSet struct {
@@ -89,7 +90,11 @@ func (o *liveOrigin) manifestFrom(start uint64) []byte {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	typeName := "dynamic"
-	refresh := ` minimumUpdatePeriod="PT1S" timeShiftBufferDepth="PT60S"`
+	period := o.updatePeriod
+	if period == "" {
+		period = "PT1S"
+	}
+	refresh := fmt.Sprintf(` minimumUpdatePeriod=%q timeShiftBufferDepth="PT60S"`, period)
 	if o.static {
 		typeName = "static"
 		refresh = ""
@@ -281,6 +286,7 @@ func TestDynamicSourcePublishesContiguousSegments(t *testing.T) {
 
 func TestDynamicSourceCanFinalizeWithoutStoppingItsPublication(t *testing.T) {
 	origin := newLiveOrigin(t)
+	origin.updatePeriod = "PT0.02S"
 	clock := newClock()
 	n, _ := startLive(t, origin, clock)
 
@@ -296,7 +302,7 @@ func TestDynamicSourceCanFinalizeWithoutStoppingItsPublication(t *testing.T) {
 			}
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("finalized live playlist has no ENDLIST:\n%s", videoPlaylist(t, n))
 }
@@ -411,6 +417,7 @@ func (o *finalizingOrigin) Fetch(ctx context.Context, url string) ([]byte, strin
 
 func TestDynamicFinalizationRetriesBeforeWritingEndList(t *testing.T) {
 	base := newLiveOrigin(t)
+	base.updatePeriod = "PT0.02S"
 	origin := &finalizingOrigin{liveOrigin: base, failOnce: "v/seg-4.m4s"}
 	clock := newClock()
 	n, err := StartNative(context.Background(), Options{
@@ -438,7 +445,7 @@ func TestDynamicFinalizationRetriesBeforeWritingEndList(t *testing.T) {
 			}
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 	t.Fatalf("publication did not finalize:\n%s", videoPlaylist(t, n))
 }

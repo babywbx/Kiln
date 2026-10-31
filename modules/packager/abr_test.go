@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -141,7 +142,7 @@ func TestPlanBuildsAddressableABRLadderUpToPreferredHeight(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanFromManifest: %v", err)
 	}
-	if got, want := representationIDs(plan.Videos), []string{"v720", "v1080"}; !equalStrings(got, want) {
+	if got, want := representationIDs(plan.Videos), []string{"v720", "v1080"}; !slices.Equal(got, want) {
 		t.Fatalf("ABR ladder IDs = %v, want %v", got, want)
 	}
 	if plan.Video.ID != "v1080" {
@@ -160,7 +161,7 @@ func TestPlanFallsBackToLowestVideoWhenPreferredHeightIsBelowLadder(t *testing.T
 	if err != nil {
 		t.Fatalf("PlanFromManifest: %v", err)
 	}
-	if got, want := representationIDs(plan.Videos), []string{"v720"}; !equalStrings(got, want) {
+	if got, want := representationIDs(plan.Videos), []string{"v720"}; !slices.Equal(got, want) {
 		t.Fatalf("ABR ladder IDs = %v, want %v", got, want)
 	}
 }
@@ -174,10 +175,10 @@ func TestPlanIncludesSupportedSTPPTextAndReportsUnsupportedText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanFromManifest: %v", err)
 	}
-	if got, want := representationIDs(plan.Texts), []string{"zh"}; !equalStrings(got, want) {
+	if got, want := representationIDs(plan.Texts), []string{"zh"}; !slices.Equal(got, want) {
 		t.Fatalf("text tracks = %v, want %v", got, want)
 	}
-	if got, want := plan.SkippedText, []string{"wvtt"}; !equalStrings(got, want) {
+	if got, want := plan.SkippedText, []string{"wvtt"}; !slices.Equal(got, want) {
 		t.Fatalf("skipped text = %v, want %v", got, want)
 	}
 }
@@ -214,16 +215,4 @@ func representationIDs(representations []mpd.Representation) []string {
 		ids = append(ids, representation.ID)
 	}
 	return ids
-}
-
-func equalStrings(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if left[index] != right[index] {
-			return false
-		}
-	}
-	return true
 }

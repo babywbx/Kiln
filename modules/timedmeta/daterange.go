@@ -1,7 +1,6 @@
 package timedmeta
 
 import (
-	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
@@ -9,7 +8,10 @@ import (
 	"time"
 )
 
-const dateRangeTimeLayout = "2006-01-02T15:04:05.000Z07:00"
+const (
+	dateRangeTimeLayout = "2006-01-02T15:04:05.000Z07:00"
+	upperHexDigits      = "0123456789ABCDEF"
+)
 
 type DateRange struct {
 	ID              string
@@ -94,12 +96,13 @@ func (e Event) DateRange(anchor ClockAnchor) (DateRange, bool, error) {
 		return DateRange{}, false, nil
 	}
 
+	var idBuf [28]byte
 	dr := DateRange{
-		ID:        fmt.Sprintf("scte35-%d", e.SCTE35.EventID),
+		ID:        string(strconv.AppendUint(append(idBuf[:0], "scte35-"...), uint64(e.SCTE35.EventID), 10)),
 		Class:     "com.apple.hls.scte35",
 		StartDate: start,
 	}
-	command := "0x" + strings.ToUpper(hex.EncodeToString(e.Payload))
+	command := upperHex0x(e.Payload)
 	switch e.SCTE35.Direction {
 	case DirectionOut:
 		dr.SCTE35Out = command
@@ -161,37 +164,77 @@ func ticksDuration(ticks uint64, scale uint32) (time.Duration, error) {
 
 func errorsf(message string) error { return fmt.Errorf("timedmeta: %s", message) }
 
-func (d DateRange) MarshalTag() string {
-	attrs := []string{
-		`ID="` + escapeAttribute(d.ID) + `"`,
-		`CLASS="` + escapeAttribute(d.Class) + `"`,
-		`START-DATE="` + d.StartDate.Format(dateRangeTimeLayout) + `"`,
-	}
+func (d DateRange) AppendTag(dst []byte) []byte {
+	dst = append(dst, `#EXT-X-DATERANGE:ID="`...)
+	dst = appendEscapedAttribute(dst, d.ID)
+	dst = append(dst, `",CLASS="`...)
+	dst = appendEscapedAttribute(dst, d.Class)
+	dst = append(dst, `",START-DATE="`...)
+	dst = d.StartDate.AppendFormat(dst, dateRangeTimeLayout)
+	dst = append(dst, '"')
 	if d.EndDate != nil {
-		attrs = append(attrs, `END-DATE="`+d.EndDate.Format(dateRangeTimeLayout)+`"`)
+		dst = append(dst, `,END-DATE="`...)
+		dst = d.EndDate.AppendFormat(dst, dateRangeTimeLayout)
+		dst = append(dst, '"')
 	}
 	if d.Duration != nil {
-		attrs = append(attrs, "DURATION="+formatDuration(*d.Duration))
+		dst = append(dst, ",DURATION="...)
+		dst = strconv.AppendFloat(dst, d.Duration.Seconds(), 'f', 6, 64)
 	}
 	if d.PlannedDuration != nil {
-		attrs = append(attrs, "PLANNED-DURATION="+formatDuration(*d.PlannedDuration))
+		dst = append(dst, ",PLANNED-DURATION="...)
+		dst = strconv.AppendFloat(dst, d.PlannedDuration.Seconds(), 'f', 6, 64)
 	}
 	if d.SCTE35Out != "" {
-		attrs = append(attrs, `SCTE35-OUT="`+escapeAttribute(d.SCTE35Out)+`"`)
+		dst = append(dst, `,SCTE35-OUT="`...)
+		dst = appendEscapedAttribute(dst, d.SCTE35Out)
+		dst = append(dst, '"')
 	}
 	if d.SCTE35In != "" {
-		attrs = append(attrs, `SCTE35-IN="`+escapeAttribute(d.SCTE35In)+`"`)
+		dst = append(dst, `,SCTE35-IN="`...)
+		dst = appendEscapedAttribute(dst, d.SCTE35In)
+		dst = append(dst, '"')
 	}
 	if d.SCTE35Cmd != "" {
-		attrs = append(attrs, `SCTE35-CMD="`+escapeAttribute(d.SCTE35Cmd)+`"`)
+		dst = append(dst, `,SCTE35-CMD="`...)
+		dst = appendEscapedAttribute(dst, d.SCTE35Cmd)
+		dst = append(dst, '"')
 	}
-	return "#EXT-X-DATERANGE:" + strings.Join(attrs, ",")
+	return dst
 }
 
-func formatDuration(duration time.Duration) string {
-	return strconv.FormatFloat(duration.Seconds(), 'f', 6, 64)
+func (d DateRange) MarshalTag() string {
+	var buf [256]byte
+	return string(d.AppendTag(buf[:0]))
 }
 
-func escapeAttribute(value string) string {
-	return strings.NewReplacer("\\", "\\\\", `"`, `\"`, "\r", "", "\n", "").Replace(value)
+func upperHex0x(payload []byte) string {
+	var b strings.Builder
+	b.Grow(2 + len(payload)*2)
+	b.WriteString("0x")
+	for _, v := range payload {
+		b.WriteByte(upperHexDigits[v>>4])
+		b.WriteByte(upperHexDigits[v&0x0f])
+	}
+	return b.String()
+}
+
+func appendEscapedAttribute(dst []byte, value string) []byte {
+	start := 0
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			dst = append(dst, value[start:i]...)
+			dst = append(dst, '\\', '\\')
+			start = i + 1
+		case '"':
+			dst = append(dst, value[start:i]...)
+			dst = append(dst, '\\', '"')
+			start = i + 1
+		case '\r', '\n':
+			dst = append(dst, value[start:i]...)
+			start = i + 1
+		}
+	}
+	return append(dst, value[start:]...)
 }

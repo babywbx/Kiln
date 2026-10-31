@@ -1,19 +1,13 @@
 package subtitle
 
 import (
-	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const mpegTSTimestampMask = (1 << 33) - 1
-
-var webVTTEscaper = strings.NewReplacer(
-	"&", "&amp;",
-	"<", "&lt;",
-	">", "&gt;",
-)
 
 func ClipCues(cues []Cue, start, end time.Duration) []Cue {
 	if end <= start {
@@ -52,33 +46,40 @@ func MarshalWebVTT(segment WebVTTSegment) ([]byte, error) {
 		return nil, fmt.Errorf("invalid WebVTT segment window [%v, %v)", segment.Start, segment.End)
 	}
 
-	var output bytes.Buffer
-	output.WriteString("WEBVTT\n")
-	fmt.Fprintf(&output, "X-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:%d\n\n", segment.MPEGTS)
-	for _, cue := range ClipCues(segment.Cues, segment.Start, segment.End) {
-		if validCueID(cue.ID) {
-			output.WriteString(cue.ID)
-			output.WriteByte('\n')
-		}
-		fmt.Fprintf(
-			&output,
-			"%s --> %s\n",
-			formatWebVTTTime(cue.Start-segment.Start),
-			formatWebVTTTime(cue.End-segment.Start),
-		)
-		text := strings.ReplaceAll(cue.Text, "\r\n", "\n")
-		text = strings.ReplaceAll(text, "\r", "\n")
-		output.WriteString(webVTTEscaper.Replace(text))
-		output.WriteString("\n\n")
+	est := 64
+	for _, cue := range segment.Cues {
+		est += len(cue.ID) + len(cue.Text) + 40
 	}
-	return output.Bytes(), nil
+	out := make([]byte, 0, est)
+	out = append(out, "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:"...)
+	out = strconv.AppendUint(out, segment.MPEGTS, 10)
+	out = append(out, '\n', '\n')
+
+	for _, cue := range segment.Cues {
+		if cue.End <= segment.Start || cue.Start >= segment.End || cue.End <= cue.Start {
+			continue
+		}
+		start := max(cue.Start, segment.Start)
+		end := min(cue.End, segment.End)
+		if validCueID(cue.ID) {
+			out = append(out, cue.ID...)
+			out = append(out, '\n')
+		}
+		out = appendWebVTTTime(out, start-segment.Start)
+		out = append(out, " --> "...)
+		out = appendWebVTTTime(out, end-segment.Start)
+		out = append(out, '\n')
+		out = appendEscapedWebVTTText(out, cue.Text)
+		out = append(out, '\n', '\n')
+	}
+	return out, nil
 }
 
 func validCueID(id string) bool {
 	return id != "" && !strings.ContainsAny(id, "\r\n") && !strings.Contains(id, "-->")
 }
 
-func formatWebVTTTime(value time.Duration) string {
+func appendWebVTTTime(dst []byte, value time.Duration) []byte {
 	if value < 0 {
 		value = 0
 	}
@@ -89,5 +90,46 @@ func formatWebVTTTime(value time.Duration) string {
 	totalMilliseconds %= 60_000
 	seconds := totalMilliseconds / 1_000
 	milliseconds := totalMilliseconds % 1_000
-	return fmt.Sprintf("%02d:%02d:%02d.%03d", hours, minutes, seconds, milliseconds)
+	if hours < 100 {
+		dst = append(dst, byte('0'+hours/10), byte('0'+hours%10))
+	} else {
+		dst = strconv.AppendInt(dst, hours, 10)
+	}
+	return append(
+		dst,
+		':',
+		byte('0'+minutes/10), byte('0'+minutes%10),
+		':',
+		byte('0'+seconds/10), byte('0'+seconds%10),
+		'.',
+		byte('0'+milliseconds/100), byte('0'+(milliseconds/10)%10), byte('0'+milliseconds%10),
+	)
+}
+
+func appendEscapedWebVTTText(dst []byte, s string) []byte {
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\r':
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, '\n')
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+			start = i + 1
+		case '&':
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, "&amp;"...)
+			start = i + 1
+		case '<':
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, "&lt;"...)
+			start = i + 1
+		case '>':
+			dst = append(dst, s[start:i]...)
+			dst = append(dst, "&gt;"...)
+			start = i + 1
+		}
+	}
+	return append(dst, s[start:]...)
 }

@@ -218,7 +218,9 @@ func TestAStalledPublicationFailsOnlyWhenTheManifestIsHealthy(t *testing.T) {
 }
 
 func TestHealthyManifestWithBrokenMediaEndsThePublication(t *testing.T) {
-	origin := &failingMediaOrigin{liveOrigin: newLiveOrigin(t)}
+	base := newLiveOrigin(t)
+	base.updatePeriod = "PT0.02S"
+	origin := &failingMediaOrigin{liveOrigin: base}
 	clock := newClock()
 	n, err := StartNative(context.Background(), Options{
 		ManifestURL:   entryURL,
@@ -228,7 +230,7 @@ func TestHealthyManifestWithBrokenMediaEndsThePublication(t *testing.T) {
 		StartSegments: 3,
 		PlaylistSize:  10,
 		ReanchorAfter: time.Hour,
-		StallTimeout:  100 * time.Millisecond,
+		StallTimeout:  20 * time.Millisecond,
 		Now:           clock.now,
 	})
 	if err != nil {

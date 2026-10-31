@@ -289,52 +289,69 @@ func ParseDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("bad xs:duration %q", s)
 	}
 
-	var total time.Duration
-	accum := func(part string, units map[byte]time.Duration) error {
-		num := strings.Builder{}
-		for i := 0; i < len(part); i++ {
-			c := part[i]
-			if (c >= '0' && c <= '9') || c == '.' {
-				num.WriteByte(c)
-				continue
-			}
-			unit, ok := units[c]
-			if !ok {
-				return fmt.Errorf("bad xs:duration %q", s)
-			}
-			if num.Len() == 0 {
-				return fmt.Errorf("bad xs:duration %q", s)
-			}
-			v, err := strconv.ParseFloat(num.String(), 64)
-			if err != nil {
-				return fmt.Errorf("bad xs:duration %q", s)
-			}
-			total += time.Duration(v * float64(unit))
-			num.Reset()
-		}
-		if num.Len() > 0 {
-			return fmt.Errorf("bad xs:duration %q", s)
-		}
-		return nil
+	dateDur, ok := accumDurationPart(datePart, false)
+	if !ok {
+		return 0, fmt.Errorf("bad xs:duration %q", s)
 	}
-
-	if err := accum(datePart, map[byte]time.Duration{
-		'D': 24 * time.Hour,
-		'W': 7 * 24 * time.Hour,
-	}); err != nil {
-		return 0, err
-	}
+	total := dateDur
 	if hasTime {
-		if err := accum(timePart, map[byte]time.Duration{
-			'H': time.Hour,
-			'M': time.Minute,
-			'S': time.Second,
-		}); err != nil {
-			return 0, err
+		timeDur, timeOK := accumDurationPart(timePart, true)
+		if !timeOK {
+			return 0, fmt.Errorf("bad xs:duration %q", s)
 		}
+		total += timeDur
 	}
 	if neg {
 		total = -total
 	}
 	return total, nil
+}
+
+func accumDurationPart(part string, isTime bool) (time.Duration, bool) {
+	var total time.Duration
+	numStart := -1
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		if (c >= '0' && c <= '9') || c == '.' {
+			if numStart < 0 {
+				numStart = i
+			}
+			continue
+		}
+		if numStart < 0 {
+			return 0, false
+		}
+		var unit time.Duration
+		if isTime {
+			switch c {
+			case 'H':
+				unit = time.Hour
+			case 'M':
+				unit = time.Minute
+			case 'S':
+				unit = time.Second
+			default:
+				return 0, false
+			}
+		} else {
+			switch c {
+			case 'D':
+				unit = 24 * time.Hour
+			case 'W':
+				unit = 7 * 24 * time.Hour
+			default:
+				return 0, false
+			}
+		}
+		v, err := strconv.ParseFloat(part[numStart:i], 64)
+		if err != nil {
+			return 0, false
+		}
+		total += time.Duration(v * float64(unit))
+		numStart = -1
+	}
+	if numStart >= 0 {
+		return 0, false
+	}
+	return total, true
 }

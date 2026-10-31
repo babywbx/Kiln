@@ -83,97 +83,108 @@ func TestNativeServesMultiKID(t *testing.T) {
 	}
 }
 
-func TestMultiKIDStartFailureDoesNotFallBackToFFmpeg(t *testing.T) {
-	origin := startOrigin(t, "multikid")
-	spy := &spyPackager{}
-	native := NewNativeAdapter(func(Request) Fetcher {
-		return &breakSegments{inner: &httpFetcher{client: origin.Client(), hits: map[string]int{}}}
-	}, 8, time.Minute)
-	native.StartSegments = 1
+func TestAdaptivePackagerFallbackPolicy(t *testing.T) {
+	t.Parallel()
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	pkg := NewAdaptivePackager(native, spy, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, err := pkg.Start(context.Background(), Request{
-		ChannelID: "multikid",
-		SourceURL: origin.URL + "/stream.mpd",
-		Keys:      multiKeyPairs(),
-		WorkDir:   t.TempDir(),
-		Engine:    StrategyAuto,
-	})
-	if err == nil {
-		t.Fatal("expected the start to fail")
+	tests := []struct {
+		name              string
+		fixtureDir        string
+		keys              []config.KeyPair
+		engine            string
+		withSpyFFmpeg     bool
+		wantSpyStarted    bool
+		wantAppErrCode    apperr.Code
+		wantHTTPStatus    int
+		wantMessageSubstr string
+		wantMessageExact  string
+	}{
+		{
+			name:           "multi-KID start failure does not fall back to FFmpeg",
+			fixtureDir:     "multikid",
+			keys:           multiKeyPairs(),
+			engine:         StrategyAuto,
+			withSpyFFmpeg:  true,
+			wantSpyStarted: false,
+		},
+		{
+			name:           "single-KID start failure falls back to FFmpeg",
+			fixtureDir:     "h264",
+			keys:           []config.KeyPair{{KID: fixtureKID, Key: fixtureKey}},
+			engine:         StrategyAuto,
+			withSpyFFmpeg:  true,
+			wantSpyStarted: true,
+		},
+		{
+			name:              "auto explains when FFmpeg compatibility is unavailable",
+			fixtureDir:        "h264",
+			keys:              []config.KeyPair{{KID: fixtureKID, Key: fixtureKey}},
+			engine:            StrategyAuto,
+			withSpyFFmpeg:     false,
+			wantAppErrCode:    apperr.CodeUnavailable,
+			wantHTTPStatus:    http.StatusServiceUnavailable,
+			wantMessageSubstr: "source requires ffmpeg",
+		},
+		{
+			name:             "forced FFmpeg explains when compatibility is unavailable",
+			engine:           StrategyFFmpeg,
+			withSpyFFmpeg:    false,
+			wantAppErrCode:   apperr.CodeUnavailable,
+			wantHTTPStatus:   http.StatusServiceUnavailable,
+			wantMessageExact: "ffmpeg compatibility engine is not available",
+		},
 	}
-	if spy.started {
-		t.Fatal("a multi-KID source was handed to ffmpeg, which would decode it incorrectly")
-	}
-}
 
-func TestSingleKIDStartFailureFallsBackToFFmpeg(t *testing.T) {
-	origin := startOrigin(t, "h264")
-	spy := &spyPackager{}
-	native := NewNativeAdapter(func(Request) Fetcher {
-		return &breakSegments{inner: &httpFetcher{client: origin.Client(), hits: map[string]int{}}}
-	}, 8, time.Minute)
-	native.StartSegments = 1
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var native *NativeAdapter
+			var sourceURL string
+			if tc.fixtureDir != "" {
+				origin := startOrigin(t, tc.fixtureDir)
+				sourceURL = origin.URL + "/stream.mpd"
+				native = NewNativeAdapter(func(Request) Fetcher {
+					return &breakSegments{inner: &httpFetcher{client: origin.Client(), hits: map[string]int{}}}
+				}, 8, time.Minute)
+				native.StartSegments = 1
+			}
 
-	pkg := NewAdaptivePackager(native, spy, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, err := pkg.Start(context.Background(), Request{
-		ChannelID: "h264",
-		SourceURL: origin.URL + "/stream.mpd",
-		Keys:      []config.KeyPair{{KID: fixtureKID, Key: fixtureKey}},
-		WorkDir:   t.TempDir(),
-		Engine:    StrategyAuto,
-	})
-	if err == nil {
-		t.Fatal("expected the spy ffmpeg to fail the start")
-	}
-	if !spy.started {
-		t.Fatal("a plain fetch failure on a single-KID source should still try ffmpeg")
-	}
-}
+			var spy *spyPackager
+			var ffmpegPkg Packager
+			if tc.withSpyFFmpeg {
+				spy = &spyPackager{}
+				ffmpegPkg = spy
+			}
 
-func TestAutoExplainsWhenFFmpegCompatibilityIsUnavailable(t *testing.T) {
-	origin := startOrigin(t, "h264")
-	native := NewNativeAdapter(func(Request) Fetcher {
-		return &breakSegments{inner: &httpFetcher{client: origin.Client(), hits: map[string]int{}}}
-	}, 8, time.Minute)
-	native.StartSegments = 1
-
-	pkg := NewAdaptivePackager(native, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	_, err := pkg.Start(context.Background(), Request{
-		ChannelID: "h264",
-		SourceURL: origin.URL + "/stream.mpd",
-		Keys:      []config.KeyPair{{KID: fixtureKID, Key: fixtureKey}},
-		WorkDir:   t.TempDir(),
-		Engine:    StrategyAuto,
-	})
-	appErr, ok := apperr.As(err)
-	if !ok {
-		t.Fatalf("error = %v, want a public unavailable error", err)
-	}
-	if appErr.Code != apperr.CodeUnavailable || appErr.HTTPStatus != http.StatusServiceUnavailable {
-		t.Fatalf("error = %#v, want unavailable status", appErr)
-	}
-	if !strings.Contains(appErr.Message, "source requires ffmpeg") {
-		t.Fatalf("message = %q, want the missing compatibility requirement", appErr.Message)
-	}
-}
-
-func TestForcedFFmpegExplainsWhenCompatibilityIsUnavailable(t *testing.T) {
-	pkg := NewAdaptivePackager(nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
-
-	_, err := pkg.Start(context.Background(), Request{
-		ChannelID: "forced",
-		WorkDir:   t.TempDir(),
-		Engine:    StrategyFFmpeg,
-	})
-	appErr, ok := apperr.As(err)
-	if !ok {
-		t.Fatalf("error = %v, want a public unavailable error", err)
-	}
-	if appErr.Code != apperr.CodeUnavailable || appErr.HTTPStatus != http.StatusServiceUnavailable {
-		t.Fatalf("error = %#v, want unavailable status", appErr)
-	}
-	if appErr.Message != "ffmpeg compatibility engine is not available" {
-		t.Fatalf("message = %q, want missing compatibility engine explanation", appErr.Message)
+			pkg := NewAdaptivePackager(native, ffmpegPkg, discardLog)
+			_, err := pkg.Start(context.Background(), Request{
+				ChannelID: tc.name,
+				SourceURL: sourceURL,
+				Keys:      tc.keys,
+				WorkDir:   t.TempDir(),
+				Engine:    tc.engine,
+			})
+			if err == nil {
+				t.Fatal("expected Start to fail")
+			}
+			if spy != nil && spy.started != tc.wantSpyStarted {
+				t.Fatalf("spy ffmpeg started = %t, want %t", spy.started, tc.wantSpyStarted)
+			}
+			if tc.wantAppErrCode != "" {
+				appErr, ok := apperr.As(err)
+				if !ok {
+					t.Fatalf("error = %v, want a public apperr", err)
+				}
+				if appErr.Code != tc.wantAppErrCode || appErr.HTTPStatus != tc.wantHTTPStatus {
+					t.Fatalf("error = %#v, want code %s status %d", appErr, tc.wantAppErrCode, tc.wantHTTPStatus)
+				}
+				if tc.wantMessageSubstr != "" && !strings.Contains(appErr.Message, tc.wantMessageSubstr) {
+					t.Fatalf("message = %q, want substring %q", appErr.Message, tc.wantMessageSubstr)
+				}
+				if tc.wantMessageExact != "" && appErr.Message != tc.wantMessageExact {
+					t.Fatalf("message = %q, want %q", appErr.Message, tc.wantMessageExact)
+				}
+			}
+		})
 	}
 }

@@ -74,7 +74,8 @@ func (p *Presentation) AvailableSegments(periodIdx int, rep Representation, now 
 		timelineCutoff, hasTimelineCutoff = timeShiftCutoff(edge, p.TimeShiftBufferDepth, addr.Timescale, bounded)
 		segs, err = timelineSegments(rep, horizon, timelineCutoff, hasTimelineCutoff, &budget)
 	case AddressingTemplateDuration:
-		segs, err = durationSegments(rep, horizon, &budget)
+		timelineCutoff, hasTimelineCutoff = timeShiftCutoff(edge, p.TimeShiftBufferDepth, addr.Timescale, bounded)
+		segs, err = durationSegments(rep, horizon, timelineCutoff, hasTimelineCutoff, &budget)
 	case AddressingList:
 		segs, err = listSegments(rep, &budget)
 	default:
@@ -84,7 +85,7 @@ func (p *Presentation) AvailableSegments(periodIdx int, rep Representation, now 
 		return nil, err
 	}
 	if bounded {
-		if addr.Mode == AddressingTemplateTimeline {
+		if addr.Mode == AddressingTemplateTimeline || addr.Mode == AddressingTemplateDuration {
 			if hasTimelineCutoff {
 				segs = trimToCutoff(segs, timelineCutoff)
 			}
@@ -278,7 +279,7 @@ func advanceSegmentNumber(number, count uint64, hasFollowing bool) (uint64, erro
 	return 0, err
 }
 
-func durationSegments(rep Representation, horizon uint64, budget *expansionBudget) ([]Segment, error) {
+func durationSegments(rep Representation, horizon, cutoff uint64, hasCutoff bool, budget *expansionBudget) ([]Segment, error) {
 	addr := rep.Addressing
 	if addr.Duration == 0 {
 		return nil, fmt.Errorf("representation %s: template without @duration", rep.ID)
@@ -290,11 +291,33 @@ func durationSegments(rep Representation, horizon uint64, budget *expansionBudge
 		return nil, nil
 	}
 	count := (horizon - addr.PresentationTimeOffset) / addr.Duration
-	if err := budget.take(count); err != nil {
+	if count == 0 {
+		return nil, nil
+	}
+	startIndex := uint64(0)
+	if hasCutoff && cutoff > addr.PresentationTimeOffset {
+		expired := (cutoff - addr.PresentationTimeOffset) / addr.Duration
+		if expired > count {
+			startIndex = count
+		} else {
+			startIndex = expired
+		}
+	}
+	expansionCount := count - startIndex
+	if err := budget.take(expansionCount); err != nil {
 		return nil, addressingError(rep.ID, "duration expansion", err)
 	}
-	out := make([]Segment, 0, count)
-	for i := uint64(0); i < count; i++ {
+	if _, err := advanceSegmentNumber(addr.StartNumber, startIndex, startIndex < count); err != nil {
+		return nil, addressingError(rep.ID, "startNumber+index", err)
+	}
+	if _, err := checkedAdd(addr.StartNumber, count-1); err != nil {
+		return nil, addressingError(rep.ID, "startNumber+index", err)
+	}
+	if expansionCount == 0 {
+		return nil, nil
+	}
+	out := make([]Segment, 0, int(expansionCount))
+	for i := startIndex; i < count; i++ {
 		offset, err := checkedMul(i, addr.Duration)
 		if err != nil {
 			return nil, addressingError(rep.ID, "index*duration", err)
@@ -303,10 +326,7 @@ func durationSegments(rep Representation, horizon uint64, budget *expansionBudge
 		if err != nil {
 			return nil, addressingError(rep.ID, "presentationTimeOffset+ticks", err)
 		}
-		number, err := checkedAdd(addr.StartNumber, i)
-		if err != nil {
-			return nil, addressingError(rep.ID, "startNumber+index", err)
-		}
+		number := addr.StartNumber + i
 		out = append(out, makeSegment(rep, number, t, addr.Duration))
 	}
 	return out, nil

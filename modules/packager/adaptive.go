@@ -154,28 +154,20 @@ func (p *nativePublication) PlaylistContext(ctx context.Context, name string, re
 
 func (p *nativePublication) Asset(name string) (Asset, bool) {
 	p.native.WantTrack(name)
-	path, ok := p.pub.Asset(name)
+	path, modTime, ok := p.pub.AssetInfo(name)
 	if !ok {
 		return Asset{}, false
 	}
-	st, err := os.Stat(path)
-	if err != nil || st.IsDir() {
-		return Asset{}, false
-	}
-	return Asset{Path: path, Immutable: true, ModTime: st.ModTime()}, true
+	return Asset{Path: path, Immutable: true, ModTime: modTime}, true
 }
 
 func (p *nativePublication) AssetContext(ctx context.Context, name string) (Asset, bool, error) {
 	p.native.WantTrack(name)
-	path, ok, err := p.pub.AssetContext(ctx, name)
+	path, modTime, ok, err := p.pub.AssetInfoContext(ctx, name)
 	if err != nil || !ok {
 		return Asset{}, ok, err
 	}
-	st, statErr := os.Stat(path)
-	if statErr != nil || st.IsDir() {
-		return Asset{}, false, statErr
-	}
-	return Asset{Path: path, Immutable: true, ModTime: st.ModTime()}, true, nil
+	return Asset{Path: path, Immutable: true, ModTime: modTime}, true, nil
 }
 
 type AdaptivePackager struct {

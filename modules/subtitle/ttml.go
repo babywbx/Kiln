@@ -12,8 +12,6 @@ import (
 	"unicode"
 )
 
-const lineBreakMarker = '\ue000'
-
 type ttmlPart struct {
 	text  string
 	child *ttmlNode
@@ -260,51 +258,88 @@ func attribute(node *ttmlNode, localName string) (string, bool) {
 }
 
 func extractCueText(node *ttmlNode, preserveSpace bool) string {
-	var text strings.Builder
-	appendNodeText(&text, node)
-	raw := text.String()
-	if preserveSpace {
-		return strings.ReplaceAll(raw, string(lineBreakMarker), "\n")
+	size := nodeTextLen(node)
+	if size == 0 {
+		return ""
 	}
-	return collapseCueWhitespace(raw)
+	var out strings.Builder
+	out.Grow(size)
+	if preserveSpace {
+		appendPreservedNodeText(&out, node)
+		return out.String()
+	}
+	state := cueWhitespaceState{out: &out}
+	state.appendNode(node)
+	return out.String()
 }
 
-func appendNodeText(text *strings.Builder, node *ttmlNode) {
+func nodeTextLen(node *ttmlNode) int {
+	n := 0
 	for _, part := range node.parts {
 		if part.child == nil {
-			text.WriteString(part.text)
+			n += len(part.text)
+		} else if part.child.name.Local == "br" {
+			n++
+		} else {
+			n += nodeTextLen(part.child)
+		}
+	}
+	return n
+}
+
+func appendPreservedNodeText(out *strings.Builder, node *ttmlNode) {
+	for _, part := range node.parts {
+		if part.child == nil {
+			out.WriteString(part.text)
 			continue
 		}
 		if part.child.name.Local == "br" {
-			text.WriteRune(lineBreakMarker)
+			out.WriteByte('\n')
 			continue
 		}
-		appendNodeText(text, part.child)
+		appendPreservedNodeText(out, part.child)
 	}
 }
 
-func collapseCueWhitespace(raw string) string {
-	text := make([]rune, 0, len(raw))
-	pendingSpace := false
-	for _, character := range raw {
-		switch {
-		case character == lineBreakMarker:
-			if len(text) != 0 && text[len(text)-1] == ' ' {
-				text = text[:len(text)-1]
-			}
-			if len(text) != 0 && text[len(text)-1] != '\n' {
-				text = append(text, '\n')
-			}
-			pendingSpace = false
-		case unicode.IsSpace(character):
-			pendingSpace = true
-		default:
-			if pendingSpace && len(text) != 0 && text[len(text)-1] != '\n' {
-				text = append(text, ' ')
-			}
-			text = append(text, character)
-			pendingSpace = false
+type cueWhitespaceState struct {
+	out            *strings.Builder
+	pendingSpace   bool
+	pendingNewline bool
+}
+
+func (s *cueWhitespaceState) appendNode(node *ttmlNode) {
+	for _, part := range node.parts {
+		if part.child == nil {
+			s.appendText(part.text)
+			continue
 		}
+		if part.child.name.Local == "br" {
+			if s.out.Len() > 0 {
+				s.pendingNewline = true
+			}
+			s.pendingSpace = false
+			continue
+		}
+		s.appendNode(part.child)
 	}
-	return strings.TrimSpace(string(text))
+}
+
+func (s *cueWhitespaceState) appendText(raw string) {
+	for _, r := range raw {
+		if unicode.IsSpace(r) {
+			s.pendingSpace = true
+			continue
+		}
+		if s.pendingNewline {
+			s.out.WriteByte('\n')
+			s.pendingNewline = false
+			s.pendingSpace = false
+		} else if s.pendingSpace {
+			if s.out.Len() > 0 {
+				s.out.WriteByte(' ')
+			}
+			s.pendingSpace = false
+		}
+		s.out.WriteRune(r)
+	}
 }

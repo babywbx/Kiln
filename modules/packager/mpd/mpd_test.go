@@ -239,6 +239,59 @@ func TestDurationAddressingUsesTimeIdentifier(t *testing.T) {
 	}
 }
 
+func TestDurationAddressingLongLiveStreamExpandsOnlyWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ast     time.Time
+		now     time.Time
+		wantNum uint64
+	}{
+		{
+			name:    "multi-day",
+			ast:     time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			now:     time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC),
+			wantNum: 1 + (14*86400-30)/2,
+		},
+		{
+			name:    "epoch-ast",
+			ast:     time.Unix(0, 0).UTC(),
+			now:     time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC),
+			wantNum: 1 + uint64(time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC).Unix()-30)/2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := Representation{
+				ID: "a1",
+				Addressing: Addressing{
+					Mode:        AddressingTemplateDuration,
+					Timescale:   48000,
+					Duration:    96000,
+					StartNumber: 1,
+					Media:       "https://cdn.example.com/live/a/seg-$Number%05d$.m4s",
+				},
+			}
+			p := testPresentation(rep)
+			p.Dynamic = true
+			p.AvailabilityStartTime = tc.ast
+			p.TimeShiftBufferDepth = 30 * time.Second
+
+			segs, err := p.AvailableSegments(0, rep, tc.now)
+			if err != nil {
+				t.Fatalf("AvailableSegments: %v", err)
+			}
+			if len(segs) != 15 {
+				t.Fatalf("got %d segments, want 15", len(segs))
+			}
+			if segs[0].Number != tc.wantNum {
+				t.Fatalf("first segment number = %d, want %d", segs[0].Number, tc.wantNum)
+			}
+			if segs[len(segs)-1].Number != tc.wantNum+14 {
+				t.Fatalf("last segment number = %d, want %d", segs[len(segs)-1].Number, tc.wantNum+14)
+			}
+		})
+	}
+}
+
 func TestParseStaticFixtures(t *testing.T) {
 	wantSegments := map[string]int{"h264": 2, "hevc": 3}
 	for _, dir := range []string{"h264", "hevc"} {

@@ -91,38 +91,46 @@ func normalizeRepresentation(xr xmlRepresation, as xmlAdaptationSet, parentTmpl 
 		Lang:              as.Lang,
 		Trick:             firstNonEmpty(xr.MaxPlayoutRate, as.MaxPlayoutRate) != "",
 	}
-	for _, ep := range append(append([]xmlDescriptor{}, as.Essential...), xr.Essential...) {
-		scheme := strings.ToLower(strings.TrimSpace(ep.SchemeIDURI))
-		if scheme == "" {
-			continue
-		}
-		if scheme == trickModeScheme {
-			rep.Trick = true
-			continue
-		}
-		rep.Essential = append(rep.Essential, scheme)
-	}
-	for _, role := range append(append([]xmlDescriptor{}, as.Roles...), xr.Roles...) {
-		if role.Value != "" {
-			rep.Roles = append(rep.Roles, role.Value)
+	for _, list := range [2][]xmlDescriptor{as.Essential, xr.Essential} {
+		for _, ep := range list {
+			scheme := strings.ToLower(strings.TrimSpace(ep.SchemeIDURI))
+			if scheme == "" {
+				continue
+			}
+			if scheme == trickModeScheme {
+				rep.Trick = true
+				continue
+			}
+			rep.Essential = append(rep.Essential, scheme)
 		}
 	}
-	for _, acc := range append(append([]xmlDescriptor{}, as.AudioChannelConf...), xr.AudioChannelConf...) {
-		if n, err := strconv.Atoi(strings.TrimSpace(acc.Value)); err == nil && n > 0 {
-			rep.AudioChannels = n
+	for _, list := range [2][]xmlDescriptor{as.Roles, xr.Roles} {
+		for _, role := range list {
+			if role.Value != "" {
+				rep.Roles = append(rep.Roles, role.Value)
+			}
+		}
+	}
+	for _, list := range [2][]xmlDescriptor{as.AudioChannelConf, xr.AudioChannelConf} {
+		for _, acc := range list {
+			if n, err := strconv.Atoi(strings.TrimSpace(acc.Value)); err == nil && n > 0 {
+				rep.AudioChannels = n
+			}
 		}
 	}
 	rep.Type = deriveContentType(as.ContentType, rep.MimeType, rep.Codecs, rep.Height, rep.AudioSamplingRate)
-	for _, cp := range append(append([]xmlProtection{}, as.ContentProtection...), xr.ContentProtection...) {
-		if !strings.EqualFold(cp.SchemeIDURI, cencScheme) {
-			continue
-		}
-		rep.Encrypted = true
-		if cp.Value != "" {
-			rep.Scheme = strings.ToLower(cp.Value)
-		}
-		if cp.DefaultKID != "" {
-			rep.DefaultKID = normalizeKID(cp.DefaultKID)
+	for _, list := range [2][]xmlProtection{as.ContentProtection, xr.ContentProtection} {
+		for _, cp := range list {
+			if !strings.EqualFold(cp.SchemeIDURI, cencScheme) {
+				continue
+			}
+			rep.Encrypted = true
+			if cp.Value != "" {
+				rep.Scheme = strings.ToLower(cp.Value)
+			}
+			if cp.DefaultKID != "" {
+				rep.DefaultKID = normalizeKID(cp.DefaultKID)
+			}
 		}
 	}
 	if len(as.ContentProtection) > 0 || len(xr.ContentProtection) > 0 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -115,9 +116,10 @@ type Options struct {
 
 	ReanchorAfter time.Duration
 
-	RenditionIdle   time.Duration
-	SegmentFetchCap time.Duration
-	ManifestRetries int
+	RenditionIdle      time.Duration
+	SegmentFetchCap    time.Duration
+	ManifestRetries    int
+	manifestRetryDelay time.Duration
 
 	PrimaryTrackHold time.Duration
 
@@ -310,6 +312,9 @@ type Native struct {
 
 	audios []*trackState
 	texts  []*trackState
+
+	allTracks   []*trackState
+	trackByName map[string]*trackState
 
 	cancel      context.CancelFunc
 	done        chan struct{}
@@ -507,6 +512,15 @@ func StartNative(ctx context.Context, opts Options) (*Native, error) {
 		taken[name] = struct{}{}
 		n.texts = append(n.texts, newTrackState(name, rep, textInits[i], now))
 	}
+	totalTracks := len(n.videos) + len(n.audios) + len(n.texts)
+	n.allTracks = make([]*trackState, 0, totalTracks)
+	n.allTracks = append(n.allTracks, n.videos...)
+	n.allTracks = append(n.allTracks, n.audios...)
+	n.allTracks = append(n.allTracks, n.texts...)
+	n.trackByName = make(map[string]*trackState, totalTracks)
+	for _, ts := range n.allTracks {
+		n.trackByName[ts.name] = ts
+	}
 	if err := n.registerTracks(); err != nil {
 		return nil, noFallback(plan, err)
 	}
@@ -547,7 +561,11 @@ func fetchManifest(ctx context.Context, opts Options, manifestURL string) (*mpd.
 		if attempt >= max(opts.ManifestRetries, 0) || !transientManifestFetchError(err) {
 			return nil, err
 		}
-		timer := time.NewTimer(manifestRetryDelay << attempt)
+		retryDelay := opts.manifestRetryDelay
+		if retryDelay <= 0 {
+			retryDelay = manifestRetryDelay
+		}
+		timer := time.NewTimer(retryDelay << attempt)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
@@ -873,7 +891,11 @@ func (n *Native) registerTracks() error {
 }
 
 func (n *Native) tracks() []*trackState {
-	tracks := append([]*trackState(nil), n.videos...)
+	if len(n.allTracks) > 0 {
+		return n.allTracks
+	}
+	tracks := make([]*trackState, 0, len(n.videos)+len(n.audios)+len(n.texts))
+	tracks = append(tracks, n.videos...)
 	tracks = append(tracks, n.audios...)
 	return append(tracks, n.texts...)
 }
@@ -940,9 +962,10 @@ type prepared struct {
 }
 
 type preparedPart struct {
-	staged      string
-	duration    float64
-	independent bool
+	staged         string
+	duration       float64
+	independent    bool
+	sequenceOffset int64
 }
 
 func (n *Native) publishSegments(ctx context.Context, ts *trackState, segs []mpd.Segment) error {
@@ -1041,7 +1064,7 @@ func (n *Native) commit(ts *trackState, seg mpd.Segment, p prepared) error {
 		if ts.nextPartSequence > math.MaxUint32 {
 			return fmt.Errorf("LL-HLS part sequence exhausted on %s", ts.rep.ID)
 		}
-		if err := rewriteStagedPartSequence(part.staged, uint32(ts.nextPartSequence)); err != nil {
+		if err := rewriteStagedPartSequence(part.staged, part.sequenceOffset, uint32(ts.nextPartSequence)); err != nil {
 			return fmt.Errorf("number LL-HLS part on %s: %w", ts.rep.ID, err)
 		}
 		if err := n.pub.PublishPartStaged(hls.PartPublication{
@@ -1081,10 +1104,19 @@ func (n *Native) commit(ts *trackState, seg mpd.Segment, p prepared) error {
 	return nil
 }
 
-func rewriteStagedPartSequence(path string, sequence uint32) error {
+func rewriteStagedPartSequence(path string, sequenceOffset int64, sequence uint32) error {
 	file, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return err
+	}
+	if sequenceOffset > 0 {
+		var encoded [4]byte
+		binary.BigEndian.PutUint32(encoded[:], sequence)
+		if _, err := file.WriteAt(encoded[:], sequenceOffset); err != nil {
+			_ = file.Close()
+			return fmt.Errorf("write mfhd sequence: %w", err)
+		}
+		return file.Close()
 	}
 	if err := cmaf.RewritePartSequence(file, sequence); err != nil {
 		_ = file.Close()
@@ -1503,7 +1535,10 @@ func (n *Native) prepareParts(ctx context.Context, ts *trackState, raw, clear []
 			return nil
 		}
 		prepared = append(prepared, preparedPart{
-			staged: staged, duration: duration, independent: parts[index].Independent,
+			staged:         staged,
+			duration:       duration,
+			independent:    parts[index].Independent,
+			sequenceOffset: parts[index].SequenceOffset,
 		})
 	}
 	return prepared
@@ -1520,7 +1555,7 @@ func (n *Native) prepareText(ctx context.Context, ts *trackState, seg mpd.Segmen
 		return res
 	}
 	started := time.Now()
-	decoded, err := ts.init.DecodeText(raw, n.opts.Keys)
+	decoded, err := ts.init.DecodeTextOwned(raw, n.opts.Keys)
 	<-pool
 	n.decryptNanos.Add(int64(time.Since(started)))
 	if err != nil {
@@ -2025,21 +2060,73 @@ func packMode(pres *mpd.Presentation, plan Plan) string {
 func (n *Native) Publication() *hls.Publisher { return n.pub }
 func (n *Native) Engine() string              { return n.plan.Engine }
 
+const wantTrackDebounceNanos = int64(50 * time.Millisecond)
+
 func (n *Native) WantTrack(name string) {
-	stamp := n.now().UnixNano()
 	if name == hls.MasterName {
+		stamp := n.now().UnixNano()
 		for _, ts := range n.tracks() {
-			ts.lastWanted.Store(stamp)
+			markTrackWanted(ts, stamp)
 		}
 		return
 	}
-	stem := strings.TrimSuffix(name, ".m3u8")
+	trackName := extractWantedTrackName(name)
+	if n.trackByName != nil {
+		if ts, ok := n.trackByName[trackName]; ok {
+			markTrackWanted(ts, n.now().UnixNano())
+		}
+		return
+	}
 	for _, ts := range n.tracks() {
-		if ts.name == stem || strings.HasPrefix(name, ts.name+"-") {
-			ts.lastWanted.Store(stamp)
+		if ts.name == trackName || (len(name) > len(ts.name) && name[len(ts.name)] == '-' && strings.HasPrefix(name, ts.name)) {
+			markTrackWanted(ts, n.now().UnixNano())
 			return
 		}
 	}
+}
+
+func markTrackWanted(ts *trackState, stamp int64) {
+	prev := ts.lastWanted.Load()
+	if stamp >= prev && stamp-prev < wantTrackDebounceNanos {
+		return
+	}
+	ts.lastWanted.Store(stamp)
+}
+
+func extractWantedTrackName(name string) string {
+	if stem, ok := strings.CutSuffix(name, ".m3u8"); ok {
+		return stem
+	}
+	if idx := strings.LastIndex(name, "-part-"); idx > 0 {
+		return name[:idx]
+	}
+	if stem, ok := strings.CutSuffix(name, "-init.mp4"); ok {
+		return stem
+	}
+	if stem, ok := strings.CutSuffix(name, ".mp4"); ok {
+		if dash := strings.LastIndexByte(stem, '-'); dash > 0 && hasAllDigits(stem[dash+1:]) {
+			if initStem, initOK := strings.CutSuffix(stem[:dash], "-init"); initOK {
+				return initStem
+			}
+		}
+	}
+	for _, ext := range [2]string{".m4s", ".vtt"} {
+		if stem, ok := strings.CutSuffix(name, ext); ok {
+			if dash := strings.LastIndexByte(stem, '-'); dash > 0 && hasAllDigits(stem[dash+1:]) {
+				return stem[:dash]
+			}
+		}
+	}
+	return name
+}
+
+func hasAllDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func (n *Native) trackWanted(ts *trackState) bool {

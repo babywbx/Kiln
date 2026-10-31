@@ -340,16 +340,26 @@ func selectRenditions(reps []mpd.Representation, preferHeight int, selection con
 	return videos, audios, texts, nil
 }
 
+type ladderSizeKey struct {
+	width     int
+	height    int
+	frameRate string
+}
+
 func abrLadder(candidates []mpd.Representation, preferHeight int) []mpd.Representation {
 	if len(candidates) == 0 {
 		return nil
 	}
-	bestBySize := make(map[string]mpd.Representation, len(candidates))
+	bestBySize := make(map[ladderSizeKey]mpd.Representation, len(candidates))
 	for _, candidate := range candidates {
 		if preferHeight > 0 && candidate.Height > preferHeight {
 			continue
 		}
-		key := fmt.Sprintf("%dx%d@%s", candidate.Width, candidate.Height, normalizedFrameRate(candidate.FrameRate))
+		key := ladderSizeKey{
+			width:     candidate.Width,
+			height:    candidate.Height,
+			frameRate: normalizedFrameRate(candidate.FrameRate),
+		}
 		if current, found := bestBySize[key]; !found || candidate.Bandwidth > current.Bandwidth {
 			bestBySize[key] = candidate
 		}
@@ -362,7 +372,11 @@ func abrLadder(candidates []mpd.Representation, preferHeight int) []mpd.Represen
 				lowest = candidate
 			}
 		}
-		bestBySize[fmt.Sprintf("%dx%d@%s", lowest.Width, lowest.Height, normalizedFrameRate(lowest.FrameRate))] = lowest
+		bestBySize[ladderSizeKey{
+			width:     lowest.Width,
+			height:    lowest.Height,
+			frameRate: normalizedFrameRate(lowest.FrameRate),
+		}] = lowest
 	}
 	ladder := make([]mpd.Representation, 0, len(bestBySize))
 	for _, representation := range bestBySize {

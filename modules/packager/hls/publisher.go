@@ -1,6 +1,7 @@
 package hls
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -132,7 +135,8 @@ type track struct {
 	hasFrontier bool
 	complete    bool
 	parts       []partialSegment
-	hint        *partialSegment
+	hint        partialSegment
+	hasHint     bool
 	partTarget  float64
 
 	encodedSegments int
@@ -160,16 +164,50 @@ func ceilSeconds(d float64) int {
 }
 
 func (t *track) playlistName() string { return t.Name + ".m3u8" }
+
 func segmentName(track string, seq uint64) string {
-	return fmt.Sprintf("%s-%06d.m4s", track, seq)
+	return formatTrackSeqName(track, seq, ".m4s")
 }
 
 func subtitleSegmentName(track string, seq uint64) string {
-	return fmt.Sprintf("%s-%06d.vtt", track, seq)
+	return formatTrackSeqName(track, seq, ".vtt")
+}
+
+func formatTrackSeqName(track string, seq uint64, ext string) string {
+	var buf [96]byte
+	b := buf[:0]
+	if need := len(track) + 1 + 20 + len(ext); need > len(buf) {
+		b = make([]byte, 0, need)
+	}
+	b = append(b, track...)
+	b = append(b, '-')
+	b = appendZeroPaddedUint(b, seq, 6)
+	b = append(b, ext...)
+	return string(b)
 }
 
 func partName(track string, msn, part uint64) string {
-	return fmt.Sprintf("%s-part-%06d-%03d.m4s", track, msn, part)
+	var buf [112]byte
+	b := buf[:0]
+	if need := len(track) + 52; need > len(buf) {
+		b = make([]byte, 0, need)
+	}
+	b = append(b, track...)
+	b = append(b, "-part-"...)
+	b = appendZeroPaddedUint(b, msn, 6)
+	b = append(b, '-')
+	b = appendZeroPaddedUint(b, part, 3)
+	b = append(b, ".m4s"...)
+	return string(b)
+}
+
+func appendZeroPaddedUint(dst []byte, v uint64, width int) []byte {
+	var digits [20]byte
+	num := strconv.AppendUint(digits[:0], v, 10)
+	for pad := width - len(num); pad > 0; pad-- {
+		dst = append(dst, '0')
+	}
+	return append(dst, num...)
 }
 
 func (t *track) nextMSN() uint64 {
@@ -220,22 +258,51 @@ func (r *assetRemovals) at(index int) assetRemoval {
 	return r.overflow[index-len(r.inline)]
 }
 
+type publishedAsset struct {
+	path    string
+	size    int64
+	modTime time.Time
+}
+
+var stageWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, 64<<10)
+	},
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (cw *countingWriter) Write(p []byte) (int, error) {
+	written, err := cw.w.Write(p)
+	cw.n += int64(written)
+	return written, err
+}
+
 type Publisher struct {
 	cfg            Config
 	now            func() time.Time
 	removeFile     func(string) error
 	dropAfterWrite func(*os.File) error
 
+	stagedMu    sync.Mutex
+	stagedSizes map[string]int64
+
 	mu         sync.RWMutex
 	order      []string
 	tracks     map[string]*track
 	playlists  map[string][]byte
 	revisions  map[string]uint64
-	assets     map[string]string
+	assets     map[string]publishedAsset
+	cacheBytes int64
 	dateRanges map[string]timedmeta.DateRange
 	playable   bool
 	encoder    playlistEncoder
-	changed    chan struct{}
+
+	changeMu sync.Mutex
+	changed  chan struct{}
 }
 
 func New(cfg Config) (*Publisher, error) {
@@ -262,12 +329,12 @@ func New(cfg Config) (*Publisher, error) {
 		now:            cfg.Now,
 		removeFile:     os.Remove,
 		dropAfterWrite: filecache.DropAfterWrite,
+		stagedSizes:    map[string]int64{},
 		tracks:         map[string]*track{},
 		playlists:      map[string][]byte{},
 		revisions:      map[string]uint64{},
-		assets:         map[string]string{},
+		assets:         map[string]publishedAsset{},
 		dateRanges:     map[string]timedmeta.DateRange{},
-		changed:        make(chan struct{}),
 		encoder: playlistEncoder{
 			media:  mediaPlaylist,
 			master: masterPlaylist,
@@ -462,7 +529,8 @@ func (p *Publisher) PublishStaged(pub Publication, staged string) error {
 	if t.hasParts() {
 		p.setHint(t, t.nextMSN(), 0)
 	} else {
-		t.hint = nil
+		t.hint = partialSegment{}
+		t.hasHint = false
 	}
 	p.refresh(t)
 	if p.playable {
@@ -477,6 +545,9 @@ func (p *Publisher) PublishStaged(pub Publication, staged string) error {
 }
 
 func (p *Publisher) ensureTrackDateRanges(t *track) bool {
+	if len(p.dateRanges) == 0 {
+		return false
+	}
 	changed := false
 	for _, dateRange := range sortedDateRanges(p.dateRanges) {
 		if p.upsertTrackDateRange(t, dateRange) {
@@ -588,6 +659,9 @@ func sortedDateRanges(ranges map[string]timedmeta.DateRange) []timedmeta.DateRan
 }
 
 func (p *Publisher) pruneDateRanges() {
+	if len(p.dateRanges) == 0 {
+		return
+	}
 	for id, dateRange := range p.dateRanges {
 		end := dateRangeEnd(dateRange)
 		if end == nil {
@@ -627,11 +701,12 @@ func (p *Publisher) pruneDateRanges() {
 }
 
 func (p *Publisher) setHint(t *track, msn, part uint64) {
-	t.hint = &partialSegment{
+	t.hint = partialSegment{
 		Name:  partName(t.Name, msn, part),
 		MSN:   msn,
 		Index: part,
 	}
+	t.hasHint = true
 }
 
 func (p *Publisher) slide(t *track) assetRemovals {
@@ -652,26 +727,45 @@ func (p *Publisher) slide(t *track) assetRemovals {
 	return p.reap(t)
 }
 
+func (p *Publisher) deleteAssetLocked(name string) {
+	if asset, ok := p.assets[name]; ok {
+		p.cacheBytes -= asset.size
+		delete(p.assets, name)
+	}
+}
+
 func (p *Publisher) reap(t *track) assetRemovals {
 	now := p.now()
 	var removals assetRemovals
-	kept := t.tombstones[:0]
-	for _, s := range t.tombstones {
-		if now.Before(s.expiresAt) {
-			kept = append(kept, s)
-			continue
+	if len(t.tombstones) > 0 {
+		kept := t.tombstones[:0]
+		for _, s := range t.tombstones {
+			if now.Before(s.expiresAt) {
+				kept = append(kept, s)
+				continue
+			}
+			p.deleteAssetLocked(s.Name)
+			removals.add(assetRemoval{name: s.Name})
+			for _, part := range s.Parts {
+				p.deleteAssetLocked(part.Name)
+				removals.add(assetRemoval{name: part.Name})
+			}
 		}
-		delete(p.assets, s.Name)
-		removals.add(assetRemoval{name: s.Name})
-		for _, part := range s.Parts {
-			delete(p.assets, part.Name)
-			removals.add(assetRemoval{name: part.Name})
+		clear(t.tombstones[len(kept):])
+		t.tombstones = kept
+	}
+
+	if len(t.initAssets) == 0 {
+		return removals
+	}
+	if len(t.initAssets) == 1 {
+		if _, ok := t.initAssets[t.initName]; ok {
+			return removals
 		}
 	}
-	clear(t.tombstones[len(kept):])
-	t.tombstones = kept
 
-	reachable := map[string]struct{}{t.initName: {}}
+	reachable := make(map[string]struct{}, len(t.initAssets))
+	reachable[t.initName] = struct{}{}
 	for _, s := range t.segments {
 		reachable[s.InitName] = struct{}{}
 	}
@@ -682,7 +776,7 @@ func (p *Publisher) reap(t *track) assetRemovals {
 		if _, ok := reachable[name]; ok {
 			continue
 		}
-		delete(p.assets, name)
+		p.deleteAssetLocked(name)
 		delete(t.initAssets, name)
 		removals.add(assetRemoval{name: name, retryInitTrack: t.Name})
 	}
@@ -777,7 +871,8 @@ func (p *Publisher) Complete() {
 	for _, name := range p.order {
 		t := p.tracks[name]
 		t.complete = true
-		t.hint = nil
+		t.hint = partialSegment{}
+		t.hasHint = false
 		if p.playable {
 			p.refreshMedia(t)
 		}
@@ -794,22 +889,43 @@ func (p *Publisher) refreshMaster(tracks []*track) {
 	p.revisions[MasterName]++
 }
 
+func (p *Publisher) waitChan() <-chan struct{} {
+	p.changeMu.Lock()
+	ch := p.changed
+	if ch == nil {
+		ch = make(chan struct{})
+		p.changed = ch
+	}
+	p.changeMu.Unlock()
+	return ch
+}
+
 func (p *Publisher) signalChange() {
-	close(p.changed)
-	p.changed = make(chan struct{})
+	p.changeMu.Lock()
+	if p.changed != nil {
+		close(p.changed)
+		p.changed = nil
+	}
+	p.changeMu.Unlock()
+}
+
+func (p *Publisher) recordStagedSize(staged string, size int64) {
+	p.stagedMu.Lock()
+	p.stagedSizes[staged] = size
+	p.stagedMu.Unlock()
+}
+
+func (p *Publisher) takeStagedSize(staged string) (int64, bool) {
+	p.stagedMu.Lock()
+	size, ok := p.stagedSizes[staged]
+	if ok {
+		delete(p.stagedSizes, staged)
+	}
+	p.stagedMu.Unlock()
+	return size, ok
 }
 
 func (p *Publisher) Stage(data []byte) (string, error) {
-	return p.StageWrite(func(dst io.Writer) error {
-		n, err := dst.Write(data)
-		if err == nil && n != len(data) {
-			return io.ErrShortWrite
-		}
-		return err
-	})
-}
-
-func (p *Publisher) StageWrite(write func(io.Writer) error) (string, error) {
 	tmp, err := os.CreateTemp(p.cfg.Dir, ".tmp-*")
 	if err != nil {
 		return "", fmt.Errorf("hls: create temp asset: %w", err)
@@ -822,7 +938,11 @@ func (p *Publisher) StageWrite(write func(io.Writer) error) (string, error) {
 			_ = os.Remove(name)
 		}
 	}()
-	if err := write(tmp); err != nil {
+	n, err := tmp.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
 		return "", fmt.Errorf("hls: stage asset: %w", err)
 	}
 	if err := p.dropAfterWrite(tmp); err != nil {
@@ -832,11 +952,51 @@ func (p *Publisher) StageWrite(write func(io.Writer) error) (string, error) {
 		return "", fmt.Errorf("hls: close asset: %w", err)
 	}
 	completed = true
+	p.recordStagedSize(name, int64(len(data)))
+	return name, nil
+}
+
+func (p *Publisher) StageWrite(write func(io.Writer) error) (string, error) {
+	tmp, err := os.CreateTemp(p.cfg.Dir, ".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("hls: create temp asset: %w", err)
+	}
+	name := tmp.Name()
+	cw := countingWriter{w: tmp}
+	bw, _ := stageWriterPool.Get().(*bufio.Writer)
+	if bw == nil {
+		bw = bufio.NewWriterSize(nil, 64<<10)
+	}
+	bw.Reset(&cw)
+	completed := false
+	defer func() {
+		bw.Reset(nil)
+		stageWriterPool.Put(bw)
+		if !completed {
+			_ = tmp.Close()
+			_ = os.Remove(name)
+		}
+	}()
+	if err := write(bw); err != nil {
+		return "", fmt.Errorf("hls: stage asset: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return "", fmt.Errorf("hls: stage asset: %w", err)
+	}
+	if err := p.dropAfterWrite(tmp); err != nil {
+		return "", fmt.Errorf("hls: flush staged asset: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("hls: close asset: %w", err)
+	}
+	completed = true
+	p.recordStagedSize(name, cw.n)
 	return name, nil
 }
 
 func (p *Publisher) Discard(staged string) {
 	if staged != "" {
+		p.takeStagedSize(staged)
 		_ = os.Remove(staged)
 	}
 }
@@ -850,12 +1010,24 @@ func (p *Publisher) writeAsset(name string, data []byte) error {
 }
 
 func (p *Publisher) moveIntoPlace(name, staged string) error {
+	size, haveSize := p.takeStagedSize(staged)
 	final := filepath.Join(p.cfg.Dir, name)
 	if err := os.Rename(staged, final); err != nil {
 		_ = os.Remove(staged)
 		return fmt.Errorf("hls: publish asset %s: %w", name, err)
 	}
-	p.assets[name] = final
+	modTime := p.now()
+	if !haveSize {
+		if st, err := os.Stat(final); err == nil {
+			size = st.Size()
+			modTime = st.ModTime()
+		}
+	}
+	if prev, ok := p.assets[name]; ok {
+		p.cacheBytes -= prev.size
+	}
+	p.assets[name] = publishedAsset{path: final, size: size, modTime: modTime}
+	p.cacheBytes += size
 	return nil
 }
 
@@ -906,14 +1078,16 @@ func (p *Publisher) PlaylistContext(ctx context.Context, name string, request Pl
 				view, _ = p.playlistViewLocked(name, PlaylistOptions{})
 			}
 		}
-		changed := p.changed
-		p.mu.RUnlock()
 		if err != nil {
+			p.mu.RUnlock()
 			return PlaylistView{}, true, err
 		}
 		if ready {
+			p.mu.RUnlock()
 			return view, true, nil
 		}
+		changed := p.waitChan()
+		p.mu.RUnlock()
 		select {
 		case <-ctx.Done():
 			return PlaylistView{}, true, ctx.Err()
@@ -973,38 +1147,49 @@ func (p *Publisher) playlistRequestReadyLocked(name string, request PlaylistRequ
 }
 
 func (p *Publisher) trackForPlaylistLocked(name string) *track {
-	for _, trackName := range p.order {
-		t := p.tracks[trackName]
-		if t.playlistName() == name {
-			return t
-		}
+	trackName, ok := strings.CutSuffix(name, ".m3u8")
+	if !ok {
+		return nil
 	}
-	return nil
+	return p.tracks[trackName]
 }
 
 func (p *Publisher) Asset(name string) (string, bool) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	path, ok := p.assets[name]
+	path, _, ok := p.AssetInfo(name)
 	return path, ok
 }
 
+func (p *Publisher) AssetInfo(name string) (string, time.Time, bool) {
+	p.mu.RLock()
+	asset, ok := p.assets[name]
+	p.mu.RUnlock()
+	if !ok {
+		return "", time.Time{}, false
+	}
+	return asset.path, asset.modTime, true
+}
+
 func (p *Publisher) AssetContext(ctx context.Context, name string) (string, bool, error) {
+	path, _, ok, err := p.AssetInfoContext(ctx, name)
+	return path, ok, err
+}
+
+func (p *Publisher) AssetInfoContext(ctx context.Context, name string) (string, time.Time, bool, error) {
 	for {
 		p.mu.RLock()
-		if path, ok := p.assets[name]; ok {
+		if asset, ok := p.assets[name]; ok {
 			p.mu.RUnlock()
-			return path, true, nil
+			return asset.path, asset.modTime, true, nil
 		}
-		active := p.isActiveHintLocked(name)
-		changed := p.changed
+		if !p.isActiveHintLocked(name) {
+			p.mu.RUnlock()
+			return "", time.Time{}, false, nil
+		}
+		changed := p.waitChan()
 		p.mu.RUnlock()
-		if !active {
-			return "", false, nil
-		}
 		select {
 		case <-ctx.Done():
-			return "", true, ctx.Err()
+			return "", time.Time{}, true, ctx.Err()
 		case <-changed:
 		}
 	}
@@ -1013,7 +1198,7 @@ func (p *Publisher) AssetContext(ctx context.Context, name string) (string, bool
 func (p *Publisher) isActiveHintLocked(name string) bool {
 	for _, trackName := range p.order {
 		t := p.tracks[trackName]
-		if !t.complete && t.hint != nil && t.hint.Name == name {
+		if !t.complete && t.hasHint && t.hint.Name == name {
 			return true
 		}
 	}
@@ -1032,16 +1217,8 @@ func (p *Publisher) Frontier() map[string]uint64 {
 
 func (p *Publisher) CacheUsage() (int64, int) {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-	var bytes int64
-	items := 0
-	for name := range p.assets {
-		st, err := os.Stat(p.assets[name])
-		if err != nil {
-			continue
-		}
-		bytes += st.Size()
-		items++
-	}
+	bytes := p.cacheBytes
+	items := len(p.assets)
+	p.mu.RUnlock()
 	return bytes, items
 }

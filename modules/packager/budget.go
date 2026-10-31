@@ -30,7 +30,7 @@ func newByteGate(limit int64) *byteGate {
 	if limit <= 0 {
 		limit = defaultInflightBytes
 	}
-	return &byteGate{limit: limit, changed: make(chan struct{})}
+	return &byteGate{limit: limit}
 }
 
 func (g *byteGate) acquire(ctx context.Context, n int64) (*byteReservation, error) {
@@ -94,8 +94,10 @@ func (g *byteGate) release(n int64) {
 }
 
 func (g *byteGate) signalLocked() {
-	close(g.changed)
-	g.changed = make(chan struct{})
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
+	}
 }
 
 func (g *byteGate) usage() int64 {
@@ -168,6 +170,10 @@ func (r *byteReservation) resizeContext(ctx context.Context, n int64) bool {
 			return true
 		}
 		changed := r.gate.changed
+		if changed == nil {
+			changed = make(chan struct{})
+			r.gate.changed = changed
+		}
 		r.gate.mu.Unlock()
 		r.mu.Unlock()
 

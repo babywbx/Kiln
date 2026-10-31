@@ -7,44 +7,23 @@ import (
 )
 
 func expandStatic(tmpl, repID string, bandwidth int) string {
-	return expandWith(tmpl, func(name, format string) (string, bool) {
-		switch name {
-		case "RepresentationID":
-			return repID, true
-		case "Bandwidth":
-			return formatIdentifier(uint64(bandwidth), format), true
-		default:
-			return "", false
-		}
-	})
+	return expandTemplate(tmpl, repID, bandwidth, 0, 0, false)
 }
 
 func expandIdentifiers(tmpl, repID string, bandwidth int, number, time uint64) string {
-	return expandWith(tmpl, func(name, format string) (string, bool) {
-		switch name {
-		case "RepresentationID":
-			return repID, true
-		case "Bandwidth":
-			return formatIdentifier(uint64(bandwidth), format), true
-		case "Number":
-			return formatIdentifier(number, format), true
-		case "Time":
-			return formatIdentifier(time, format), true
-		default:
-			return "", false
-		}
-	})
+	return expandTemplate(tmpl, repID, bandwidth, number, time, true)
 }
 
-func expandWith(tmpl string, lookup func(name, format string) (string, bool)) string {
+func expandTemplate(tmpl, repID string, bandwidth int, number, time uint64, allowDynamic bool) string {
+	first := strings.IndexByte(tmpl, '$')
+	if first < 0 {
+		return tmpl
+	}
 	var b strings.Builder
-	for i := 0; i < len(tmpl); {
-		c := tmpl[i]
-		if c != '$' {
-			b.WriteByte(c)
-			i++
-			continue
-		}
+	b.Grow(max(len(tmpl), 24))
+	b.WriteString(tmpl[:first])
+
+	for i := first; i < len(tmpl); {
 		end := strings.IndexByte(tmpl[i+1:], '$')
 		if end < 0 {
 			b.WriteString(tmpl[i:])
@@ -54,27 +33,74 @@ func expandWith(tmpl string, lookup func(name, format string) (string, bool)) st
 		i += end + 2
 		if body == "" {
 			b.WriteByte('$')
-			continue
+		} else {
+			name, format, _ := strings.Cut(body, "%")
+			switch {
+			case name == "RepresentationID":
+				b.WriteString(repID)
+			case name == "Bandwidth":
+				writeFormattedUint(&b, uint64(bandwidth), format)
+			case allowDynamic && name == "Number":
+				writeFormattedUint(&b, number, format)
+			case allowDynamic && name == "Time":
+				writeFormattedUint(&b, time, format)
+			default:
+				b.WriteByte('$')
+				b.WriteString(body)
+				b.WriteByte('$')
+			}
 		}
-		name, format, _ := strings.Cut(body, "%")
-		val, ok := lookup(name, format)
-		if !ok {
-			b.WriteByte('$')
-			b.WriteString(body)
-			b.WriteByte('$')
-			continue
+
+		if i >= len(tmpl) {
+			break
 		}
-		b.WriteString(val)
+		next := strings.IndexByte(tmpl[i:], '$')
+		if next < 0 {
+			b.WriteString(tmpl[i:])
+			break
+		}
+		if next > 0 {
+			b.WriteString(tmpl[i : i+next])
+			i += next
+		}
 	}
 	return b.String()
 }
 
-func formatIdentifier(v uint64, format string) string {
-	if format == "" {
-		return strconv.FormatUint(v, 10)
+func writeFormattedUint(b *strings.Builder, v uint64, format string) {
+	var digits [64]byte
+	if format == "" || !strings.HasSuffix(format, "d") {
+		b.Write(strconv.AppendUint(digits[:0], v, 10))
+		return
 	}
-	if !strings.HasSuffix(format, "d") {
-		return strconv.FormatUint(v, 10)
+	spec := format[:len(format)-1]
+	if spec == "" {
+		b.Write(strconv.AppendUint(digits[:0], v, 10))
+		return
 	}
-	return fmt.Sprintf("%"+format, v)
+	width := 0
+	for i := 0; i < len(spec); i++ {
+		c := spec[i]
+		if c < '0' || c > '9' || width > 44 {
+			b.Write(fmt.Appendf(digits[:0], "%"+format, v))
+			return
+		}
+		width = width*10 + int(c-'0')
+	}
+	if width > 44 {
+		b.Write(fmt.Appendf(digits[:0], "%"+format, v))
+		return
+	}
+	num := strconv.AppendUint(digits[44:44], v, 10)
+	if pad := width - len(num); pad > 0 {
+		padChar := byte(' ')
+		if spec[0] == '0' {
+			padChar = '0'
+		}
+		for idx := range pad {
+			digits[idx] = padChar
+		}
+		b.Write(digits[:pad])
+	}
+	b.Write(num)
 }

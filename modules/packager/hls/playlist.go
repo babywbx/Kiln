@@ -1,9 +1,8 @@
 package hls
 
 import (
-	"fmt"
+	"bytes"
 	"strconv"
-	"strings"
 )
 
 const MasterName = "master.m3u8"
@@ -38,7 +37,7 @@ func mediaPlaylistWithOptions(t *track, endList bool, options PlaylistOptions) [
 		for _, part := range t.parts {
 			b = appendPart(b, part)
 		}
-		if !endList && t.hint != nil {
+		if !endList && t.hasHint {
 			b = appendQuotedLine(b, "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=", t.hint.Name)
 		}
 	}
@@ -111,11 +110,13 @@ func appendMediaSegmentPrefix(dst []byte, s segment, first bool, currentMap *str
 		dst = append(dst, '\n')
 	}
 	for _, dateRange := range s.DateRanges {
-		tag := dateRange.MarshalTag()
-		if strings.HasPrefix(tag, "#EXT-X-DATERANGE:") && !strings.ContainsAny(tag, "\r\n") {
-			dst = append(dst, tag...)
-			dst = append(dst, '\n')
+		start := len(dst)
+		dst = dateRange.AppendTag(dst)
+		if !bytes.HasPrefix(dst[start:], []byte("#EXT-X-DATERANGE:")) || bytes.ContainsAny(dst[start:], "\r\n") {
+			dst = dst[:start]
+			continue
 		}
+		dst = append(dst, '\n')
 	}
 	return dst
 }
@@ -141,7 +142,7 @@ func deltaSkipCount(t *track) int {
 	if len(t.segments) < 2 {
 		return 0
 	}
-	boundary := float64(maxInt(t.target, 1) * 6)
+	boundary := float64(max(t.target, 1) * 6)
 	total := 0.0
 	for _, s := range t.segments {
 		total += s.Duration
@@ -159,9 +160,10 @@ func deltaSkipCount(t *track) int {
 }
 
 func masterPlaylist(tracks []*track, independent bool) []byte {
-	var videos []*track
-	var audios []*track
-	var subtitles []*track
+	var videoBuf, audioBuf, subtitleBuf [16]*track
+	videos := videoBuf[:0]
+	audios := audioBuf[:0]
+	subtitles := subtitleBuf[:0]
 	for _, t := range tracks {
 		switch t.Kind {
 		case KindVideo:
@@ -173,14 +175,12 @@ func masterPlaylist(tracks []*track, independent bool) []byte {
 		}
 	}
 
-	var b strings.Builder
-	b.WriteString("#EXTM3U\n")
-	b.WriteString("#EXT-X-VERSION:7\n")
+	b := make([]byte, 0, 128+len(tracks)*160)
+	b = append(b, "#EXTM3U\n#EXT-X-VERSION:7\n"...)
 	if independent {
-		b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
+		b = append(b, "#EXT-X-INDEPENDENT-SEGMENTS\n"...)
 	}
 
-	const audioGroup = "audio"
 	hasDefault := false
 	for _, audio := range audios {
 		if audio.Default {
@@ -200,11 +200,19 @@ func masterPlaylist(tracks []*track, independent bool) []byte {
 		}
 		isDefault := (!hasDefault && i == 0) || (a.Default && !defaultWritten)
 		defaultWritten = defaultWritten || isDefault
-		fmt.Fprintf(&b, "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=%q,NAME=%q,LANGUAGE=%q,DEFAULT=%s,AUTOSELECT=YES,CHANNELS=%q,URI=%q\n",
-			audioGroup, label, lang, yesNo(isDefault), fmt.Sprintf("%d", maxInt(a.Channels, 2)), a.playlistName())
+		b = append(b, `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME=`...)
+		b = strconv.AppendQuote(b, label)
+		b = append(b, ",LANGUAGE="...)
+		b = strconv.AppendQuote(b, lang)
+		b = append(b, ",DEFAULT="...)
+		b = append(b, yesNo(isDefault)...)
+		b = append(b, `,AUTOSELECT=YES,CHANNELS="`...)
+		b = strconv.AppendInt(b, int64(max(a.Channels, 2)), 10)
+		b = append(b, `",URI=`...)
+		b = appendQuotedPlaylistURI(b, a.Name)
+		b = append(b, '\n')
 	}
 
-	const subtitleGroup = "subtitles"
 	subtitleDefaultWritten := false
 	for _, subtitle := range subtitles {
 		lang := subtitle.Lang
@@ -217,43 +225,87 @@ func masterPlaylist(tracks []*track, independent bool) []byte {
 		}
 		isDefault := subtitle.Default && !subtitleDefaultWritten && !subtitle.Forced
 		subtitleDefaultWritten = subtitleDefaultWritten || isDefault
-		fmt.Fprintf(&b, "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=%q,NAME=%q,LANGUAGE=%q,DEFAULT=%s,AUTOSELECT=YES,FORCED=%s,URI=%q\n",
-			subtitleGroup, label, lang, yesNo(isDefault), yesNo(subtitle.Forced), subtitle.playlistName())
+		b = append(b, `#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subtitles",NAME=`...)
+		b = strconv.AppendQuote(b, label)
+		b = append(b, ",LANGUAGE="...)
+		b = strconv.AppendQuote(b, lang)
+		b = append(b, ",DEFAULT="...)
+		b = append(b, yesNo(isDefault)...)
+		b = append(b, ",AUTOSELECT=YES,FORCED="...)
+		b = append(b, yesNo(subtitle.Forced)...)
+		b = append(b, ",URI="...)
+		b = appendQuotedPlaylistURI(b, subtitle.Name)
+		b = append(b, '\n')
 	}
 
 	if len(videos) == 0 {
 		for _, a := range audios {
-			fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=%q\n%s\n",
-				maxInt(a.Bandwidth, 1), a.Codec, a.playlistName())
+			b = append(b, "#EXT-X-STREAM-INF:BANDWIDTH="...)
+			b = strconv.AppendInt(b, int64(max(a.Bandwidth, 1)), 10)
+			b = append(b, ",CODECS="...)
+			b = strconv.AppendQuote(b, a.Codec)
+			b = append(b, '\n')
+			b = append(b, a.Name...)
+			b = append(b, ".m3u8\n"...)
 		}
-		return []byte(b.String())
+		return b
 	}
 
 	for _, video := range videos {
-		codecs := video.Codec
 		bandwidth := video.Bandwidth
 		if len(audios) > 0 {
-			codecs += "," + audios[0].Codec
 			bandwidth += audios[0].Bandwidth
 		}
-		fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS=%q", maxInt(bandwidth, 1), codecs)
+		b = append(b, "#EXT-X-STREAM-INF:BANDWIDTH="...)
+		b = strconv.AppendInt(b, int64(max(bandwidth, 1)), 10)
+		b = append(b, ",CODECS="...)
+		if len(audios) > 0 {
+			b = appendQuotedPair(b, video.Codec, audios[0].Codec)
+		} else {
+			b = strconv.AppendQuote(b, video.Codec)
+		}
 		if video.Width > 0 && video.Height > 0 {
-			fmt.Fprintf(&b, ",RESOLUTION=%dx%d", video.Width, video.Height)
+			b = append(b, ",RESOLUTION="...)
+			b = strconv.AppendInt(b, int64(video.Width), 10)
+			b = append(b, 'x')
+			b = strconv.AppendInt(b, int64(video.Height), 10)
 		}
 		if video.FrameRate > 0 {
-			fmt.Fprintf(&b, ",FRAME-RATE=%.3f", video.FrameRate)
+			b = append(b, ",FRAME-RATE="...)
+			b = strconv.AppendFloat(b, video.FrameRate, 'f', 3, 64)
 		}
 		if len(audios) > 0 {
-			fmt.Fprintf(&b, ",AUDIO=%q", audioGroup)
+			b = append(b, `,AUDIO="audio"`...)
 		}
 		if len(subtitles) > 0 {
-			fmt.Fprintf(&b, ",SUBTITLES=%q", subtitleGroup)
+			b = append(b, `,SUBTITLES="subtitles"`...)
 		}
-		b.WriteByte('\n')
-		b.WriteString(video.playlistName())
-		b.WriteByte('\n')
+		b = append(b, '\n')
+		b = append(b, video.Name...)
+		b = append(b, ".m3u8\n"...)
 	}
-	return []byte(b.String())
+	return b
+}
+
+func appendQuotedPlaylistURI(dst []byte, name string) []byte {
+	var buf [96]byte
+	if len(name)+5 <= len(buf) {
+		n := copy(buf[:], name)
+		copy(buf[n:], ".m3u8")
+		return strconv.AppendQuote(dst, string(buf[:n+5]))
+	}
+	return strconv.AppendQuote(dst, name+".m3u8")
+}
+
+func appendQuotedPair(dst []byte, first, second string) []byte {
+	var buf [96]byte
+	if len(first)+1+len(second) <= len(buf) {
+		n := copy(buf[:], first)
+		buf[n] = ','
+		copy(buf[n+1:], second)
+		return strconv.AppendQuote(dst, string(buf[:n+1+len(second)]))
+	}
+	return strconv.AppendQuote(dst, first+","+second)
 }
 
 func yesNo(v bool) string {
@@ -261,11 +313,4 @@ func yesNo(v bool) string {
 		return "YES"
 	}
 	return "NO"
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

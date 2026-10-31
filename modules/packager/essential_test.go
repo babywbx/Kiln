@@ -38,66 +38,74 @@ func essentialPresentation(videoEssential, audioEssential []string) *mpd.Present
 	}
 }
 
-func TestSpatialTiledRepresentationIsNotSelected(t *testing.T) {
-	srd := []string{"urn:mpeg:dash:srd:2014"}
-	plan, err := PlanFromManifest(essentialPresentation(srd, nil), 0)
-	if err != nil {
-		t.Fatalf("PlanFromManifest: %v", err)
-	}
-	if !plan.Native() {
-		t.Fatalf("engine = %s (%s), want the untiled video to carry the plan", plan.Engine, plan.Reason)
-	}
-	if plan.Video.ID != "plain" {
-		t.Fatalf("video = %s, want plain: an SRD tile is a fragment of the picture, not the picture", plan.Video.ID)
-	}
-	if len(plan.UnknownEssential) != 0 {
-		t.Errorf("unknown essential = %v, want none once the tile is dropped", plan.UnknownEssential)
-	}
-}
+func TestEssentialProperties(t *testing.T) {
+	t.Parallel()
 
-func TestSpatialTiledAudioIsNotSelected(t *testing.T) {
-	srd := []string{"urn:mpeg:dash:srd:2014"}
-	plan, err := PlanFromManifest(essentialPresentation(nil, srd), 0)
-	if err != nil {
-		t.Fatalf("PlanFromManifest: %v", err)
+	tests := []struct {
+		name           string
+		videoEssential []string
+		audioEssential []string
+		preferHeight   int
+		wantNative     bool
+		wantReason     string
+		wantVideoID    string
+		wantUnknown    string
+	}{
+		{
+			name:           "spatial tiled video is not selected",
+			videoEssential: []string{"urn:mpeg:dash:srd:2014"},
+			wantNative:     true,
+			wantVideoID:    "plain",
+		},
+		{
+			name:           "spatial tiled audio is not selected",
+			audioEssential: []string{"urn:mpeg:dash:srd:2014"},
+			wantNative:     false,
+			wantReason:     ReasonNoAudio,
+		},
+		{
+			name: "HDR colour properties do not warn",
+			videoEssential: []string{
+				"urn:mpeg:mpegb:cicp:transfercharacteristics",
+				"urn:mpeg:mpegb:cicp:matrixcoefficients",
+			},
+			preferHeight: 2160,
+			wantNative:   true,
+			wantVideoID:  "tiled",
+		},
+		{
+			name:           "unrecognized essential property is reported",
+			videoEssential: []string{"urn:example:unheard-of:2030"},
+			preferHeight:   2160,
+			wantNative:     true,
+			wantVideoID:    "tiled",
+			wantUnknown:    "urn:example:unheard-of:2030",
+		},
 	}
-	if plan.Native() {
-		t.Fatalf("engine = %s, want no native plan when the only audio is unusable", plan.Engine)
-	}
-	if plan.Reason != ReasonNoAudio {
-		t.Errorf("reason = %s, want %s", plan.Reason, ReasonNoAudio)
-	}
-}
 
-func TestHDRColourPropertiesDoNotWarn(t *testing.T) {
-	cicp := []string{
-		"urn:mpeg:mpegb:cicp:transfercharacteristics",
-		"urn:mpeg:mpegb:cicp:matrixcoefficients",
-	}
-	plan, err := PlanFromManifest(essentialPresentation(cicp, nil), 2160)
-	if err != nil {
-		t.Fatalf("PlanFromManifest: %v", err)
-	}
-	if plan.Video.ID != "tiled" {
-		t.Fatalf("video = %s, want the 2160p rep: colour signalling is not a reason to drop it", plan.Video.ID)
-	}
-	if len(plan.UnknownEssential) != 0 {
-		t.Errorf("unknown essential = %v, want none: these schemes are understood", plan.UnknownEssential)
-	}
-}
-
-func TestUnrecognizedEssentialPropertyIsReported(t *testing.T) {
-	plan, err := PlanFromManifest(essentialPresentation([]string{"urn:example:unheard-of:2030"}, nil), 2160)
-	if err != nil {
-		t.Fatalf("PlanFromManifest: %v", err)
-	}
-	if !plan.Native() {
-		t.Fatalf("engine = %s (%s), want an unknown scheme to be reported, not fatal", plan.Engine, plan.Reason)
-	}
-	if plan.Video.ID != "tiled" {
-		t.Fatalf("video = %s, want the rep still selected", plan.Video.ID)
-	}
-	if !slices.Contains(plan.UnknownEssential, "urn:example:unheard-of:2030") {
-		t.Errorf("unknown essential = %v, want the scheme surfaced to the operator", plan.UnknownEssential)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			plan, err := PlanFromManifest(essentialPresentation(tc.videoEssential, tc.audioEssential), tc.preferHeight)
+			if err != nil {
+				t.Fatalf("PlanFromManifest: %v", err)
+			}
+			if plan.Native() != tc.wantNative {
+				t.Fatalf("native = %t (engine=%s reason=%s), want %t", plan.Native(), plan.Engine, plan.Reason, tc.wantNative)
+			}
+			if tc.wantReason != "" && plan.Reason != tc.wantReason {
+				t.Errorf("reason = %s, want %s", plan.Reason, tc.wantReason)
+			}
+			if tc.wantVideoID != "" && plan.Video.ID != tc.wantVideoID {
+				t.Fatalf("video = %s, want %s", plan.Video.ID, tc.wantVideoID)
+			}
+			if tc.wantUnknown == "" {
+				if len(plan.UnknownEssential) != 0 {
+					t.Errorf("unknown essential = %v, want none", plan.UnknownEssential)
+				}
+			} else if !slices.Contains(plan.UnknownEssential, tc.wantUnknown) {
+				t.Errorf("unknown essential = %v, want %q", plan.UnknownEssential, tc.wantUnknown)
+			}
+		})
 	}
 }
