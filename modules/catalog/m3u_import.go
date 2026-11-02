@@ -4,12 +4,11 @@ import (
 	"fmt"
 	"net/url"
 	"path"
-	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/babywbx/kiln/modules/config"
-	"github.com/babywbx/kiln/modules/store"
 )
 
 type ImportAction string
@@ -44,55 +43,120 @@ type ImportResult struct {
 	Entries []ParsedM3UEntry `json:"entries,omitempty"`
 }
 
-var (
-	extinfRe = regexp.MustCompile(`(?i)^#EXTINF:(-?\d+)\s*(.*),(.*)$`)
-	attrRe   = regexp.MustCompile(`([\w-]+)="([^"]*)"`)
-)
-
 func ParseM3U(raw string) []ParsedM3UEntry {
+	est := strings.Count(raw, "\n") / 2
 	var out []ParsedM3UEntry
-	var pending *ParsedM3UEntry
-	for line := range strings.SplitSeq(raw, "\n") {
+	if est > 0 {
+		out = make([]ParsedM3UEntry, 0, est)
+	}
+	var pending ParsedM3UEntry
+	var hasPending bool
+	rem := raw
+	for len(rem) > 0 {
+		var line string
+		if nl := strings.IndexByte(rem, '\n'); nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = ""
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 		if strings.HasPrefix(line, "#EXTINF:") {
-			e := ParsedM3UEntry{}
-			if m := extinfRe.FindStringSubmatch(line); len(m) == 4 {
-				attrs := m[2]
-				e.Title = strings.TrimSpace(m[3])
-				for _, am := range attrRe.FindAllStringSubmatch(attrs, -1) {
-					key := strings.ToLower(am[1])
-					value := am[2]
-					switch key {
-					case "group-title":
-						e.Group = value
-					case "tvg-logo":
-						e.LogoURL = value
-					case "tvg-id":
-						e.TvgID = value
-					case "tvg-name":
-						e.TvgName = value
-					}
-				}
-			} else if _, title, ok := strings.CutLast(line, ","); ok {
-				e.Title = strings.TrimSpace(title)
-			}
-			pending = &e
+			pending = ParsedM3UEntry{}
+			parseExtinfLine(line[len("#EXTINF:"):], &pending)
+			hasPending = true
 			continue
 		}
-		if strings.HasPrefix(line, "#") {
+		if line[0] == '#' {
 			continue
 		}
-		if pending == nil {
-			pending = &ParsedM3UEntry{Title: "channel"}
+		if !hasPending {
+			pending = ParsedM3UEntry{Title: "channel"}
 		}
 		pending.URL = line
-		out = append(out, *pending)
-		pending = nil
+		out = append(out, pending)
+		hasPending = false
 	}
 	return out
+}
+
+func parseExtinfLine(rest string, entry *ParsedM3UEntry) {
+	comma := strings.LastIndexByte(rest, ',')
+	if comma < 0 {
+		return
+	}
+	idx := 0
+	if idx < len(rest) && rest[idx] == '-' {
+		idx++
+	}
+	digitsStart := idx
+	for idx < len(rest) && rest[idx] >= '0' && rest[idx] <= '9' {
+		idx++
+	}
+	entry.Title = strings.TrimSpace(rest[comma+1:])
+	if idx > digitsStart && comma >= idx {
+		for idx < comma && isExtinfSpace(rest[idx]) {
+			idx++
+		}
+		parseExtinfAttrs(rest[idx:comma], entry)
+	}
+}
+
+func parseExtinfAttrs(attrs string, entry *ParsedM3UEntry) {
+	i := 0
+	n := len(attrs)
+	for i < n {
+		for i < n && !isAttrKeyChar(attrs[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		keyStart := i
+		for i < n && isAttrKeyChar(attrs[i]) {
+			i++
+		}
+		keyEnd := i
+		if i+1 >= n || attrs[i] != '=' || attrs[i+1] != '"' {
+			continue
+		}
+		valStart := i + 2
+		quoteRel := strings.IndexByte(attrs[valStart:], '"')
+		if quoteRel < 0 {
+			break
+		}
+		val := attrs[valStart : valStart+quoteRel]
+		i = valStart + quoteRel + 1
+		key := attrs[keyStart:keyEnd]
+		switch len(key) {
+		case 6:
+			if strings.EqualFold(key, "tvg-id") {
+				entry.TvgID = val
+			}
+		case 8:
+			if strings.EqualFold(key, "tvg-logo") {
+				entry.LogoURL = val
+			} else if strings.EqualFold(key, "tvg-name") {
+				entry.TvgName = val
+			}
+		case 11:
+			if strings.EqualFold(key, "group-title") {
+				entry.Group = val
+			}
+		}
+	}
+}
+
+func isAttrKeyChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func isExtinfSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'
 }
 
 func (s *Service) PreviewM3U(raw string) (ImportResult, error) {
@@ -110,7 +174,10 @@ func (s *Service) ApplyM3U(raw string, revisions map[string]int64) (ImportResult
 		return ImportResult{}, err
 	}
 	if len(pending) > 0 {
-		if err := s.UpsertBatchIfRevisions(pending, revisions); err != nil {
+		if s.db == nil {
+			return ImportResult{}, fmt.Errorf("store not available")
+		}
+		if err := s.db.UpsertChannelsIfRevisions(pending, revisions); err != nil {
 			return ImportResult{}, err
 		}
 	}
@@ -135,9 +202,13 @@ func (s *Service) planM3U(raw string) (ImportResult, []config.Channel, error) {
 	result := ImportResult{Count: len(parsed), Entries: make([]ParsedM3UEntry, 0, len(parsed))}
 	pending := make([]config.Channel, 0, len(parsed))
 	used := make(map[string]int, len(parsed))
+	hasGlobalKeys := s.cfg.HasGlobalKeys()
 	for _, entry := range parsed {
 		entry.URL = strings.TrimSpace(entry.URL)
-		parsedURL, _ := url.Parse(entry.URL)
+		parsedURL, urlErr := config.ParseSourceURL(entry.URL)
+		if urlErr != nil && parsedURL == nil {
+			parsedURL, _ = url.Parse(entry.URL)
+		}
 		pathHint := ""
 		if parsedURL != nil {
 			pathHint = parsedURL.Path
@@ -145,10 +216,10 @@ func (s *Service) planM3U(raw string) (ImportResult, []config.Channel, error) {
 		entry.SuggestedID = uniqueImportID(slugID(entry.Title, entry.TvgID, pathHint), used)
 		entry.SuggestedIngress = inferImportIngress(parsedURL)
 
-		if err := config.ValidateSourceURL(entry.URL); err != nil {
+		if urlErr != nil {
 			entry.Skip = true
 			entry.Action = ImportSkip
-			entry.Note = joinNote(entry.Note, "invalid source URL: "+err.Error())
+			entry.Note = joinNote(entry.Note, "invalid source URL: "+urlErr.Error())
 			result.Skipped++
 			result.Entries = append(result.Entries, entry)
 			continue
@@ -181,7 +252,7 @@ func (s *Service) planM3U(raw string) (ImportResult, []config.Channel, error) {
 		channel.Path = ""
 		channel.Ingress = entry.SuggestedIngress
 		channel = normalizeChannel(channel)
-		if err := store.ValidateChannel(channel, s.cfg.Upstreams, s.cfg.HasGlobalKeys()); err != nil {
+		if err := validateImportedSourceChannel(channel, hasGlobalKeys); err != nil {
 			entry.Skip = true
 			entry.Action = ImportSkip
 			entry.Note = joinNote(entry.Note, err.Error())
@@ -201,6 +272,25 @@ func (s *Service) planM3U(raw string) (ImportResult, []config.Channel, error) {
 	return result, pending, nil
 }
 
+func validateImportedSourceChannel(ch config.Channel, hasGlobalKeys bool) error {
+	if err := config.ValidateChannelID(ch.ID); err != nil {
+		return fmt.Errorf("id: %w", err)
+	}
+	if ch.Ingress != "hls" && ch.Ingress != "dash" {
+		return fmt.Errorf("ingress must be hls or dash")
+	}
+	if ch.Ingress == "dash" && !ch.Disabled && !hasGlobalKeys {
+		return fmt.Errorf("dash requires global packager.keys_file")
+	}
+	if err := config.ValidateTrackSelection(ch.Selection); err != nil {
+		return fmt.Errorf("selection: %w", err)
+	}
+	if err := config.ValidateEngineSelection(ch.Packager, ch.Selection); err != nil {
+		return fmt.Errorf("selection: %w", err)
+	}
+	return nil
+}
+
 func inferImportIngress(parsedURL *url.URL) string {
 	if parsedURL != nil && strings.EqualFold(path.Ext(parsedURL.Path), ".mpd") {
 		return "dash"
@@ -214,7 +304,7 @@ func uniqueImportID(base string, used map[string]int) string {
 	if count == 1 {
 		return base
 	}
-	return fmt.Sprintf("%s-%d", base, count)
+	return base + "-" + strconv.Itoa(count)
 }
 
 func joinNote(a, b string) string {
@@ -237,27 +327,59 @@ func slugID(title, tvgID, pathHint string) string {
 	if base == "" {
 		base = pathHint
 	}
-	base = strings.ToLower(strings.TrimSpace(base))
+	base = strings.TrimSpace(base)
 	var builder strings.Builder
+	builder.Grow(len(base))
 	lastDash := false
-	for _, char := range base {
-		if unicode.IsLetter(char) || unicode.IsDigit(char) {
-			builder.WriteRune(char)
-			lastDash = false
-			continue
+	isASCII := true
+	for i := 0; i < len(base); i++ {
+		if base[i] >= 0x80 {
+			isASCII = false
+			break
 		}
-		if !lastDash && builder.Len() > 0 {
-			builder.WriteByte('-')
-			lastDash = true
+	}
+	if isASCII {
+		for i := 0; i < len(base); i++ {
+			c := base[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				builder.WriteByte(c)
+				lastDash = false
+				continue
+			}
+			if !lastDash && builder.Len() > 0 {
+				builder.WriteByte('-')
+				lastDash = true
+			}
+		}
+	} else {
+		base = strings.ToLower(base)
+		for _, char := range base {
+			if unicode.IsLetter(char) || unicode.IsDigit(char) {
+				builder.WriteRune(char)
+				lastDash = false
+				continue
+			}
+			if !lastDash && builder.Len() > 0 {
+				builder.WriteByte('-')
+				lastDash = true
+			}
 		}
 	}
 	slug := strings.Trim(builder.String(), "-")
 	if slug == "" {
-		slug = "ch"
+		return "ch"
 	}
-	runes := []rune(slug)
-	if len(runes) > 48 {
-		slug = string(runes[:48])
+	if len(slug) > 48 {
+		count := 0
+		for i := range slug {
+			if count == 48 {
+				return slug[:i]
+			}
+			count++
+		}
 	}
 	return slug
 }

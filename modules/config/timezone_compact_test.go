@@ -27,7 +27,7 @@ func TestPackedLocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := unpackZones()
+	zones, err := unpackZones()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,17 +36,20 @@ func TestPackedLocations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := zoneData(data, entry.Name)
-		if err != nil || !bytes.Equal(got, raw) {
-			t.Fatalf("zone %s differs from the source archive: %v", entry.Name, err)
+		got, ok := zones[entry.Name]
+		if !ok || !bytes.Equal(got, raw) {
+			t.Fatalf("zone %s differs from the source archive", entry.Name)
 		}
 		if _, err := time.LoadLocationFromTZData(entry.Name, got); err != nil {
 			t.Fatalf("%s: %v", entry.Name, err)
 		}
 	}
-	for _, input := range [][]byte{nil, {1}, {1, 0, 1}, data} {
-		if _, err := zoneData(input, "Invalid/Location"); err == nil {
-			t.Fatal("accepted invalid location")
+	if _, ok := zones["Invalid/Location"]; ok {
+		t.Fatal("accepted invalid location")
+	}
+	for _, input := range [][]byte{{1}, {1, 0, 1}} {
+		if _, err := indexZones(input); err == nil {
+			t.Fatal("accepted truncated zone archive")
 		}
 	}
 }

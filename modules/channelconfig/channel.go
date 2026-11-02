@@ -1,7 +1,6 @@
 package channelconfig
 
 import (
-	"fmt"
 	"net/url"
 	"strings"
 
@@ -61,11 +60,18 @@ func FilterByIDs(channels []config.Channel, ids []string) []config.Channel {
 
 func M3U(channels []config.Channel, options M3UOptions) string {
 	var body strings.Builder
+	body.Grow(len(channels) * 160)
 	body.WriteString("#EXTM3U")
 	if options.EPGURL != "" {
-		fmt.Fprintf(&body, ` x-tvg-url="%s"`, escapeAttribute(options.EPGURL))
+		body.WriteString(` x-tvg-url="`)
+		body.WriteString(escapeAttribute(options.EPGURL))
+		body.WriteByte('"')
 	}
 	body.WriteByte('\n')
+	escapedToken := ""
+	if options.Token != "" {
+		escapedToken = url.QueryEscape(options.Token)
+	}
 	for _, channel := range channels {
 		if channel.Disabled {
 			continue
@@ -76,25 +82,37 @@ func M3U(channels []config.Channel, options M3UOptions) string {
 		}
 		body.WriteString("#EXTINF:-1")
 		if channel.Group != "" {
-			fmt.Fprintf(&body, ` group-title="%s"`, escapeAttribute(channel.Group))
+			body.WriteString(` group-title="`)
+			body.WriteString(escapeAttribute(channel.Group))
+			body.WriteByte('"')
 		}
 		logoURL := channel.LogoURL
 		if logoURL == "" && options.FallbackLogo != nil {
 			logoURL = options.FallbackLogo(channel, title)
 		}
 		if logoURL != "" {
-			fmt.Fprintf(&body, ` tvg-logo="%s"`, escapeAttribute(logoURL))
+			body.WriteString(` tvg-logo="`)
+			body.WriteString(escapeAttribute(logoURL))
+			body.WriteByte('"')
 		}
 		epgName := channel.EPGName
 		if epgName == "" {
 			epgName = title
 		}
-		fmt.Fprintf(&body, ` tvg-id="%s" tvg-name="%s",%s`,
-			escapeAttribute(channel.ID), escapeAttribute(epgName), title)
+		body.WriteString(` tvg-id="`)
+		body.WriteString(escapeAttribute(channel.ID))
+		body.WriteString(`" tvg-name="`)
+		body.WriteString(escapeAttribute(epgName))
+		body.WriteString(`",`)
+		body.WriteString(title)
 		body.WriteByte('\n')
-		body.WriteString(options.PublicBase + options.PlayPathPrefix + channel.ID + "/index.m3u8")
-		if options.Token != "" {
-			body.WriteString("?token=" + url.QueryEscape(options.Token))
+		body.WriteString(options.PublicBase)
+		body.WriteString(options.PlayPathPrefix)
+		body.WriteString(channel.ID)
+		body.WriteString("/index.m3u8")
+		if escapedToken != "" {
+			body.WriteString("?token=")
+			body.WriteString(escapedToken)
 		}
 		body.WriteByte('\n')
 	}
@@ -112,6 +130,11 @@ func JoinURL(base, path string) string {
 	return base + path
 }
 
+var attributeReplacer = strings.NewReplacer(`"`, `'`, "\n", " ", "\r", " ")
+
 func escapeAttribute(value string) string {
-	return strings.NewReplacer(`"`, `'`, "\n", " ", "\r", " ").Replace(value)
+	if !strings.ContainsAny(value, "\"\n\r") {
+		return value
+	}
+	return attributeReplacer.Replace(value)
 }

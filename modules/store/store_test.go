@@ -1,7 +1,9 @@
 package store_test
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 )
 
 func TestOpenRestrictsDatabasePermissions(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows does not expose Unix permission bits")
 	}
@@ -28,6 +31,7 @@ func TestOpenRestrictsDatabasePermissions(t *testing.T) {
 		{name: "existing database", existing: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			path := filepath.Join(dir, "kiln.db")
 			if test.existing {
@@ -57,6 +61,7 @@ func TestOpenRestrictsDatabasePermissions(t *testing.T) {
 }
 
 func TestOpenRestrictsSQLiteSidecarPermissions(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows does not expose Unix permission bits")
 	}
@@ -98,118 +103,97 @@ func TestOpenRestrictsSQLiteSidecarPermissions(t *testing.T) {
 	}
 }
 
-func TestChannelTrackSelectionRoundTrip(t *testing.T) {
+func TestChannelFieldsRoundTrip(t *testing.T) {
+	t.Parallel()
+
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	want := config.TrackSelection{
+
+	wantSelection := config.TrackSelection{
 		Video:     config.VideoSelection{Mode: "cap", Track: config.TrackSelector{Key: "trk-video", RepresentationID: "v1080-50", Height: 1080, FrameRate: "50"}},
 		Audio:     config.AudioSelection{Mode: "prefer", Track: config.TrackSelector{Key: "trk-audio", RepresentationID: "a-yue", Language: "yue"}, PreferredLanguages: []string{"yue", "zh"}},
 		Subtitles: config.SubtitleSelection{Mode: "off"},
 	}
-	channel := config.Channel{ID: "selection", Title: "Selection", SourceURL: "https://example.com/live.m3u8", Ingress: "hls", OnDemand: true, Selection: want}
-	if err := db.UpsertChannel(channel); err != nil {
-		t.Fatal(err)
-	}
-	got, found, err := db.GetChannel("selection")
-	if err != nil || !found {
-		t.Fatalf("found=%v err=%v", found, err)
-	}
-	if !reflect.DeepEqual(got.Selection, want) {
-		t.Fatalf("selection = %#v, want %#v", got.Selection, want)
-	}
-}
 
-func TestOpenMigratesV1WithoutLosingActiveData(t *testing.T) {
-	dir := t.TempDir()
-	createV1Database(t, dir)
-
-	db, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("open v1 database: %v", err)
-	}
-
-	channels, err := db.ListChannels(true)
-	if err != nil {
-		t.Fatalf("list migrated channels: %v", err)
-	}
-	if len(channels) != 2 {
-		t.Fatalf("channel count = %d, want 2", len(channels))
-	}
-	if channels[0].ID != "default-agent" || channels[0].UserAgent != "" {
-		t.Fatalf("default user agent channel = %#v, want empty user agent", channels[0])
-	}
-	if channels[1].ID != "custom-agent" || channels[1].UserAgent != "Custom/7" {
-		t.Fatalf("custom user agent channel = %#v", channels[1])
-	}
-	if channels[0].SourceURL != "" || channels[1].SourceURL != "" {
-		t.Fatalf("legacy channels gained source URLs: %#v", channels)
-	}
-	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "kiln.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	var legacyKeysFile, legacyKeys string
-	if err := raw.QueryRow(`SELECT keys_file, keys FROM channels WHERE id='default-agent'`).Scan(&legacyKeysFile, &legacyKeys); err != nil {
-		t.Fatal(err)
-	}
-	if legacyKeysFile != "" || legacyKeys != "" {
-		t.Fatalf("legacy channel keys were not scrubbed: keys_file=%q keys=%q", legacyKeysFile, legacyKeys)
-	}
-
-	tokens, err := db.ListAccessTokens()
-	if err != nil {
-		t.Fatalf("list migrated tokens: %v", err)
-	}
-	if len(tokens) != 1 || tokens[0].ID != "legacy-token" || tokens[0].ExpiresAt != 0 {
-		t.Fatalf("migrated tokens = %#v", tokens)
-	}
-
-	setting, ok, err := db.GetSetting("public_base_url")
-	if err != nil || !ok || setting != "https://kiln.example" {
-		t.Fatalf("migrated setting = %q, %v, %v", setting, ok, err)
-	}
-	profiles, err := db.ListProxyProfiles()
-	if err != nil || len(profiles) != 1 || profiles[0].ID != "proxy-1" {
-		t.Fatalf("migrated profiles = %#v, %v", profiles, err)
-	}
-	if err := db.SeedFromConfig(config.File{Egress: config.Egress{Default: "proxy-1", PlaylistPolicy: "rewrite"}}); err != nil {
-		t.Fatalf("seed settings around migrated profiles: %v", err)
-	}
-	if value, ok, err := db.GetSetting("egress_default"); err != nil || !ok || value != "proxy-1" {
-		t.Fatalf("migrated egress revision anchor = %q, found=%v err=%v", value, ok, err)
-	}
-	rules, err := db.ListProxyRules()
-	if err != nil || len(rules) != 1 || rules[0].ID != "rule-1" {
-		t.Fatalf("migrated rules = %#v, %v", rules, err)
-	}
-	logs, err := db.ListAccessLogs(10, "")
-	if err != nil || len(logs) != 1 || logs[0].ID != 1 {
-		t.Fatalf("migrated logs = %#v, %v", logs, err)
-	}
-	if logs[0].Path != "/p/kiln_old…/playlist.m3u" {
-		t.Fatalf("migrated log path = %q", logs[0].Path)
+	cases := []struct {
+		name    string
+		channel config.Channel
+		verify  func(t *testing.T, got config.Channel)
+	}{
+		{
+			name: "track selection",
+			channel: config.Channel{
+				ID: "selection", Title: "Selection", SourceURL: "https://example.com/live.m3u8",
+				Ingress: "hls", OnDemand: true, Selection: wantSelection,
+			},
+			verify: func(t *testing.T, got config.Channel) {
+				if !reflect.DeepEqual(got.Selection, wantSelection) {
+					t.Fatalf("selection = %#v, want %#v", got.Selection, wantSelection)
+				}
+			},
+		},
+		{
+			name: "EPG and preferred audio languages",
+			channel: config.Channel{
+				ID: "news", Title: "News", Upstream: "origin", Path: "/news.m3u8", Ingress: "hls",
+				EPGID: "368359", EPGName: "無綫新聞台", EPGSource: "hk-1",
+				PreferredAudioLanguages: []string{"yue", "zh"},
+			},
+			verify: func(t *testing.T, got config.Channel) {
+				if got.EPGID != "368359" || got.EPGName != "無綫新聞台" || got.EPGSource != "hk-1" {
+					t.Fatalf("EPG fields = %#v", got)
+				}
+				if !reflect.DeepEqual(got.PreferredAudioLanguages, []string{"yue", "zh"}) {
+					t.Fatalf("preferred audio languages = %v", got.PreferredAudioLanguages)
+				}
+			},
+		},
+		{
+			name: "source URL and upgrade insecure redirects",
+			channel: config.Channel{
+				ID: "direct", Title: "Direct", SourceURL: "https://media.example/live/index.m3u8?token=abc",
+				Ingress: "hls", UpgradeInsecureRedirects: true,
+			},
+			verify: func(t *testing.T, got config.Channel) {
+				if got.SourceURL != "https://media.example/live/index.m3u8?token=abc" || !got.UpgradeInsecureRedirects {
+					t.Fatalf("stored channel = %#v", got)
+				}
+				row, _, err := db.GetChannelRow(got.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got.SourceURL = "https://other.example/channel.m3u8"
+				got.UpgradeInsecureRedirects = false
+				if err := db.UpsertChannelIfRevision(got, row.Revision); err != nil {
+					t.Fatalf("update source URL: %v", err)
+				}
+				updated, _, err := db.GetChannel(got.ID)
+				if err != nil || updated.SourceURL != got.SourceURL || updated.UpgradeInsecureRedirects {
+					t.Fatalf("updated channel = %#v, %v", updated, err)
+				}
+			},
+		},
 	}
 
-	if err := db.Close(); err != nil {
-		t.Fatalf("close migrated database: %v", err)
-	}
-	db, err = store.Open(dir)
-	if err != nil {
-		t.Fatalf("reopen migrated database: %v", err)
-	}
-	defer db.Close()
-
-	tokens, err = db.ListAccessTokens()
-	if err != nil || len(tokens) != 1 || tokens[0].ID != "legacy-token" {
-		t.Fatalf("tokens after reopen = %#v, %v", tokens, err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := db.UpsertChannel(tc.channel); err != nil {
+				t.Fatalf("upsert channel: %v", err)
+			}
+			got, found, err := db.GetChannel(tc.channel.ID)
+			if err != nil || !found {
+				t.Fatalf("found=%v err=%v", found, err)
+			}
+			tc.verify(t, got)
+		})
 	}
 }
 
 func TestOpenScrubsRetiredChannelKeys(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "kiln.db")
 	raw, err := sql.Open("sqlite", "file:"+path)
@@ -259,14 +243,16 @@ INSERT INTO channels(id, keys_file, keys) VALUES (
 }
 
 func TestAccessTokenExpiryRoundTrip(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
 	defer db.Close()
 
+	digest := sha256.Sum256([]byte("expiring-token"))
 	want := store.AccessTokenRow{
-		ID: "expiring", Name: "Temporary", TokenHash: "hash-expiring", Prefix: "kiln_abc",
+		ID: "expiring", Name: "Temporary", TokenHash: hex.EncodeToString(digest[:]), Prefix: "kiln_abc",
 		ScopeJSON: `{"channels":["news"]}`, Enabled: true, CreatedAt: 100, ExpiresAt: 200,
 	}
 	if err := db.InsertAccessToken(want); err != nil {
@@ -279,6 +265,10 @@ func TestAccessTokenExpiryRoundTrip(t *testing.T) {
 	}
 	if got.ExpiresAt != want.ExpiresAt {
 		t.Fatalf("expires_at = %d, want %d", got.ExpiresAt, want.ExpiresAt)
+	}
+	byDigest, ok, err := db.GetAccessTokenByDigest(digest)
+	if err != nil || !ok || byDigest.ID != want.ID {
+		t.Fatalf("get token by digest: got=%#v found=%v err=%v", byDigest, ok, err)
 	}
 }
 
@@ -331,6 +321,7 @@ func TestTouchAccessTokenCoalescesRecentWrites(t *testing.T) {
 }
 
 func TestChannelEgressBindingIsAtomicAndKeepsAdvancedRules(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -388,6 +379,7 @@ func hasRule(rules []store.ProxyRuleRow, id, proxyID string) bool {
 }
 
 func TestAdminAPITokenLifecycleAndAudit(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -414,19 +406,29 @@ func TestAdminAPITokenLifecycleAndAudit(t *testing.T) {
 	if err != nil || len(logs) != 1 || logs[0].Decision != "allow" {
 		t.Fatalf("logs = %#v, err=%v", logs, err)
 	}
-	if err := db.RotateAdminAPIToken(row.ID, "new-hash", "kiln_v1_new", 1); err != nil {
+	rotatedDigest := sha256.Sum256([]byte("rotated-admin-token"))
+	rotatedHash := hex.EncodeToString(rotatedDigest[:])
+	if err := db.RotateAdminAPIToken(row.ID, rotatedHash, "kiln_v1_new", 1); err != nil {
 		t.Fatal(err)
 	}
 	if _, found, _ := db.GetAdminAPITokenByHash("hash"); found {
 		t.Fatal("old token hash survived rotation")
 	}
-	rotated, found, _ := db.GetAdminAPITokenByHash("new-hash")
+	rotated, found, _ := db.GetAdminAPITokenByDigest(rotatedDigest)
 	if !found || rotated.Revision != 2 {
 		t.Fatalf("rotated = %#v", rotated)
+	}
+	if err := db.TouchAdminAPIToken(row.ID); err != nil {
+		t.Fatal(err)
+	}
+	touched, found, _ := db.GetAdminAPITokenByID(row.ID)
+	if !found || touched.LastUsedAt == 0 {
+		t.Fatalf("touched admin token = %#v", touched)
 	}
 }
 
 func TestAuthOverridesPreserveConfigAuthorization(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -467,66 +469,8 @@ func TestAuthOverridesPreserveConfigAuthorization(t *testing.T) {
 	}
 }
 
-func createV1Database(t *testing.T, dir string) {
-	t.Helper()
-	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "kiln.db"))
-	if err != nil {
-		t.Fatalf("open fixture database: %v", err)
-	}
-	defer raw.Close()
-
-	const schema = `
-CREATE TABLE schema_version (version INTEGER NOT NULL);
-INSERT INTO schema_version(version) VALUES (1);
-CREATE TABLE channels (
-  id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', group_name TEXT NOT NULL DEFAULT '',
-  logo_url TEXT NOT NULL DEFAULT '', upstream TEXT NOT NULL, path TEXT NOT NULL, ingress TEXT NOT NULL,
-  disabled INTEGER NOT NULL DEFAULT 0, on_demand INTEGER NOT NULL DEFAULT 1,
-  autostart INTEGER NOT NULL DEFAULT 0, idle_timeout_sec INTEGER NOT NULL DEFAULT 90,
-  max_viewers INTEGER NOT NULL DEFAULT 0, keys_file TEXT NOT NULL DEFAULT '',
-  user_agent TEXT NOT NULL DEFAULT '', headers_json TEXT NOT NULL DEFAULT '{}',
-  restart_on_failure INTEGER NOT NULL DEFAULT 0, prefer_height INTEGER NOT NULL DEFAULT 0,
-  sort_order INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
-);
-CREATE TABLE access_tokens (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
-  token_prefix TEXT NOT NULL, scope_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
-  note TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
-  last_used_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE access_logs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, token_id TEXT NOT NULL DEFAULT '',
-  token_prefix TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '',
-  channel_id TEXT NOT NULL DEFAULT '', status INTEGER NOT NULL DEFAULT 0,
-  remote TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL
-);
-CREATE TABLE proxy_profiles (
-  id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', url TEXT NOT NULL,
-  disabled INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE proxy_rules (
-  id TEXT PRIMARY KEY, priority INTEGER NOT NULL DEFAULT 100,
-  kind TEXT NOT NULL DEFAULT 'host_suffix', pattern TEXT NOT NULL DEFAULT '',
-  proxy_id TEXT NOT NULL DEFAULT 'direct', disabled INTEGER NOT NULL DEFAULT 0
-);
-INSERT INTO channels VALUES
-  ('default-agent','Default','News','','origin','/default.m3u8','hls',0,1,0,90,0,'/old/channel.keys','Kiln/0.2','{}',0,0,0,101),
-  ('custom-agent','Custom','News','','origin','/custom.m3u8','hls',0,1,0,90,0,'','Custom/7','{}',0,0,1,102);
-INSERT INTO access_tokens VALUES
-  ('legacy-token','Legacy','legacy-hash','kiln_old','{"channels":[]}',1,'kept',103,0,0);
-INSERT INTO settings VALUES ('public_base_url','https://kiln.example');
-INSERT INTO access_logs(token_id, token_prefix, path, channel_id, status, remote, created_at)
-  VALUES ('legacy-token','kiln_old','/p/v1plaintextsecret/playlist.m3u','default-agent',200,'127.0.0.1',104);
-INSERT INTO proxy_profiles VALUES ('proxy-1','Proxy','http://127.0.0.1:8080',0);
-INSERT INTO proxy_rules VALUES ('rule-1',10,'host_suffix','example.com','proxy-1',0);
-`
-	if _, err := raw.Exec(schema); err != nil {
-		t.Fatalf("create v1 fixture: %v", err)
-	}
-}
-
 func TestChannelRevisionRejectsStaleUpdate(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open database: %v", err)
@@ -576,71 +520,8 @@ func TestChannelRevisionRejectsStaleUpdate(t *testing.T) {
 	}
 }
 
-func TestChannelEPGFieldsRoundTrip(t *testing.T) {
-	db, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	defer db.Close()
-
-	want := config.Channel{
-		ID: "news", Title: "News", Upstream: "origin", Path: "/news.m3u8", Ingress: "hls",
-		EPGID: "368359", EPGName: "無綫新聞台", EPGSource: "hk-1",
-		PreferredAudioLanguages: []string{"yue", "zh"},
-	}
-	if err := db.UpsertChannel(want); err != nil {
-		t.Fatalf("upsert channel: %v", err)
-	}
-	got, ok, err := db.GetChannel(want.ID)
-	if err != nil || !ok {
-		t.Fatalf("get channel: found=%v err=%v", ok, err)
-	}
-	if got.EPGID != want.EPGID || got.EPGName != want.EPGName || got.EPGSource != want.EPGSource {
-		t.Fatalf("EPG fields = %#v, want %#v", got, want)
-	}
-	if len(got.PreferredAudioLanguages) != 2 || got.PreferredAudioLanguages[0] != "yue" || got.PreferredAudioLanguages[1] != "zh" {
-		t.Fatalf("preferred audio languages = %v", got.PreferredAudioLanguages)
-	}
-}
-
-func TestChannelSourceURLRoundTrip(t *testing.T) {
-	db, err := store.Open(t.TempDir())
-	if err != nil {
-		t.Fatalf("open database: %v", err)
-	}
-	defer db.Close()
-
-	want := config.Channel{
-		ID: "direct", Title: "Direct", SourceURL: "https://media.example/live/index.m3u8?token=abc", Ingress: "hls",
-		UpgradeInsecureRedirects: true,
-	}
-	if err := db.UpsertChannel(want); err != nil {
-		t.Fatalf("upsert direct channel: %v", err)
-	}
-	got, ok, err := db.GetChannel(want.ID)
-	if err != nil || !ok {
-		t.Fatalf("get direct channel: found=%v err=%v", ok, err)
-	}
-	if got.SourceURL != want.SourceURL || !got.UpgradeInsecureRedirects {
-		t.Fatalf("stored channel = %#v", got)
-	}
-
-	want.SourceURL = "https://other.example/channel.m3u8"
-	want.UpgradeInsecureRedirects = false
-	row, _, err := db.GetChannelRow(want.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.UpsertChannelIfRevision(want, row.Revision); err != nil {
-		t.Fatalf("update source URL: %v", err)
-	}
-	got, _, err = db.GetChannel(want.ID)
-	if err != nil || got.SourceURL != want.SourceURL || got.UpgradeInsecureRedirects {
-		t.Fatalf("updated channel = %#v, %v", got, err)
-	}
-}
-
 func TestSetAllChannelsDisabledReturnsChangedIDs(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open database: %v", err)
@@ -672,6 +553,7 @@ func TestSetAllChannelsDisabledReturnsChangedIDs(t *testing.T) {
 }
 
 func TestEPGSourceRevisionRoundTrip(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open database: %v", err)
@@ -702,6 +584,7 @@ func TestEPGSourceRevisionRoundTrip(t *testing.T) {
 }
 
 func TestEPGSourceCanPersistADeletionBeforeItHasAnOverride(t *testing.T) {
+	t.Parallel()
 	directory := t.TempDir()
 	db, err := store.Open(directory)
 	if err != nil {
@@ -736,11 +619,13 @@ func TestEPGSourceCanPersistADeletionBeforeItHasAnOverride(t *testing.T) {
 }
 
 func TestAccessLogsCanBeDeletedByAgeAndCleared(t *testing.T) {
-	db, err := store.Open(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := store.Open(dir)
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 
 	for _, createdAt := range []int64{100, 200, 300} {
 		if err := db.InsertAccessLog(store.AccessLogRow{Path: "/redacted", CreatedAt: createdAt}); err != nil {
@@ -763,9 +648,25 @@ func TestAccessLogsCanBeDeletedByAgeAndCleared(t *testing.T) {
 	if err != nil || len(logs) != 0 {
 		t.Fatalf("logs after clear = %#v, %v", logs, err)
 	}
+
+	if err := db.InsertAccessLog(store.AccessLogRow{Path: "/persisted-on-close", CreatedAt: 400}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs, err = db.ListAccessLogs(10, "")
+	if err != nil || len(logs) != 1 || logs[0].Path != "/persisted-on-close" {
+		t.Fatalf("logs after close flush = %#v, %v", logs, err)
+	}
 }
 
 func TestEditableResourcesRejectStaleRevisions(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open database: %v", err)
@@ -841,6 +742,7 @@ func TestEditableResourcesRejectStaleRevisions(t *testing.T) {
 }
 
 func TestConfigurationReplacementsAreAtomicAndRevisionChecked(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatalf("open database: %v", err)
@@ -899,6 +801,7 @@ func TestConfigurationReplacementsAreAtomicAndRevisionChecked(t *testing.T) {
 }
 
 func TestSeedAppliesConfigFileChangesOnEveryStart(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := store.Open(dir)
 	if err != nil {
@@ -947,6 +850,7 @@ func TestSeedAppliesConfigFileChangesOnEveryStart(t *testing.T) {
 }
 
 func TestSeedLeavesConsoleOnlySettingsAlone(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := store.Open(dir)
 	if err != nil {
@@ -983,6 +887,7 @@ func TestSeedLeavesConsoleOnlySettingsAlone(t *testing.T) {
 }
 
 func TestSeedKeepsProxyCredentialsTheConfigFileOmits(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := store.Open(dir)
 	if err != nil {
@@ -1014,6 +919,7 @@ func TestSeedKeepsProxyCredentialsTheConfigFileOmits(t *testing.T) {
 }
 
 func TestSeedRewritesProxyCredentialsTheConfigFileDeclares(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	db, err := store.Open(dir)
 	if err != nil {

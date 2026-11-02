@@ -9,6 +9,7 @@ import (
 )
 
 func TestParseM3UTitleWithoutDuration(t *testing.T) {
+	t.Parallel()
 	entries := ParseM3U("#EXTINF:tvg-name=\"City, East\", News HD \r\nhttps://example.org/news.m3u8")
 	if len(entries) != 1 || entries[0].Title != "News HD" {
 		t.Fatal("expected the title after the last comma")
@@ -16,6 +17,7 @@ func TestParseM3UTitleWithoutDuration(t *testing.T) {
 }
 
 func TestM3UImportUsesDirectSourceURLsAndKeepsAdvancedSettings(t *testing.T) {
+	t.Parallel()
 	cfg := config.File{Channels: []config.Channel{{
 		ID:             "demo",
 		Title:          "Old Demo",

@@ -13,8 +13,10 @@ import (
 )
 
 type Service struct {
-	cfg config.File
-	db  *store.DB
+	cfg    config.File
+	db     *store.DB
+	byID   map[string]int
+	active []config.Channel
 }
 
 type ChannelView struct {
@@ -40,7 +42,22 @@ type ChannelView struct {
 }
 
 func New(cfg config.File, db *store.DB) *Service {
-	return &Service{cfg: cfg, db: db}
+	cfg.BuildIndexes()
+	var byID map[string]int
+	var active []config.Channel
+	if db == nil && len(cfg.Channels) > 0 {
+		byID = make(map[string]int, len(cfg.Channels))
+		active = make([]config.Channel, 0, len(cfg.Channels))
+		for i, ch := range cfg.Channels {
+			if _, exists := byID[ch.ID]; !exists {
+				byID[ch.ID] = i
+			}
+			if !ch.Disabled {
+				active = append(active, ch)
+			}
+		}
+	}
+	return &Service{cfg: cfg, db: db, byID: byID, active: active}
 }
 
 func (s *Service) Config() config.File { return s.cfg }
@@ -68,7 +85,7 @@ func (s *Service) List(includeDisabled bool) ([]config.Channel, error) {
 		if includeDisabled {
 			return append([]config.Channel(nil), s.cfg.Channels...), nil
 		}
-		return s.cfg.ActiveChannels(), nil
+		return append([]config.Channel(nil), s.active...), nil
 	}
 	return s.db.ListChannels(includeDisabled)
 }
@@ -161,8 +178,12 @@ func (s *Service) Get(id string) (config.Channel, bool) {
 		}
 		return ch, true
 	}
-	ch, ok := s.cfg.ChannelByID(id)
-	if !ok || ch.Disabled {
+	idx, ok := s.byID[id]
+	if !ok {
+		return config.Channel{}, false
+	}
+	ch := s.cfg.Channels[idx]
+	if ch.Disabled {
 		return config.Channel{}, false
 	}
 	return ch, true
@@ -176,7 +197,11 @@ func (s *Service) GetAny(id string) (config.Channel, bool) {
 		}
 		return ch, true
 	}
-	return s.cfg.ChannelByID(id)
+	idx, ok := s.byID[id]
+	if !ok {
+		return config.Channel{}, false
+	}
+	return s.cfg.Channels[idx], true
 }
 
 func (s *Service) Upsert(ch config.Channel) error {

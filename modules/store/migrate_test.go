@@ -16,6 +16,7 @@ import (
 )
 
 func TestOpenMigratesFromEveryIntermediateVersion(t *testing.T) {
+	t.Parallel()
 	for start := 1; start < currentSchemaVersion; start++ {
 		t.Run(fmt.Sprintf("v%d", start), func(t *testing.T) {
 			t.Parallel()
@@ -27,6 +28,12 @@ func TestOpenMigratesFromEveryIntermediateVersion(t *testing.T) {
 				t.Fatalf("open v%d database: %v", start, err)
 			}
 			assertMigratedDatabase(t, db, start)
+			if err := db.SeedFromConfig(config.File{Egress: config.Egress{Default: "proxy-1", PlaylistPolicy: "rewrite"}}); err != nil {
+				t.Fatalf("seed settings around migrated profiles: %v", err)
+			}
+			if value, ok, err := db.GetSetting("egress_default"); err != nil || !ok || value != "proxy-1" {
+				t.Fatalf("migrated egress revision anchor = %q, found=%v err=%v", value, ok, err)
+			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -42,6 +49,7 @@ func TestOpenMigratesFromEveryIntermediateVersion(t *testing.T) {
 }
 
 func TestV100Schema13UpgradeSmoke(t *testing.T) {
+	t.Parallel()
 	assertV100MigrationsFrozen(t)
 	dir := t.TempDir()
 	seedDatabaseAtVersion(t, dir, 13)
@@ -310,6 +318,9 @@ func assertMigratedDatabase(t *testing.T, db *DB, start int) {
 	}
 	if channels[0].UserAgent != "" || channels[1].UserAgent != "Custom/7" {
 		t.Fatalf("user agents = %q, %q", channels[0].UserAgent, channels[1].UserAgent)
+	}
+	if channels[0].SourceURL != "" || channels[1].SourceURL != "" {
+		t.Fatalf("legacy channels gained source URLs: %#v", channels)
 	}
 	var keysFile, keys string
 	if err := db.sql.QueryRow(`SELECT keys_file, keys FROM channels WHERE id='default-agent'`).Scan(&keysFile, &keys); err != nil {

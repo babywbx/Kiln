@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/babywbx/kiln/modules/config"
@@ -18,10 +21,22 @@ import (
 )
 
 type DB struct {
-	sql                *sql.DB
-	mu                 sync.Mutex
-	accessTokens       map[string]AccessTokenRow
-	accessTokenTouches map[string]time.Time
+	sql             *sql.DB
+	mu              sync.Mutex
+	channelSnap     atomic.Pointer[channelSnapshot]
+	settingSnap     atomic.Pointer[settingSnapshot]
+	accessTokenSnap atomic.Pointer[accessTokenSnapshot]
+	adminTokenSnap  atomic.Pointer[adminTokenSnapshot]
+
+	logMu          sync.Mutex
+	accessLogQueue []AccessLogRow
+	adminLogQueue  []AdminAPITokenLogRow
+	logSignal      chan struct{}
+	logBatchReady  chan struct{}
+	logStop        chan struct{}
+	logDone        chan struct{}
+	logStarted     bool
+	logClosed      bool
 }
 
 var (
@@ -52,7 +67,7 @@ func Open(dataDir string) (*DB, error) {
 	if err := restrictSQLiteSidecarPermissions(path); err != nil {
 		return nil, err
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)"
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -83,7 +98,27 @@ func (db *DB) Close() error {
 	if db == nil || db.sql == nil {
 		return nil
 	}
-	return db.sql.Close()
+	db.logMu.Lock()
+	started := db.logStarted
+	stop := db.logStop
+	done := db.logDone
+	wasClosed := db.logClosed
+	db.logClosed = true
+	db.logMu.Unlock()
+
+	if started && !wasClosed {
+		close(stop)
+		<-done
+	}
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	flushErr := db.flushLogsLocked()
+	db.channelSnap.Store(nil)
+	db.settingSnap.Store(nil)
+	db.accessTokenSnap.Store(nil)
+	db.adminTokenSnap.Store(nil)
+	return errors.Join(flushErr, db.sql.Close())
 }
 
 func (db *DB) migrate() error {
@@ -462,12 +497,18 @@ func (db *DB) seedEPGSources(cfg config.File) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`INSERT INTO epg_sources(id, name, url, timezone, proxy, enabled, updated_at)
+		VALUES (?,?,?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
 	for _, source := range cfg.EPG.Sources {
-		if _, err := tx.Exec(`INSERT INTO epg_sources(id, name, url, timezone, proxy, enabled, updated_at)
-			VALUES (?,?,?,?,?,?,?)`, source.ID, source.Name, source.URL, source.Timezone, source.Proxy, boolInt(source.Enabled), now); err != nil {
+		if _, err := stmt.Exec(source.ID, source.Name, source.URL, source.Timezone, source.Proxy, boolInt(source.Enabled), now); err != nil {
 			return err
 		}
 	}
+	_ = stmt.Close()
 	return tx.Commit()
 }
 
@@ -487,17 +528,32 @@ func (db *DB) seedChannels(cfg config.File) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for i, ch := range cfg.Channels {
-		if err := insertChannelTx(tx, ch, i, now); err != nil {
+	if len(cfg.Channels) > 0 {
+		stmt, err := prepareInsertChannelTx(tx)
+		if err != nil {
 			return err
 		}
+		defer func() { _ = stmt.Close() }()
+		for i, ch := range cfg.Channels {
+			if err := execInsertChannelStmt(stmt, ch, i, now); err != nil {
+				return err
+			}
+		}
+		_ = stmt.Close()
 	}
 	if cfg.Server.PublicBaseURL != "" {
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES ('public_base_url', ?, ?)`, cfg.Server.PublicBaseURL, now); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.channelSnap.Store(nil)
+	if cfg.Server.PublicBaseURL != "" {
+		db.settingSnap.Store(nil)
+	}
+	return nil
 }
 
 func (db *DB) seedEgress(cfg config.File) error {
@@ -563,7 +619,11 @@ func (db *DB) seedEgress(cfg config.File) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.settingSnap.Store(nil)
+	return nil
 }
 
 func keepProxyCredentials(incoming, stored string) string {
@@ -679,7 +739,12 @@ func (db *DB) UpsertChannelWithEgress(ch config.Channel, expectedRevision int64,
 	if _, err := tx.Exec(`UPDATE settings SET revision=revision+1, updated_at=? WHERE key='egress_default'`, time.Now().Unix()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.channelSnap.Store(nil)
+	db.settingSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) DeleteChannelWithEgress(id string, expectedRevision int64) error {
@@ -708,7 +773,12 @@ func (db *DB) DeleteChannelWithEgress(id string, expectedRevision int64) error {
 	if _, err := tx.Exec(`UPDATE settings SET revision=revision+1, updated_at=? WHERE key='egress_default'`, time.Now().Unix()); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.channelSnap.Store(nil)
+	db.settingSnap.Store(nil)
+	return nil
 }
 
 func upsertChannelTx(tx *sql.Tx, ch config.Channel, expectedRevision int64) error {
@@ -826,28 +896,20 @@ type RuntimeSettingsSnapshot struct {
 }
 
 func (db *DB) GetRuntimeSettingsSnapshot() (RuntimeSettingsSnapshot, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	snapshot := RuntimeSettingsSnapshot{Values: map[string]string{}}
-	rows, err := db.sql.Query(`SELECT key, value, revision FROM settings
-		WHERE key IN ('public_base_url','access_log_retention_days','tls_enabled','runtime_settings_revision')`)
+	snap, err := db.settingsSnapshot()
 	if err != nil {
 		return RuntimeSettingsSnapshot{}, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var key, value string
-		var revision int64
-		if err := rows.Scan(&key, &value, &revision); err != nil {
-			return RuntimeSettingsSnapshot{}, err
-		}
-		if key == "runtime_settings_revision" {
-			snapshot.Revision = revision
-		} else {
-			snapshot.Values[key] = value
+	snapshot := RuntimeSettingsSnapshot{Values: make(map[string]string, 3)}
+	for _, key := range []string{"public_base_url", "access_log_retention_days", "tls_enabled"} {
+		if row, ok := snap.byKey[key]; ok {
+			snapshot.Values[key] = row.Value
 		}
 	}
-	return snapshot, rows.Err()
+	if row, ok := snap.byKey["runtime_settings_revision"]; ok {
+		snapshot.Revision = row.Revision
+	}
+	return snapshot, nil
 }
 
 func (db *DB) ListProxyProfiles() ([]ProxyProfileRow, error) {
@@ -1050,22 +1112,28 @@ func (db *DB) ReplaceEgressConfiguration(defaultID, playlistPolicy, dockerProxyH
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.settingSnap.Store(nil)
+	return nil
 }
 
-func insertChannelTx(tx *sql.Tx, ch config.Channel, sort int, now int64) error {
-	hj, _ := json.Marshal(ch.Headers)
-	if hj == nil {
-		hj = []byte("{}")
-	}
-	_, err := tx.Exec(`INSERT INTO channels(
-		id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
-		idle_timeout_sec, max_viewers, user_agent, headers_json, restart_on_failure, prefer_height, packager,
-		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, sort_order, updated_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+const insertChannelSQL = `INSERT INTO channels(
+	id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
+	idle_timeout_sec, max_viewers, user_agent, headers_json, restart_on_failure, prefer_height, packager,
+	preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, sort_order, updated_at
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+
+func prepareInsertChannelTx(tx *sql.Tx) (*sql.Stmt, error) {
+	return tx.Prepare(insertChannelSQL)
+}
+
+func execInsertChannelStmt(stmt *sql.Stmt, ch config.Channel, sort int, now int64) error {
+	_, err := stmt.Exec(
 		ch.ID, ch.Title, ch.Group, ch.LogoURL, ch.EPGID, ch.EPGName, ch.EPGSource, ch.Upstream, ch.Path, ch.SourceURL, ch.Ingress,
 		boolInt(ch.Disabled), boolInt(ch.OnDemand), boolInt(ch.Autostart),
-		ch.IdleTimeoutSec, ch.MaxViewers, ch.UserAgent, string(hj),
+		ch.IdleTimeoutSec, ch.MaxViewers, ch.UserAgent, encodeHeaders(ch.Headers),
 		boolInt(ch.RestartOnFailure), ch.PreferHeight, ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection),
 		boolInt(ch.UpgradeInsecureRedirects), sort, now,
 	)
@@ -1088,20 +1156,22 @@ func nonzeroTime(value, fallback int64) int64 {
 	return fallback
 }
 
+const legacyEmptySelectionJSON = `{"video":{"track":{}},"audio":{"track":{}},"subtitles":{"track":{}}}`
+
 func decodeHeaders(s string) map[string]string {
-	out := map[string]string{}
+	if s == "" || s == "{}" || s == "null" {
+		return nil
+	}
 	if strings.TrimSpace(s) == "" {
-		return out
+		return nil
 	}
+	var out map[string]string
 	_ = json.Unmarshal([]byte(s), &out)
-	if out == nil {
-		return map[string]string{}
-	}
 	return out
 }
 
 func encodeHeaders(h map[string]string) string {
-	if h == nil {
+	if len(h) == 0 {
 		return "{}"
 	}
 	b, err := json.Marshal(h)
@@ -1112,6 +1182,9 @@ func encodeHeaders(h map[string]string) string {
 }
 
 func decodeStrings(s string) []string {
+	if s == "" || s == "[]" || s == "null" {
+		return nil
+	}
 	var out []string
 	if err := json.Unmarshal([]byte(s), &out); err != nil {
 		return nil
@@ -1120,7 +1193,7 @@ func decodeStrings(s string) []string {
 }
 
 func encodeStrings(values []string) string {
-	if values == nil {
+	if len(values) == 0 {
 		return "[]"
 	}
 	b, err := json.Marshal(values)
@@ -1131,12 +1204,26 @@ func encodeStrings(values []string) string {
 }
 
 func decodeSelection(value string) config.TrackSelection {
+	if value == "" || value == "{}" || value == "null" || value == legacyEmptySelectionJSON {
+		return config.TrackSelection{}
+	}
 	var selection config.TrackSelection
 	_ = json.Unmarshal([]byte(value), &selection)
 	return selection
 }
 
+func isZeroSelection(selection config.TrackSelection) bool {
+	return selection.Video == (config.VideoSelection{}) &&
+		selection.Audio.Mode == "" &&
+		selection.Audio.Track == (config.TrackSelector{}) &&
+		len(selection.Audio.PreferredLanguages) == 0 &&
+		selection.Subtitles == (config.SubtitleSelection{})
+}
+
 func encodeSelection(selection config.TrackSelection) string {
+	if isZeroSelection(selection) {
+		return "{}"
+	}
 	b, err := json.Marshal(selection)
 	if err != nil {
 		return "{}"
@@ -1177,43 +1264,119 @@ func scanChannelRow(row interface {
 	return ChannelRow{Channel: ch, SortOrder: int(sort), Revision: revision, UpdatedAt: updated}, nil
 }
 
-func (db *DB) ListChannelRows(includeDisabled bool) ([]ChannelRow, error) {
+type channelSnapshot struct {
+	byID       map[string]ChannelRow
+	all        []ChannelRow
+	activeRows []ChannelRow
+	active     []config.Channel
+}
+
+func cloneChannel(ch config.Channel) config.Channel {
+	if len(ch.Headers) > 0 {
+		ch.Headers = maps.Clone(ch.Headers)
+	}
+	if len(ch.PreferredAudioLanguages) > 0 {
+		ch.PreferredAudioLanguages = slices.Clone(ch.PreferredAudioLanguages)
+	}
+	if len(ch.Selection.Audio.PreferredLanguages) > 0 {
+		ch.Selection.Audio.PreferredLanguages = slices.Clone(ch.Selection.Audio.PreferredLanguages)
+	}
+	return ch
+}
+
+func cloneChannelRow(row ChannelRow) ChannelRow {
+	row.Channel = cloneChannel(row.Channel)
+	return row
+}
+
+func (db *DB) channelsSnapshot() (*channelSnapshot, error) {
+	if snap := db.channelSnap.Load(); snap != nil {
+		return snap, nil
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	q := `SELECT id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
+	if snap := db.channelSnap.Load(); snap != nil {
+		return snap, nil
+	}
+	rows, err := db.sql.Query(`SELECT id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
 		idle_timeout_sec, max_viewers, user_agent, headers_json, restart_on_failure, prefer_height, packager,
 		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, sort_order, revision, updated_at
-		FROM channels`
-	if !includeDisabled {
-		q += ` WHERE disabled = 0`
-	}
-	q += ` ORDER BY sort_order ASC, id ASC`
-	rows, err := db.sql.Query(q)
+		FROM channels ORDER BY sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []ChannelRow
+	var all []ChannelRow
 	for rows.Next() {
 		ch, err := scanChannelRow(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, ch)
+		all = append(all, ch)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	byID := make(map[string]ChannelRow, len(all))
+	activeRows := make([]ChannelRow, 0, len(all))
+	active := make([]config.Channel, 0, len(all))
+	for _, r := range all {
+		byID[r.Channel.ID] = r
+		if !r.Channel.Disabled {
+			activeRows = append(activeRows, r)
+			active = append(active, r.Channel)
+		}
+	}
+	snap := &channelSnapshot{
+		byID:       byID,
+		all:        all,
+		activeRows: activeRows,
+		active:     active,
+	}
+	db.channelSnap.Store(snap)
+	return snap, nil
 }
 
-func (db *DB) ListChannels(includeDisabled bool) ([]config.Channel, error) {
-	rows, err := db.ListChannelRows(includeDisabled)
+func (db *DB) ListChannelRows(includeDisabled bool) ([]ChannelRow, error) {
+	snap, err := db.channelsSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]config.Channel, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, r.Channel)
+	src := snap.activeRows
+	if includeDisabled {
+		src = snap.all
+	}
+	if len(src) == 0 {
+		return nil, nil
+	}
+	out := make([]ChannelRow, len(src))
+	for i, r := range src {
+		out[i] = cloneChannelRow(r)
 	}
 	return out, nil
+}
+
+func (db *DB) ListChannels(includeDisabled bool) ([]config.Channel, error) {
+	snap, err := db.channelsSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	if includeDisabled {
+		out := make([]config.Channel, len(snap.all))
+		for i, r := range snap.all {
+			out[i] = cloneChannel(r.Channel)
+		}
+		return out, nil
+	}
+	out := make([]config.Channel, len(snap.active))
+	for i, ch := range snap.active {
+		out[i] = cloneChannel(ch)
+	}
+	return out, nil
+}
+
+func (db *DB) ActiveChannels() ([]config.Channel, error) {
+	return db.ListChannels(false)
 }
 
 func (db *DB) GetChannel(id string) (config.Channel, bool, error) {
@@ -1222,32 +1385,35 @@ func (db *DB) GetChannel(id string) (config.Channel, bool, error) {
 }
 
 func (db *DB) GetChannelRow(id string) (ChannelRow, bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	row := db.sql.QueryRow(`SELECT id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
-		idle_timeout_sec, max_viewers, user_agent, headers_json, restart_on_failure, prefer_height, packager,
-		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, sort_order, revision, updated_at
-		FROM channels WHERE id = ?`, id)
-	ch, err := scanChannelRow(row)
-	if err == sql.ErrNoRows {
-		return ChannelRow{}, false, nil
-	}
+	snap, err := db.channelsSnapshot()
 	if err != nil {
 		return ChannelRow{}, false, err
 	}
-	return ch, true, nil
+	row, ok := snap.byID[id]
+	if !ok {
+		return ChannelRow{}, false, nil
+	}
+	return cloneChannelRow(row), true, nil
 }
 
 func (db *DB) UpsertChannel(ch config.Channel) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return db.upsertChannel(ch, 0)
+	err := db.upsertChannel(ch, 0)
+	if err == nil {
+		db.channelSnap.Store(nil)
+	}
+	return err
 }
 
 func (db *DB) UpsertChannelIfRevision(ch config.Channel, expectedRevision int64) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return db.upsertChannel(ch, expectedRevision)
+	err := db.upsertChannel(ch, expectedRevision)
+	if err == nil {
+		db.channelSnap.Store(nil)
+	}
+	return err
 }
 
 func (db *DB) UpsertChannelsIfRevisions(channels []config.Channel, revisions map[string]int64) error {
@@ -1262,20 +1428,42 @@ func (db *DB) UpsertChannelsIfRevisions(channels []config.Channel, revisions map
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(sort_order), -1) FROM channels`).Scan(&maxSort); err != nil {
 		return err
 	}
+	var insertStmt *sql.Stmt
+	var updateStmt *sql.Stmt
+	defer func() {
+		if insertStmt != nil {
+			_ = insertStmt.Close()
+		}
+		if updateStmt != nil {
+			_ = updateStmt.Close()
+		}
+	}()
 	now := time.Now().Unix()
 	for _, ch := range channels {
 		expected := revisions[ch.ID]
 		if expected == 0 {
+			if insertStmt == nil {
+				insertStmt, err = prepareInsertChannelTx(tx)
+				if err != nil {
+					return err
+				}
+			}
 			maxSort++
-			if err := insertChannelTx(tx, ch, maxSort, now); err != nil {
+			if err := execInsertChannelStmt(insertStmt, ch, maxSort, now); err != nil {
 				return ErrRevisionConflict
 			}
 			continue
 		}
-		result, err := tx.Exec(`UPDATE channels SET
-			title=?, group_name=?, logo_url=?, epg_id=?, epg_name=?, epg_source=?, upstream=?, path=?, source_url=?, ingress=?, disabled=?, on_demand=?, autostart=?,
-			idle_timeout_sec=?, max_viewers=?, user_agent=?, headers_json=?, restart_on_failure=?,
-			prefer_height=?, packager=?, preferred_audio_languages_json=?, selection_json=?, upgrade_insecure_redirects=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?`,
+		if updateStmt == nil {
+			updateStmt, err = tx.Prepare(`UPDATE channels SET
+				title=?, group_name=?, logo_url=?, epg_id=?, epg_name=?, epg_source=?, upstream=?, path=?, source_url=?, ingress=?, disabled=?, on_demand=?, autostart=?,
+				idle_timeout_sec=?, max_viewers=?, user_agent=?, headers_json=?, restart_on_failure=?,
+				prefer_height=?, packager=?, preferred_audio_languages_json=?, selection_json=?, upgrade_insecure_redirects=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?`)
+			if err != nil {
+				return err
+			}
+		}
+		result, err := updateStmt.Exec(
 			ch.Title, ch.Group, ch.LogoURL, ch.EPGID, ch.EPGName, ch.EPGSource, ch.Upstream, ch.Path, ch.SourceURL, ch.Ingress, boolInt(ch.Disabled),
 			boolInt(ch.OnDemand), boolInt(ch.Autostart), ch.IdleTimeoutSec, ch.MaxViewers, ch.UserAgent,
 			encodeHeaders(ch.Headers), boolInt(ch.RestartOnFailure), ch.PreferHeight,
@@ -1287,7 +1475,19 @@ func (db *DB) UpsertChannelsIfRevisions(channels []config.Channel, revisions map
 			return err
 		}
 	}
-	return tx.Commit()
+	if insertStmt != nil {
+		_ = insertStmt.Close()
+		insertStmt = nil
+	}
+	if updateStmt != nil {
+		_ = updateStmt.Close()
+		updateStmt = nil
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.channelSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) upsertChannel(ch config.Channel, expectedRevision int64) error {
@@ -1355,17 +1555,27 @@ func (db *DB) ReorderChannels(ids []string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`UPDATE channels SET sort_order = ?, revision = revision + 1, updated_at = ? WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
 	now := time.Now().Unix()
 	for i, id := range ids {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			continue
 		}
-		if _, err := tx.Exec(`UPDATE channels SET sort_order = ?, revision = revision + 1, updated_at = ? WHERE id = ?`, i, now, id); err != nil {
+		if _, err := stmt.Exec(i, now, id); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.channelSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) ReorderChannelsIfRevisions(ids []string, revisions map[string]int64) error {
@@ -1376,32 +1586,51 @@ func (db *DB) ReorderChannelsIfRevisions(ids []string, revisions map[string]int6
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	checkStmt, err := tx.Prepare(`SELECT revision FROM channels WHERE id = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = checkStmt.Close() }()
 	for _, id := range ids {
 		expected := revisions[id]
 		if expected == 0 {
 			return ErrRevisionConflict
 		}
 		var current int64
-		if err := tx.QueryRow(`SELECT revision FROM channels WHERE id = ?`, id).Scan(&current); err != nil {
+		if err := checkStmt.QueryRow(id).Scan(&current); err != nil {
 			return err
 		}
 		if current != expected {
 			return ErrRevisionConflict
 		}
 	}
+	_ = checkStmt.Close()
+	updateStmt, err := tx.Prepare(`UPDATE channels SET sort_order=?, revision=revision+1, updated_at=? WHERE id=?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = updateStmt.Close() }()
 	now := time.Now().Unix()
 	for i, id := range ids {
-		if _, err := tx.Exec(`UPDATE channels SET sort_order=?, revision=revision+1, updated_at=? WHERE id=?`, i, now, id); err != nil {
+		if _, err := updateStmt.Exec(i, now, id); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	_ = updateStmt.Close()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.channelSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) DeleteChannel(id string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	_, err := db.sql.Exec(`DELETE FROM channels WHERE id = ?`, id)
+	if err == nil {
+		db.channelSnap.Store(nil)
+	}
 	return err
 }
 
@@ -1412,7 +1641,11 @@ func (db *DB) DeleteChannelIfRevision(id string, expectedRevision int64) error {
 	if err != nil {
 		return err
 	}
-	return revisionResult(result)
+	if err := revisionResult(result); err != nil {
+		return err
+	}
+	db.channelSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) SetAllChannelsDisabled(disabled bool) ([]string, error) {
@@ -1447,6 +1680,9 @@ func (db *DB) SetAllChannelsDisabled(disabled bool) ([]string, error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
+	}
+	if len(ids) > 0 {
+		db.channelSnap.Store(nil)
 	}
 	return ids, nil
 }
@@ -1559,28 +1795,181 @@ type AccessLogRow struct {
 	CreatedAt   int64  `json:"created_at"`
 }
 
-func (db *DB) InsertAccessLog(row AccessLogRow) error {
+const (
+	logFlushInterval  = 50 * time.Millisecond
+	logFlushBatchSize = 64
+)
+
+func (db *DB) ensureLogFlusherLocked() {
+	if db.logStarted {
+		return
+	}
+	db.logSignal = make(chan struct{}, 1)
+	db.logBatchReady = make(chan struct{}, 1)
+	db.logStop = make(chan struct{})
+	db.logDone = make(chan struct{})
+	db.logStarted = true
+	go db.runLogFlusher(db.logSignal, db.logBatchReady, db.logStop, db.logDone)
+}
+
+func (db *DB) hasQueuedLogs() bool {
+	db.logMu.Lock()
+	has := len(db.accessLogQueue)+len(db.adminLogQueue) > 0
+	db.logMu.Unlock()
+	return has
+}
+
+func (db *DB) runLogFlusher(signal, batchReady, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	for {
+		if !db.hasQueuedLogs() {
+			select {
+			case <-stop:
+				return
+			case <-batchReady:
+				_ = db.flushLogs()
+				continue
+			case <-signal:
+			}
+		}
+		timer.Reset(logFlushInterval)
+		select {
+		case <-stop:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
+		case <-batchReady:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			_ = db.flushLogs()
+		case <-timer.C:
+			_ = db.flushLogs()
+		}
+	}
+}
+
+func (db *DB) flushLogs() error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if row.CreatedAt == 0 {
-		row.CreatedAt = time.Now().Unix()
+	return db.flushLogsLocked()
+}
+
+func (db *DB) flushLogsLocked() error {
+	db.logMu.Lock()
+	accessBatch := db.accessLogQueue
+	adminBatch := db.adminLogQueue
+	db.accessLogQueue = nil
+	db.adminLogQueue = nil
+	db.logMu.Unlock()
+
+	if len(accessBatch) == 0 && len(adminBatch) == 0 {
+		return nil
 	}
-	_, err := db.sql.Exec(`INSERT INTO access_logs(token_id, token_prefix, path, channel_id, status, remote, created_at)
-		VALUES (?,?,?,?,?,?,?)`,
-		row.TokenID, row.TokenPrefix, row.Path, row.ChannelID, row.Status, row.Remote, row.CreatedAt,
-	)
+
+	tx, err := db.sql.Begin()
 	if err != nil {
 		return err
 	}
-	_, _ = db.sql.Exec(`DELETE FROM access_logs WHERE id NOT IN (
-		SELECT id FROM access_logs ORDER BY id DESC LIMIT 5000
-	)`)
+	defer func() { _ = tx.Rollback() }()
+
+	if len(accessBatch) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO access_logs(token_id, token_prefix, path, channel_id, status, remote, created_at)
+			VALUES (?,?,?,?,?,?,?)`)
+		if err != nil {
+			return err
+		}
+		for _, row := range accessBatch {
+			if _, err := stmt.Exec(row.TokenID, row.TokenPrefix, row.Path, row.ChannelID, row.Status, row.Remote, row.CreatedAt); err != nil {
+				_ = stmt.Close()
+				return err
+			}
+		}
+		_ = stmt.Close()
+		_, _ = tx.Exec(`DELETE FROM access_logs WHERE id <= COALESCE((
+			SELECT id FROM access_logs ORDER BY id DESC LIMIT 1 OFFSET 5000
+		), 0)`)
+	}
+
+	if len(adminBatch) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO admin_api_token_logs(
+			token_id, token_prefix, method, path, required_scope, decision, reason, status,
+			remote, user_agent, request_id, created_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+		if err != nil {
+			return err
+		}
+		for _, row := range adminBatch {
+			_, _ = stmt.Exec(row.TokenID, row.TokenPrefix, row.Method, row.Path,
+				row.Scope, row.Decision, row.Reason, row.Status, row.Remote, row.UserAgent,
+				row.RequestID, row.CreatedAt)
+		}
+		_ = stmt.Close()
+		_, _ = tx.Exec(`DELETE FROM admin_api_token_logs WHERE id <= COALESCE((
+			SELECT id FROM admin_api_token_logs ORDER BY id DESC LIMIT 1 OFFSET 5000
+		), 0)`)
+	}
+
+	return tx.Commit()
+}
+
+func (db *DB) InsertAccessLog(row AccessLogRow) error {
+	if row.CreatedAt == 0 {
+		row.CreatedAt = time.Now().Unix()
+	}
+	db.logMu.Lock()
+	if db.logClosed {
+		db.logMu.Unlock()
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		_, err := db.sql.Exec(`INSERT INTO access_logs(token_id, token_prefix, path, channel_id, status, remote, created_at)
+			VALUES (?,?,?,?,?,?,?)`,
+			row.TokenID, row.TokenPrefix, row.Path, row.ChannelID, row.Status, row.Remote, row.CreatedAt,
+		)
+		return err
+	}
+	wasEmpty := len(db.accessLogQueue)+len(db.adminLogQueue) == 0
+	db.accessLogQueue = append(db.accessLogQueue, row)
+	total := len(db.accessLogQueue) + len(db.adminLogQueue)
+	db.ensureLogFlusherLocked()
+	signal := db.logSignal
+	batchReady := db.logBatchReady
+	db.logMu.Unlock()
+
+	if total >= logFlushBatchSize {
+		select {
+		case batchReady <- struct{}{}:
+		default:
+		}
+	} else if wasEmpty {
+		select {
+		case signal <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
 func (db *DB) ListAccessLogs(limit int, tokenID string) ([]AccessLogRow, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if err := db.flushLogsLocked(); err != nil {
+		return nil, err
+	}
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -1611,6 +2000,9 @@ func (db *DB) ListAccessLogs(limit int, tokenID string) ([]AccessLogRow, error) 
 func (db *DB) DeleteAccessLogsBefore(cutoff int64) (int64, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if err := db.flushLogsLocked(); err != nil {
+		return 0, err
+	}
 	result, err := db.sql.Exec(`DELETE FROM access_logs WHERE created_at < ?`, cutoff)
 	if err != nil {
 		return 0, err
@@ -1621,11 +2013,109 @@ func (db *DB) DeleteAccessLogsBefore(cutoff int64) (int64, error) {
 func (db *DB) ClearAccessLogs() (int64, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if err := db.flushLogsLocked(); err != nil {
+		return 0, err
+	}
 	result, err := db.sql.Exec(`DELETE FROM access_logs`)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+func fromHexByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseSHA256Hex(s string) ([32]byte, bool) {
+	var out [32]byte
+	if len(s) != 64 {
+		return out, false
+	}
+	for i := range 32 {
+		hi, ok1 := fromHexByte(s[i*2])
+		lo, ok2 := fromHexByte(s[i*2+1])
+		if !ok1 || !ok2 {
+			return [32]byte{}, false
+		}
+		out[i] = (hi << 4) | lo
+	}
+	return out, true
+}
+
+type accessTokenEntry struct {
+	row         AccessTokenRow
+	lastUsedSec atomic.Int64
+	lastTouchNs atomic.Int64
+}
+
+type accessTokenSnapshot struct {
+	byID     map[string]*accessTokenEntry
+	byHash   map[string]*accessTokenEntry
+	byDigest map[[32]byte]*accessTokenEntry
+	ordered  []*accessTokenEntry
+}
+
+func (db *DB) accessTokensSnapshot() (*accessTokenSnapshot, error) {
+	if snap := db.accessTokenSnap.Load(); snap != nil {
+		return snap, nil
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if snap := db.accessTokenSnap.Load(); snap != nil {
+		return snap, nil
+	}
+	rows, err := db.sql.Query(`SELECT id, name, token_hash, token_prefix, scope_json, enabled, note, created_at, expires_at, last_used_at, revoked_at, revision, updated_at
+		FROM access_tokens ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ordered []*accessTokenEntry
+	for rows.Next() {
+		var r AccessTokenRow
+		var en int
+		if err := rows.Scan(&r.ID, &r.Name, &r.TokenHash, &r.Prefix, &r.ScopeJSON, &en, &r.Note, &r.CreatedAt, &r.ExpiresAt, &r.LastUsedAt, &r.RevokedAt, &r.Revision, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		r.Enabled = intBool(en)
+		entry := &accessTokenEntry{row: r}
+		entry.lastUsedSec.Store(r.LastUsedAt)
+		if r.LastUsedAt > 0 {
+			entry.lastTouchNs.Store(r.LastUsedAt * int64(time.Second))
+		}
+		ordered = append(ordered, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*accessTokenEntry, len(ordered))
+	byHash := make(map[string]*accessTokenEntry, len(ordered))
+	byDigest := make(map[[32]byte]*accessTokenEntry, len(ordered))
+	for _, entry := range ordered {
+		byID[entry.row.ID] = entry
+		byHash[entry.row.TokenHash] = entry
+		if digest, ok := parseSHA256Hex(entry.row.TokenHash); ok {
+			byDigest[digest] = entry
+		}
+	}
+	snap := &accessTokenSnapshot{
+		byID:     byID,
+		byHash:   byHash,
+		byDigest: byDigest,
+		ordered:  ordered,
+	}
+	db.accessTokenSnap.Store(snap)
+	return snap, nil
 }
 
 type AccessTokenRow struct {
@@ -1654,81 +2144,95 @@ func (db *DB) InsertAccessToken(row AccessTokenRow) error {
 		row.CreatedAt, row.ExpiresAt, row.LastUsedAt, row.RevokedAt, nonzeroTime(row.UpdatedAt, row.CreatedAt),
 	)
 	if err == nil {
-		db.invalidateAccessTokenCache(row.ID)
+		db.accessTokenSnap.Store(nil)
 	}
 	return err
 }
 
 func (db *DB) ListAccessTokens() ([]AccessTokenRow, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	rows, err := db.sql.Query(`SELECT id, name, token_hash, token_prefix, scope_json, enabled, note, created_at, expires_at, last_used_at, revoked_at, revision, updated_at
-		FROM access_tokens ORDER BY created_at DESC`)
+	snap, err := db.accessTokensSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []AccessTokenRow
-	for rows.Next() {
-		var r AccessTokenRow
-		var en int
-		if err := rows.Scan(&r.ID, &r.Name, &r.TokenHash, &r.Prefix, &r.ScopeJSON, &en, &r.Note, &r.CreatedAt, &r.ExpiresAt, &r.LastUsedAt, &r.RevokedAt, &r.Revision, &r.UpdatedAt); err != nil {
-			return nil, err
-		}
-		r.Enabled = intBool(en)
-		out = append(out, r)
+	if len(snap.ordered) == 0 {
+		return nil, nil
 	}
-	return out, rows.Err()
+	out := make([]AccessTokenRow, len(snap.ordered))
+	for i, entry := range snap.ordered {
+		row := entry.row
+		row.LastUsedAt = entry.lastUsedSec.Load()
+		out[i] = row
+	}
+	return out, nil
 }
 
 func (db *DB) GetAccessTokenByHash(hash string) (AccessTokenRow, bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	if row, ok := db.accessTokens[hash]; ok {
-		return row, true, nil
-	}
-	var r AccessTokenRow
-	var en int
-	err := db.sql.QueryRow(`SELECT id, name, token_hash, token_prefix, scope_json, enabled, note, created_at, expires_at, last_used_at, revoked_at, revision, updated_at
-		FROM access_tokens WHERE token_hash = ?`, hash).Scan(
-		&r.ID, &r.Name, &r.TokenHash, &r.Prefix, &r.ScopeJSON, &en, &r.Note, &r.CreatedAt, &r.ExpiresAt, &r.LastUsedAt, &r.RevokedAt, &r.Revision, &r.UpdatedAt,
-	)
-	if err == sql.ErrNoRows {
-		return AccessTokenRow{}, false, nil
-	}
+	snap, err := db.accessTokensSnapshot()
 	if err != nil {
 		return AccessTokenRow{}, false, err
 	}
-	r.Enabled = intBool(en)
-	if db.accessTokens == nil {
-		db.accessTokens = make(map[string]AccessTokenRow)
+	entry, ok := snap.byHash[hash]
+	if !ok {
+		return AccessTokenRow{}, false, nil
 	}
-	db.accessTokens[hash] = r
-	return r, true, nil
+	row := entry.row
+	row.LastUsedAt = entry.lastUsedSec.Load()
+	return row, true, nil
+}
+
+func (db *DB) GetAccessTokenByDigest(digest [32]byte) (AccessTokenRow, bool, error) {
+	snap, err := db.accessTokensSnapshot()
+	if err != nil {
+		return AccessTokenRow{}, false, err
+	}
+	entry, ok := snap.byDigest[digest]
+	if !ok {
+		return AccessTokenRow{}, false, nil
+	}
+	row := entry.row
+	row.LastUsedAt = entry.lastUsedSec.Load()
+	return row, true, nil
 }
 
 func (db *DB) TouchAccessToken(id string) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	now := time.Now()
-	if touched := db.accessTokenTouches[id]; !touched.IsZero() && now.Sub(touched) < accessTokenTouchInterval {
+	snap, err := db.accessTokensSnapshot()
+	if err != nil {
+		return err
+	}
+	entry, ok := snap.byID[id]
+	if !ok {
 		return nil
 	}
-	_, err := db.sql.Exec(`UPDATE access_tokens SET last_used_at = ? WHERE id = ? AND last_used_at < ?`,
-		now.Unix(), id, now.Add(-accessTokenTouchInterval).Unix())
-	if err == nil {
-		if db.accessTokenTouches == nil {
-			db.accessTokenTouches = make(map[string]time.Time)
-		}
-		db.accessTokenTouches[id] = now
-		for hash, row := range db.accessTokens {
-			if row.ID == id && row.LastUsedAt < now.Add(-accessTokenTouchInterval).Unix() {
-				row.LastUsedAt = now.Unix()
-				db.accessTokens[hash] = row
-			}
+	now := time.Now()
+	nowNs := now.UnixNano()
+	if touchedNs := entry.lastTouchNs.Load(); touchedNs != 0 && nowNs-touchedNs < int64(accessTokenTouchInterval) {
+		return nil
+	}
+	nowSec := now.Unix()
+	cutoffSec := now.Add(-accessTokenTouchInterval).Unix()
+	if entry.lastUsedSec.Load() >= cutoffSec {
+		entry.lastTouchNs.Store(nowNs)
+		return nil
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if touchedNs := entry.lastTouchNs.Load(); touchedNs != 0 && nowNs-touchedNs < int64(accessTokenTouchInterval) {
+		return nil
+	}
+	_, err = db.sql.Exec(`UPDATE access_tokens SET last_used_at = ? WHERE id = ? AND last_used_at < ?`,
+		nowSec, id, cutoffSec)
+	if err != nil {
+		return err
+	}
+	entry.lastUsedSec.Store(nowSec)
+	entry.lastTouchNs.Store(nowNs)
+	if current := db.accessTokenSnap.Load(); current != nil && current != snap {
+		if curEntry, ok := current.byID[id]; ok {
+			curEntry.lastUsedSec.Store(nowSec)
+			curEntry.lastTouchNs.Store(nowNs)
 		}
 	}
-	return err
+	return nil
 }
 
 func (db *DB) RevokeAccessToken(id string) error {
@@ -1736,7 +2240,7 @@ func (db *DB) RevokeAccessToken(id string) error {
 	defer db.mu.Unlock()
 	err := db.revokeAccessToken(id, 0)
 	if err == nil {
-		db.invalidateAccessTokenCache(id)
+		db.accessTokenSnap.Store(nil)
 	}
 	return err
 }
@@ -1746,7 +2250,7 @@ func (db *DB) RevokeAccessTokenIfRevision(id string, expectedRevision int64) err
 	defer db.mu.Unlock()
 	err := db.revokeAccessToken(id, expectedRevision)
 	if err == nil {
-		db.invalidateAccessTokenCache(id)
+		db.accessTokenSnap.Store(nil)
 	}
 	return err
 }
@@ -1771,7 +2275,7 @@ func (db *DB) DeleteAccessToken(id string) error {
 	defer db.mu.Unlock()
 	_, err := db.sql.Exec(`DELETE FROM access_tokens WHERE id = ?`, id)
 	if err == nil {
-		db.invalidateAccessTokenCache(id)
+		db.accessTokenSnap.Store(nil)
 	}
 	return err
 }
@@ -1786,17 +2290,73 @@ func (db *DB) DeleteAccessTokenIfRevision(id string, expectedRevision int64) err
 	if err := revisionResult(result); err != nil {
 		return err
 	}
-	db.invalidateAccessTokenCache(id)
+	db.accessTokenSnap.Store(nil)
 	return nil
 }
 
-func (db *DB) invalidateAccessTokenCache(id string) {
-	for hash, row := range db.accessTokens {
-		if row.ID == id {
-			delete(db.accessTokens, hash)
+type adminTokenEntry struct {
+	row         AdminAPITokenRow
+	lastUsedSec atomic.Int64
+	lastTouchNs atomic.Int64
+}
+
+type adminTokenSnapshot struct {
+	byID     map[string]*adminTokenEntry
+	byHash   map[string]*adminTokenEntry
+	byDigest map[[32]byte]*adminTokenEntry
+	ordered  []*adminTokenEntry
+}
+
+func (db *DB) adminTokensSnapshot() (*adminTokenSnapshot, error) {
+	if snap := db.adminTokenSnap.Load(); snap != nil {
+		return snap, nil
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if snap := db.adminTokenSnap.Load(); snap != nil {
+		return snap, nil
+	}
+	rows, err := db.sql.Query(`SELECT id, name, token_hash, token_prefix, scopes_json, enabled,
+		note, created_by, created_at, expires_at, last_used_at, revoked_at, revision, updated_at
+		FROM admin_api_tokens ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ordered []*adminTokenEntry
+	for rows.Next() {
+		r, err := scanAdminAPIToken(rows)
+		if err != nil {
+			return nil, err
+		}
+		entry := &adminTokenEntry{row: r}
+		entry.lastUsedSec.Store(r.LastUsedAt)
+		if r.LastUsedAt > 0 {
+			entry.lastTouchNs.Store(r.LastUsedAt * int64(time.Second))
+		}
+		ordered = append(ordered, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*adminTokenEntry, len(ordered))
+	byHash := make(map[string]*adminTokenEntry, len(ordered))
+	byDigest := make(map[[32]byte]*adminTokenEntry, len(ordered))
+	for _, entry := range ordered {
+		byID[entry.row.ID] = entry
+		byHash[entry.row.TokenHash] = entry
+		if digest, ok := parseSHA256Hex(entry.row.TokenHash); ok {
+			byDigest[digest] = entry
 		}
 	}
-	delete(db.accessTokenTouches, id)
+	snap := &adminTokenSnapshot{
+		byID:     byID,
+		byHash:   byHash,
+		byDigest: byDigest,
+		ordered:  ordered,
+	}
+	db.adminTokenSnap.Store(snap)
+	return snap, nil
 }
 
 type AdminAPITokenRow struct {
@@ -1827,52 +2387,66 @@ func (db *DB) InsertAdminAPIToken(row AdminAPITokenRow) error {
 		row.Note, row.CreatedBy, row.CreatedAt, row.ExpiresAt, row.LastUsedAt, row.RevokedAt,
 		nonzeroRevision(row.Revision), nonzeroTime(row.UpdatedAt, row.CreatedAt),
 	)
+	if err == nil {
+		db.adminTokenSnap.Store(nil)
+	}
 	return err
 }
 
 func (db *DB) ListAdminAPITokens() ([]AdminAPITokenRow, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	rows, err := db.sql.Query(`SELECT id, name, token_hash, token_prefix, scopes_json, enabled,
-		note, created_by, created_at, expires_at, last_used_at, revoked_at, revision, updated_at
-		FROM admin_api_tokens ORDER BY created_at DESC, id DESC`)
+	snap, err := db.adminTokensSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []AdminAPITokenRow{}
-	for rows.Next() {
-		row, err := scanAdminAPIToken(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, row)
+	out := make([]AdminAPITokenRow, len(snap.ordered))
+	for i, entry := range snap.ordered {
+		row := entry.row
+		row.LastUsedAt = entry.lastUsedSec.Load()
+		out[i] = row
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func (db *DB) GetAdminAPITokenByHash(hash string) (AdminAPITokenRow, bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	row, err := scanAdminAPIToken(db.sql.QueryRow(`SELECT id, name, token_hash, token_prefix,
-		scopes_json, enabled, note, created_by, created_at, expires_at, last_used_at,
-		revoked_at, revision, updated_at FROM admin_api_tokens WHERE token_hash=?`, hash))
-	if errors.Is(err, sql.ErrNoRows) {
+	snap, err := db.adminTokensSnapshot()
+	if err != nil {
+		return AdminAPITokenRow{}, false, err
+	}
+	entry, ok := snap.byHash[hash]
+	if !ok {
 		return AdminAPITokenRow{}, false, nil
 	}
-	return row, err == nil, err
+	row := entry.row
+	row.LastUsedAt = entry.lastUsedSec.Load()
+	return row, true, nil
+}
+
+func (db *DB) GetAdminAPITokenByDigest(digest [32]byte) (AdminAPITokenRow, bool, error) {
+	snap, err := db.adminTokensSnapshot()
+	if err != nil {
+		return AdminAPITokenRow{}, false, err
+	}
+	entry, ok := snap.byDigest[digest]
+	if !ok {
+		return AdminAPITokenRow{}, false, nil
+	}
+	row := entry.row
+	row.LastUsedAt = entry.lastUsedSec.Load()
+	return row, true, nil
 }
 
 func (db *DB) GetAdminAPITokenByID(id string) (AdminAPITokenRow, bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	row, err := scanAdminAPIToken(db.sql.QueryRow(`SELECT id, name, token_hash, token_prefix,
-		scopes_json, enabled, note, created_by, created_at, expires_at, last_used_at,
-		revoked_at, revision, updated_at FROM admin_api_tokens WHERE id=?`, id))
-	if errors.Is(err, sql.ErrNoRows) {
+	snap, err := db.adminTokensSnapshot()
+	if err != nil {
+		return AdminAPITokenRow{}, false, err
+	}
+	entry, ok := snap.byID[id]
+	if !ok {
 		return AdminAPITokenRow{}, false, nil
 	}
-	return row, err == nil, err
+	row := entry.row
+	row.LastUsedAt = entry.lastUsedSec.Load()
+	return row, true, nil
 }
 
 func scanAdminAPIToken(row interface{ Scan(...any) error }) (AdminAPITokenRow, error) {
@@ -1900,7 +2474,11 @@ func (db *DB) UpdateAdminAPIToken(row AdminAPITokenRow, expectedRevision int64) 
 	if err != nil {
 		return err
 	}
-	return revisionResult(result)
+	if err := revisionResult(result); err != nil {
+		return err
+	}
+	db.adminTokenSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) RotateAdminAPIToken(id, tokenHash, tokenPrefix string, expectedRevision int64) error {
@@ -1915,14 +2493,52 @@ func (db *DB) RotateAdminAPIToken(id, tokenHash, tokenPrefix string, expectedRev
 	if err != nil {
 		return err
 	}
-	return revisionResult(result)
+	if err := revisionResult(result); err != nil {
+		return err
+	}
+	db.adminTokenSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) TouchAdminAPIToken(id string) error {
+	snap, err := db.adminTokensSnapshot()
+	if err != nil {
+		return err
+	}
+	entry, ok := snap.byID[id]
+	if !ok {
+		return nil
+	}
+	now := time.Now()
+	nowNs := now.UnixNano()
+	if touchedNs := entry.lastTouchNs.Load(); touchedNs != 0 && nowNs-touchedNs < int64(accessTokenTouchInterval) {
+		return nil
+	}
+	nowSec := now.Unix()
+	cutoffSec := now.Add(-accessTokenTouchInterval).Unix()
+	if entry.lastUsedSec.Load() >= cutoffSec {
+		entry.lastTouchNs.Store(nowNs)
+		return nil
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	_, err := db.sql.Exec(`UPDATE admin_api_tokens SET last_used_at=? WHERE id=?`, time.Now().Unix(), id)
-	return err
+	if touchedNs := entry.lastTouchNs.Load(); touchedNs != 0 && nowNs-touchedNs < int64(accessTokenTouchInterval) {
+		return nil
+	}
+	_, err = db.sql.Exec(`UPDATE admin_api_tokens SET last_used_at=? WHERE id=? AND last_used_at<?`,
+		nowSec, id, cutoffSec)
+	if err != nil {
+		return err
+	}
+	entry.lastUsedSec.Store(nowSec)
+	entry.lastTouchNs.Store(nowNs)
+	if current := db.adminTokenSnap.Load(); current != nil && current != snap {
+		if curEntry, ok := current.byID[id]; ok {
+			curEntry.lastUsedSec.Store(nowSec)
+			curEntry.lastTouchNs.Store(nowNs)
+		}
+	}
+	return nil
 }
 
 func (db *DB) RevokeAdminAPIToken(id string, expectedRevision int64) error {
@@ -1938,12 +2554,19 @@ func (db *DB) RevokeAdminAPIToken(id string, expectedRevision int64) error {
 	if err != nil {
 		return err
 	}
-	return revisionResult(result)
+	if err := revisionResult(result); err != nil {
+		return err
+	}
+	db.adminTokenSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) DeleteAdminAPIToken(id string, expectedRevision int64) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if err := db.flushLogsLocked(); err != nil {
+		return err
+	}
 	if expectedRevision <= 0 {
 		return ErrRevisionConflict
 	}
@@ -1951,7 +2574,11 @@ func (db *DB) DeleteAdminAPIToken(id string, expectedRevision int64) error {
 	if err != nil {
 		return err
 	}
-	return revisionResult(result)
+	if err := revisionResult(result); err != nil {
+		return err
+	}
+	db.adminTokenSnap.Store(nil)
+	return nil
 }
 
 type AdminAPITokenLogRow struct {
@@ -1971,29 +2598,50 @@ type AdminAPITokenLogRow struct {
 }
 
 func (db *DB) InsertAdminAPITokenLog(row AdminAPITokenLogRow) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
 	if row.CreatedAt == 0 {
 		row.CreatedAt = time.Now().Unix()
 	}
-	_, err := db.sql.Exec(`INSERT INTO admin_api_token_logs(
-		token_id, token_prefix, method, path, required_scope, decision, reason, status,
-		remote, user_agent, request_id, created_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, row.TokenID, row.TokenPrefix, row.Method, row.Path,
-		row.Scope, row.Decision, row.Reason, row.Status, row.Remote, row.UserAgent,
-		row.RequestID, row.CreatedAt)
-	if err != nil {
+	db.logMu.Lock()
+	if db.logClosed {
+		db.logMu.Unlock()
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		_, err := db.sql.Exec(`INSERT INTO admin_api_token_logs(
+			token_id, token_prefix, method, path, required_scope, decision, reason, status,
+			remote, user_agent, request_id, created_at
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, row.TokenID, row.TokenPrefix, row.Method, row.Path,
+			row.Scope, row.Decision, row.Reason, row.Status, row.Remote, row.UserAgent,
+			row.RequestID, row.CreatedAt)
 		return err
 	}
-	_, _ = db.sql.Exec(`DELETE FROM admin_api_token_logs WHERE id NOT IN (
-		SELECT id FROM admin_api_token_logs ORDER BY id DESC LIMIT 5000
-	)`)
+	wasEmpty := len(db.accessLogQueue)+len(db.adminLogQueue) == 0
+	db.adminLogQueue = append(db.adminLogQueue, row)
+	total := len(db.accessLogQueue) + len(db.adminLogQueue)
+	db.ensureLogFlusherLocked()
+	signal := db.logSignal
+	batchReady := db.logBatchReady
+	db.logMu.Unlock()
+
+	if total >= logFlushBatchSize {
+		select {
+		case batchReady <- struct{}{}:
+		default:
+		}
+	} else if wasEmpty {
+		select {
+		case signal <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
 func (db *DB) ListAdminAPITokenLogs(limit int) ([]AdminAPITokenLogRow, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if err := db.flushLogsLocked(); err != nil {
+		return nil, err
+	}
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -2024,6 +2672,40 @@ func nonzeroRevision(value int64) int64 {
 	return 1
 }
 
+type settingSnapshot struct {
+	byKey map[string]SettingRow
+}
+
+func (db *DB) settingsSnapshot() (*settingSnapshot, error) {
+	if snap := db.settingSnap.Load(); snap != nil {
+		return snap, nil
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if snap := db.settingSnap.Load(); snap != nil {
+		return snap, nil
+	}
+	rows, err := db.sql.Query(`SELECT key, value, revision, updated_at FROM settings`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byKey := make(map[string]SettingRow)
+	for rows.Next() {
+		var row SettingRow
+		if err := rows.Scan(&row.Key, &row.Value, &row.Revision, &row.UpdatedAt); err != nil {
+			return nil, err
+		}
+		byKey[row.Key] = row
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	snap := &settingSnapshot{byKey: byKey}
+	db.settingSnap.Store(snap)
+	return snap, nil
+}
+
 func (db *DB) GetSetting(key string) (string, bool, error) {
 	row, ok, err := db.GetSettingRow(key)
 	return row.Value, ok, err
@@ -2037,17 +2719,13 @@ type SettingRow struct {
 }
 
 func (db *DB) GetSettingRow(key string) (SettingRow, bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	var row SettingRow
-	err := db.sql.QueryRow(`SELECT key, value, revision, updated_at FROM settings WHERE key = ?`, key).Scan(
-		&row.Key, &row.Value, &row.Revision, &row.UpdatedAt,
-	)
-	if err == sql.ErrNoRows {
-		return SettingRow{}, false, nil
-	}
+	snap, err := db.settingsSnapshot()
 	if err != nil {
 		return SettingRow{}, false, err
+	}
+	row, ok := snap.byKey[key]
+	if !ok {
+		return SettingRow{}, false, nil
 	}
 	return row, true, nil
 }
@@ -2055,13 +2733,21 @@ func (db *DB) GetSettingRow(key string) (SettingRow, bool, error) {
 func (db *DB) SetSetting(key, value string) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return db.setSetting(key, value, 0)
+	err := db.setSetting(key, value, 0)
+	if err == nil {
+		db.settingSnap.Store(nil)
+	}
+	return err
 }
 
 func (db *DB) SetSettingIfRevision(key, value string, expectedRevision int64) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	return db.setSetting(key, value, expectedRevision)
+	err := db.setSetting(key, value, expectedRevision)
+	if err == nil {
+		db.settingSnap.Store(nil)
+	}
+	return err
 }
 
 func (db *DB) setSetting(key, value string, expectedRevision int64) error {
@@ -2108,26 +2794,23 @@ func (db *DB) ReplaceRuntimeSettings(publicBaseURL, retentionDays string, tlsEna
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.settingSnap.Store(nil)
+	return nil
 }
 
 func (db *DB) ListSettings() (map[string]string, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	rows, err := db.sql.Query(`SELECT key, value FROM settings`)
+	snap, err := db.settingsSnapshot()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[string]string{}
-	for rows.Next() {
-		var k, v string
-		if err := rows.Scan(&k, &v); err != nil {
-			return nil, err
-		}
-		out[k] = v
+	out := make(map[string]string, len(snap.byKey))
+	for k, row := range snap.byKey {
+		out[k] = row.Value
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 func ValidateChannel(ch config.Channel, upstreams []config.Upstream, hasGlobalKeys bool) error {

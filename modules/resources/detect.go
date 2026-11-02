@@ -10,9 +10,15 @@ import (
 )
 
 func Detect() Limits {
-	cpus, cpuMilli := detectCPUCapacity()
+	selfBytes, _ := os.ReadFile("/proc/self/cgroup")
+	mountBytes, _ := os.ReadFile("/proc/self/mountinfo")
+	self := string(selfBytes)
+	mounts := string(mountBytes)
+	v2Dirs := cgroupDirectoriesOrFallback(self, mounts, "", "/sys/fs/cgroup")
+
+	cpus, cpuMilli := detectCPUCapacity(self, mounts, v2Dirs)
 	limits := Limits{
-		MemoryBytes: detectMemoryBytes(),
+		MemoryBytes: detectMemoryBytes(self, mounts, v2Dirs),
 		CPUs:        cpus,
 		CPUMilli:    cpuMilli,
 	}
@@ -28,17 +34,17 @@ func Detect() Limits {
 	return limits
 }
 
-func detectCPUCapacity() (int, int64) {
+func detectCPUCapacity(self, mounts string, v2Dirs []string) (int, int64) {
 	detectedCPUs := runtime.GOMAXPROCS(0)
 	detectedMilli := int64(detectedCPUs) * 1000
-	for _, dir := range detectedCgroupDirectories("", "/sys/fs/cgroup") {
+	for _, dir := range v2Dirs {
 		if raw, err := os.ReadFile(path.Join(dir, "cpu.max")); err == nil {
 			if quota, ok := parseCPUQuotaV2Milli(string(raw)); ok && quota < detectedMilli {
 				detectedMilli = quota
 			}
 		}
 	}
-	for _, dir := range detectedCgroupDirectories("cpu", "/sys/fs/cgroup/cpu") {
+	for _, dir := range cgroupDirectoriesOrFallback(self, mounts, "cpu", "/sys/fs/cgroup/cpu") {
 		quota, quotaOK := readInt64(path.Join(dir, "cpu.cfs_quota_us"))
 		period, periodOK := readInt64(path.Join(dir, "cpu.cfs_period_us"))
 		if quotaOK && periodOK {
@@ -50,10 +56,8 @@ func detectCPUCapacity() (int, int64) {
 	return roundedUpUnits(detectedMilli, 1000), detectedMilli
 }
 
-func detectedCgroupDirectories(controller, fallback string) []string {
-	self, _ := os.ReadFile("/proc/self/cgroup")
-	mounts, _ := os.ReadFile("/proc/self/mountinfo")
-	dirs, topologyFound := resolveCgroupDirectories(string(self), string(mounts), controller)
+func cgroupDirectoriesOrFallback(self, mounts, controller, fallback string) []string {
+	dirs, topologyFound := resolveCgroupDirectories(self, mounts, controller)
 	if topologyFound {
 		return dirs
 	}
@@ -281,14 +285,14 @@ func readInt64(path string) (int64, bool) {
 	return value, err == nil
 }
 
-func detectMemoryBytes() int64 {
+func detectMemoryBytes(self, mounts string, v2Dirs []string) int64 {
 	var detected int64
-	for _, dir := range detectedCgroupDirectories("", "/sys/fs/cgroup") {
+	for _, dir := range v2Dirs {
 		if value, ok := readByteLimit(path.Join(dir, "memory.max")); ok && (detected == 0 || value < detected) {
 			detected = value
 		}
 	}
-	for _, dir := range detectedCgroupDirectories("memory", "/sys/fs/cgroup/memory") {
+	for _, dir := range cgroupDirectoriesOrFallback(self, mounts, "memory", "/sys/fs/cgroup/memory") {
 		if value, ok := readByteLimit(path.Join(dir, "memory.limit_in_bytes")); ok && (detected == 0 || value < detected) {
 			detected = value
 		}

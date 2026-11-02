@@ -9,6 +9,7 @@ import (
 )
 
 func TestLoadTOMLAndJSONC(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	tomlPath := filepath.Join(dir, "kiln.toml")
 	body := `
@@ -135,6 +136,7 @@ preferred_audio_languages = ["yue", "zh"]
 }
 
 func TestValidateRejectsFailOpenEgressRules(t *testing.T) {
+	t.Parallel()
 	base := File{
 		Server: Server{DataDir: t.TempDir()},
 		Auth: Auth{Users: []User{{
@@ -231,6 +233,7 @@ engine = "auto"
 }
 
 func TestLoadPreloadsGlobalKeysBesideConfig(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "kiln.toml")
 	keysPath := filepath.Join(dir, "kiln.keys")
@@ -292,6 +295,7 @@ ingress = "dash"
 }
 
 func TestLoadRejectsMissingGlobalKeysFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "kiln.toml")
 	config := `
@@ -358,45 +362,26 @@ role = "admin"
 	}
 }
 
-func TestNegativeServerMemoryLimitIsRejected(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "kiln.toml")
-	config := `
-[server]
-memory_limit_mb = -1
-
-[auth]
-[[auth.users]]
-username = "admin"
-password_hash = "hash"
-role = "admin"
-`
-	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path); err == nil {
-		t.Fatal("negative server.memory_limit_mb was accepted")
-	}
-}
-
-func TestServerMemoryLimitThatCannotBeRepresentedAsBytesIsRejected(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "kiln.toml")
-	config := `
-[server]
-memory_limit_mb = 9223372036854775807
-
-[auth]
-[[auth.users]]
-username = "admin"
-password_hash = "hash"
-role = "admin"
-`
-	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(path); err == nil {
-		t.Fatal("overflowing server.memory_limit_mb was accepted")
+func TestInvalidServerMemoryLimitsAreRejected(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		limit string
+	}{
+		{name: "negative", limit: "-1"},
+		{name: "overflowing bytes", limit: "9223372036854775807"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "kiln.toml")
+			body := "[server]\nmemory_limit_mb = " + tc.limit + "\n" + minimalAuthTOML()
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("invalid server.memory_limit_mb (%s) was accepted", tc.name)
+			}
+		})
 	}
 }
 
@@ -436,6 +421,7 @@ engine = "sidecar"
 }
 
 func TestDebugPprofRequiresExplicitLoopbackListener(t *testing.T) {
+	t.Parallel()
 	base := File{
 		Server: Server{DataDir: t.TempDir()},
 		Auth: Auth{Users: []User{{
@@ -474,6 +460,7 @@ func TestDebugPprofRequiresExplicitLoopbackListener(t *testing.T) {
 }
 
 func TestAllowedHostSetIncludesConfiguredChannelSources(t *testing.T) {
+	t.Parallel()
 	cfg := File{
 		Security:  Security{AllowedHosts: []string{"explicit.example"}},
 		Upstreams: []Upstream{{BaseURL: "https://upstream.example/live"}},
@@ -492,6 +479,7 @@ func TestAllowedHostSetIncludesConfiguredChannelSources(t *testing.T) {
 }
 
 func TestExplicitAllowedHostSetExcludesConfiguredOrigins(t *testing.T) {
+	t.Parallel()
 	cfg := File{
 		Security:  Security{AllowedHosts: []string{" Explicit.Example "}},
 		Upstreams: []Upstream{{BaseURL: "https://upstream.example/live"}},
@@ -510,6 +498,7 @@ func TestExplicitAllowedHostSetExcludesConfiguredOrigins(t *testing.T) {
 }
 
 func TestValidateChannelID(t *testing.T) {
+	t.Parallel()
 	for _, id := range []string{"channel1", "news-hd", "channel_2", "sports.us", "频道", "news hd", "~new", " news", strings.Repeat("a", 300)} {
 		if err := ValidateChannelID(id); err != nil {
 			t.Fatalf("ValidateChannelID(%q) = %v", id, err)
@@ -523,6 +512,7 @@ func TestValidateChannelID(t *testing.T) {
 }
 
 func TestValidateEngineSelectionRejectsExplicitFFmpegSubtitles(t *testing.T) {
+	t.Parallel()
 	selection := TrackSelection{Subtitles: SubtitleSelection{
 		Mode:  "only",
 		Track: TrackSelector{RepresentationID: "sub-zh"},
@@ -540,6 +530,7 @@ func TestValidateEngineSelectionRejectsExplicitFFmpegSubtitles(t *testing.T) {
 }
 
 func TestStripJSONCTrailingComma(t *testing.T) {
+	t.Parallel()
 	in := []byte(`{"a":1,}`)
 	out := StripJSONC(in)
 	if string(out) != `{"a":1}` && string(out) != "{\n\"a\":1\n}" {
@@ -580,29 +571,42 @@ func loadTOMLBody(t *testing.T, body string) File {
 	return cfg
 }
 
-func TestOptionalBooleansDefaultOn(t *testing.T) {
-	cfg := loadTOMLBody(t, minimalAuthTOML())
-	if !cfg.Observe.EnabledOrDefault() {
-		t.Fatal("observe should default to enabled")
-	}
-	if !cfg.Security.PlayAuthRequired() {
-		t.Fatal("playback auth should default to required")
-	}
-}
-
-func TestOptionalBooleansHonorExplicitFalse(t *testing.T) {
-	cfg := loadTOMLBody(t, minimalAuthTOML()+`
+func TestOptionalBooleans(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		extra    string
+		wantObs  bool
+		wantAuth bool
+	}{
+		{
+			name:     "default on",
+			wantObs:  true,
+			wantAuth: true,
+		},
+		{
+			name: "explicit false",
+			extra: `
 [observe]
 enabled = false
 
 [security]
 play_require_auth = false
-`)
-	if cfg.Observe.EnabledOrDefault() {
-		t.Fatal("observe.enabled = false was ignored")
-	}
-	if cfg.Security.PlayAuthRequired() {
-		t.Fatal("security.play_require_auth = false was ignored")
+`,
+			wantObs:  false,
+			wantAuth: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := loadTOMLBody(t, minimalAuthTOML()+tc.extra)
+			if cfg.Observe.EnabledOrDefault() != tc.wantObs {
+				t.Fatalf("Observe.EnabledOrDefault() = %v, want %v", cfg.Observe.EnabledOrDefault(), tc.wantObs)
+			}
+			if cfg.Security.PlayAuthRequired() != tc.wantAuth {
+				t.Fatalf("Security.PlayAuthRequired() = %v, want %v", cfg.Security.PlayAuthRequired(), tc.wantAuth)
+			}
+		})
 	}
 }
 
@@ -624,6 +628,7 @@ play_require_auth = false
 }
 
 func TestHLSListSizeDefaultTracksLowLatency(t *testing.T) {
+	t.Parallel()
 	var plain File
 	plain.applyDefaults()
 	if plain.FFmpeg.HLSListSize != 8 {
@@ -647,6 +652,7 @@ func TestHLSListSizeDefaultTracksLowLatency(t *testing.T) {
 }
 
 func TestFetchStallDefaultsAndKeepsExplicitValues(t *testing.T) {
+	t.Parallel()
 	var plain File
 	plain.applyDefaults()
 	if plain.Packager.FetchStallSec != 30 {
@@ -662,6 +668,7 @@ func TestFetchStallDefaultsAndKeepsExplicitValues(t *testing.T) {
 }
 
 func TestRemovedKeysStayIgnored(t *testing.T) {
+	t.Parallel()
 	cfg := loadTOMLBody(t, minimalAuthTOML()+`
 [epg]
 enabled = true
@@ -677,6 +684,7 @@ proxy = "http://127.0.0.1:7890"
 }
 
 func TestUpgradeInsecureRedirectsFor(t *testing.T) {
+	t.Parallel()
 	cfg := File{
 		Upstreams: []Upstream{
 			{ID: "lax", BaseURL: "http://a.example", UpgradeInsecureRedirects: true},
@@ -705,6 +713,7 @@ func TestUpgradeInsecureRedirectsFor(t *testing.T) {
 }
 
 func TestSplitTLSListenerValidation(t *testing.T) {
+	t.Parallel()
 	cfg := loadTOMLBody(t, `
 [server]
 listen = "0.0.0.0:8080"
@@ -735,6 +744,7 @@ role = "admin"
 }
 
 func TestPackagerResilienceKnobs(t *testing.T) {
+	t.Parallel()
 	cfg := loadTOMLBody(t, `
 [server]
 listen = "0.0.0.0:8080"

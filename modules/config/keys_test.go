@@ -6,6 +6,7 @@ import (
 )
 
 func TestParseKeysAcceptsWhatPeopleActuallyPaste(t *testing.T) {
+	t.Parallel()
 	keys, err := ParseKeys("# a comment\n\nffeeddccbbaa99887766554433221100:00112233445566778899aabbccddeeff\n" +
 		"  90a0bd01-d9f6-cbb3-9839-cd9b68fc26bc : aabbccddeeff00112233445566778899  \n")
 	if err != nil {
@@ -20,6 +21,7 @@ func TestParseKeysAcceptsWhatPeopleActuallyPaste(t *testing.T) {
 }
 
 func TestParseKeysRejectsTheUsualMistakes(t *testing.T) {
+	t.Parallel()
 	for name, in := range map[string]string{
 		"no separator": "ffeeddccbbaa99887766554433221100 00112233445566778899aabbccddeeff",
 		"short key":    "ffeeddccbbaa99887766554433221100:0011223344",
@@ -36,6 +38,7 @@ func TestParseKeysRejectsTheUsualMistakes(t *testing.T) {
 }
 
 func TestParseKeysRejectsConflictingDuplicateKIDs(t *testing.T) {
+	t.Parallel()
 	_, err := ParseKeys(
 		"90a0bd01-d9f6-cbb3-9839-cd9b68fc26bc:00112233445566778899aabbccddeeff\n" +
 			"90A0BD01D9F6CBB39839CD9B68FC26BC:ffeeddccbbaa99887766554433221100\n",
@@ -49,6 +52,7 @@ func TestParseKeysRejectsConflictingDuplicateKIDs(t *testing.T) {
 }
 
 func TestParseKeysDeduplicatesEquivalentKIDs(t *testing.T) {
+	t.Parallel()
 	keys, err := ParseKeys(
 		"90a0bd01-d9f6-cbb3-9839-cd9b68fc26bc:00112233445566778899aabbccddeeff\n" +
 			"90A0BD01D9F6CBB39839CD9B68FC26BC:00112233445566778899AABBCCDDEEFF\n",

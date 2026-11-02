@@ -11,6 +11,7 @@ import (
 )
 
 func TestM3UAdvertisesRewrittenEPG(t *testing.T) {
+	t.Parallel()
 	svc := New(config.File{}, nil)
 	body := svc.M3U([]config.Channel{{
 		ID: "channel-news", Title: "News Channel", Group: "News",
@@ -35,6 +36,7 @@ func TestM3UAdvertisesRewrittenEPG(t *testing.T) {
 }
 
 func TestSourceURLPrefersDirectURLAndKeepsLegacyUpstreams(t *testing.T) {
+	t.Parallel()
 	svc := New(config.File{Upstreams: []config.Upstream{{
 		ID: "origin", BaseURL: "https://legacy.example/base",
 	}}}, nil)
@@ -60,6 +62,7 @@ func TestSourceURLPrefersDirectURLAndKeepsLegacyUpstreams(t *testing.T) {
 }
 
 func TestUpsertChannelAcceptsDirectSourceURL(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -79,6 +82,7 @@ func TestUpsertChannelAcceptsDirectSourceURL(t *testing.T) {
 }
 
 func TestUpsertDASHChannelUsesGlobalKeys(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "kiln.toml")
 	if err := os.WriteFile(filepath.Join(dir, "kiln.keys"), []byte(
@@ -121,6 +125,7 @@ keys_file = "kiln.keys"
 }
 
 func TestPublicChannelViewsDoNotExposeSourceCredentials(t *testing.T) {
+	t.Parallel()
 	svc := New(config.File{Channels: []config.Channel{{
 		ID: "private", Title: "Private", SourceURL: "https://user:pass@origin.example/live.m3u8?token=secret", Ingress: "hls",
 	}}}, nil)
@@ -141,6 +146,7 @@ func TestPublicChannelViewsDoNotExposeSourceCredentials(t *testing.T) {
 }
 
 func TestActiveChannelsPrefersStore(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

@@ -6,11 +6,28 @@ import (
 )
 
 type Service struct {
-	cfg config.File
+	cfg    config.File
+	byID   map[string]int
+	active []config.Channel
 }
 
 func New(cfg config.File) *Service {
-	return &Service{cfg: cfg}
+	cfg.BuildIndexes()
+	var byID map[string]int
+	var active []config.Channel
+	if len(cfg.Channels) > 0 {
+		byID = make(map[string]int, len(cfg.Channels))
+		active = make([]config.Channel, 0, len(cfg.Channels))
+		for i, ch := range cfg.Channels {
+			if _, exists := byID[ch.ID]; !exists {
+				byID[ch.ID] = i
+			}
+			if !ch.Disabled {
+				active = append(active, ch)
+			}
+		}
+	}
+	return &Service{cfg: cfg, byID: byID, active: active}
 }
 
 func (s *Service) Config() config.File {
@@ -18,19 +35,23 @@ func (s *Service) Config() config.File {
 }
 
 func (s *Service) Get(id string) (config.Channel, bool) {
-	channel, ok := s.cfg.ChannelByID(id)
-	if !ok || channel.Disabled {
+	idx, ok := s.byID[id]
+	if !ok {
+		return config.Channel{}, false
+	}
+	channel := s.cfg.Channels[idx]
+	if channel.Disabled {
 		return config.Channel{}, false
 	}
 	return channel, true
 }
 
 func (s *Service) List() []config.Channel {
-	return s.cfg.ActiveChannels()
+	return append([]config.Channel(nil), s.active...)
 }
 
 func (s *Service) ActiveChannels() []config.Channel {
-	return s.cfg.ActiveChannels()
+	return append([]config.Channel(nil), s.active...)
 }
 
 func (s *Service) FilterByIDs(channels []config.Channel, ids []string) []config.Channel {

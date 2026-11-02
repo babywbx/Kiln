@@ -31,6 +31,16 @@ type File struct {
 	Egress     Egress         `json:"egress" toml:"egress"`
 	EPG        EPG            `json:"epg" toml:"epg"`
 	globalKeys []KeyPair
+
+	upstreamIndex        map[string]int
+	upstreamFirstPtr     *Upstream
+	upstreamIndexLen     int
+	channelIndex         map[string]int
+	channelFirstPtr      *Channel
+	channelIndexLen      int
+	explicitAllowedHosts map[string]struct{}
+	allowedHostsFirstPtr *string
+	allowedHostsLen      int
 }
 
 type ProxyProfile struct {
@@ -334,10 +344,8 @@ func (c File) UpgradeInsecureRedirectsFor(ch Channel) bool {
 	if ch.SourceURL != "" || ch.Upstream == "" {
 		return false
 	}
-	for _, up := range c.Upstreams {
-		if up.ID == ch.Upstream {
-			return up.UpgradeInsecureRedirects
-		}
+	if up, ok := c.UpstreamByID(ch.Upstream); ok {
+		return up.UpgradeInsecureRedirects
 	}
 	return false
 }
@@ -386,7 +394,60 @@ func Load(path string) (File, error) {
 	if err := cfg.validate(); err != nil {
 		return File{}, err
 	}
+	cfg.BuildIndexes()
 	return cfg, nil
+}
+
+func (c *File) BuildIndexes() {
+	if len(c.Upstreams) > 0 {
+		idx := make(map[string]int, len(c.Upstreams))
+		for i, u := range c.Upstreams {
+			if _, exists := idx[u.ID]; !exists {
+				idx[u.ID] = i
+			}
+		}
+		c.upstreamIndex = idx
+		c.upstreamFirstPtr = &c.Upstreams[0]
+		c.upstreamIndexLen = len(c.Upstreams)
+	} else {
+		c.upstreamIndex = nil
+		c.upstreamFirstPtr = nil
+		c.upstreamIndexLen = 0
+	}
+	if len(c.Channels) > 0 {
+		idx := make(map[string]int, len(c.Channels))
+		for i, ch := range c.Channels {
+			if _, exists := idx[ch.ID]; !exists {
+				idx[ch.ID] = i
+			}
+		}
+		c.channelIndex = idx
+		c.channelFirstPtr = &c.Channels[0]
+		c.channelIndexLen = len(c.Channels)
+	} else {
+		c.channelIndex = nil
+		c.channelFirstPtr = nil
+		c.channelIndexLen = 0
+	}
+	if len(c.Security.AllowedHosts) > 0 {
+		var hosts map[string]struct{}
+		for _, h := range c.Security.AllowedHosts {
+			h = strings.ToLower(strings.TrimSpace(h))
+			if h != "" {
+				if hosts == nil {
+					hosts = make(map[string]struct{}, len(c.Security.AllowedHosts))
+				}
+				hosts[h] = struct{}{}
+			}
+		}
+		c.explicitAllowedHosts = hosts
+		c.allowedHostsFirstPtr = &c.Security.AllowedHosts[0]
+		c.allowedHostsLen = len(c.Security.AllowedHosts)
+	} else {
+		c.explicitAllowedHosts = nil
+		c.allowedHostsFirstPtr = nil
+		c.allowedHostsLen = 0
+	}
 }
 
 func (c *File) applyEnvOverrides() {
@@ -880,18 +941,23 @@ func ValidateChannelID(id string) error {
 	return nil
 }
 
-func ValidateSourceURL(raw string) error {
+func ParseSourceURL(raw string) (*url.URL, error) {
 	u, err := url.ParseRequestURI(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("must be an absolute URL")
+		return u, fmt.Errorf("must be an absolute URL")
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("scheme must be http or https")
+		return u, fmt.Errorf("scheme must be http or https")
 	}
 	if u.Fragment != "" {
-		return fmt.Errorf("fragment is not allowed")
+		return u, fmt.Errorf("fragment is not allowed")
 	}
-	return nil
+	return u, nil
+}
+
+func ValidateSourceURL(raw string) error {
+	_, err := ParseSourceURL(raw)
+	return err
 }
 
 func ValidateTrackSelection(selection TrackSelection) error {
@@ -959,6 +1025,15 @@ func validSelectionMode(value string, allowed ...string) bool {
 }
 
 func (c File) UpstreamByID(id string) (Upstream, bool) {
+	if len(c.Upstreams) == 0 {
+		return Upstream{}, false
+	}
+	if c.upstreamIndex != nil && c.upstreamIndexLen == len(c.Upstreams) && c.upstreamFirstPtr == &c.Upstreams[0] {
+		if idx, ok := c.upstreamIndex[id]; ok && c.Upstreams[idx].ID == id {
+			return c.Upstreams[idx], true
+		}
+		return Upstream{}, false
+	}
 	for _, u := range c.Upstreams {
 		if u.ID == id {
 			return u, true
@@ -968,6 +1043,15 @@ func (c File) UpstreamByID(id string) (Upstream, bool) {
 }
 
 func (c File) ChannelByID(id string) (Channel, bool) {
+	if len(c.Channels) == 0 {
+		return Channel{}, false
+	}
+	if c.channelIndex != nil && c.channelIndexLen == len(c.Channels) && c.channelFirstPtr == &c.Channels[0] {
+		if idx, ok := c.channelIndex[id]; ok && c.Channels[idx].ID == id {
+			return c.Channels[idx], true
+		}
+		return Channel{}, false
+	}
 	for _, ch := range c.Channels {
 		if ch.ID == id {
 			return ch, true
@@ -987,7 +1071,13 @@ func (c File) ActiveChannels() []Channel {
 }
 
 func (c File) AllowedHostSet() map[string]struct{} {
-	out := c.ExplicitAllowedHostSet()
+	out := make(map[string]struct{}, len(c.Security.AllowedHosts)+len(c.Upstreams)+len(c.Channels))
+	for _, h := range c.Security.AllowedHosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h != "" {
+			out[h] = struct{}{}
+		}
+	}
 	for _, u := range c.Upstreams {
 		pu, err := url.Parse(u.BaseURL)
 		if err != nil {
@@ -1012,10 +1102,19 @@ func (c File) AllowedHostSet() map[string]struct{} {
 }
 
 func (c File) ExplicitAllowedHostSet() map[string]struct{} {
-	out := map[string]struct{}{}
+	if len(c.Security.AllowedHosts) == 0 {
+		return nil
+	}
+	if c.allowedHostsLen == len(c.Security.AllowedHosts) && c.allowedHostsFirstPtr == &c.Security.AllowedHosts[0] {
+		return c.explicitAllowedHosts
+	}
+	var out map[string]struct{}
 	for _, h := range c.Security.AllowedHosts {
 		h = strings.ToLower(strings.TrimSpace(h))
 		if h != "" {
+			if out == nil {
+				out = make(map[string]struct{}, len(c.Security.AllowedHosts))
+			}
 			out[h] = struct{}{}
 		}
 	}

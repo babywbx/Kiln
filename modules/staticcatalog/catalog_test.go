@@ -8,6 +8,7 @@ import (
 )
 
 func TestPlaylistUsesOnlyRequestedActiveChannels(t *testing.T) {
+	t.Parallel()
 	catalog := New(config.File{
 		Server: config.Server{PublicBaseURL: "https://kiln.example"},
 		Channels: []config.Channel{
@@ -35,6 +36,7 @@ func TestPlaylistUsesOnlyRequestedActiveChannels(t *testing.T) {
 }
 
 func TestSourceURLSupportsDirectAndConfiguredUpstreams(t *testing.T) {
+	t.Parallel()
 	catalog := New(config.File{Upstreams: []config.Upstream{{
 		ID: "origin", BaseURL: "https://media.example/base/",
 	}}})
