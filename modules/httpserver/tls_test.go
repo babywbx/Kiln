@@ -30,6 +30,7 @@ func serverWithDataDir(t *testing.T, publicBase string) *Server {
 }
 
 func TestSelfSignedCertificateCoversLoopbackAndPublicBase(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://10.10.5.60:8080")
 	server.deps.Cfg.Server.TLSListen = "console.kiln.test:8443"
 	material, err := server.selfSignedMaterial()
@@ -51,6 +52,7 @@ func TestSelfSignedCertificateCoversLoopbackAndPublicBase(t *testing.T) {
 }
 
 func TestSelfSignedCertificateIsReusedAcrossRestarts(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://kiln.example")
 	first, err := server.selfSignedMaterial()
 	if err != nil {
@@ -89,6 +91,7 @@ func TestSelfSignedCertificateIsReusedAcrossRestarts(t *testing.T) {
 }
 
 func TestSelfSignedCertificateGenerationIsSerialized(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://kiln.example")
 	type result struct {
 		material *tlsMaterial
@@ -137,6 +140,7 @@ func TestSelfSignedCertificateGenerationIsSerialized(t *testing.T) {
 }
 
 func TestSelfSignedCertificateReplacesLegacyCA(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://kiln.example")
 	initial, err := server.selfSignedMaterial()
 	if err != nil {
@@ -170,6 +174,7 @@ func TestSelfSignedCertificateReplacesLegacyCA(t *testing.T) {
 }
 
 func TestSelfSignedCertificateIsReissuedWhenHostsChange(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://first.example")
 	first, err := server.selfSignedMaterial()
 	if err != nil {
@@ -189,6 +194,7 @@ func TestSelfSignedCertificateIsReissuedWhenHostsChange(t *testing.T) {
 }
 
 func TestSelfSignedCertificateServesTLS(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://localhost")
 	material, err := server.selfSignedMaterial()
 	if err != nil {
@@ -209,6 +215,7 @@ func TestSelfSignedCertificateServesTLS(t *testing.T) {
 }
 
 func TestSelfSignedCertificateRotationUpdatesTLSListener(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://first.example")
 	first, err := server.selfSignedMaterial()
 	if err != nil {
@@ -286,6 +293,7 @@ func dialTLSCertificate(t *testing.T, listener net.Listener, material *tlsMateri
 }
 
 func TestTLSStaysOffWhenNothingEnablesIt(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://localhost")
 	enabled, err := server.tlsEnabled()
 	if err != nil {
@@ -305,6 +313,7 @@ func TestTLSStaysOffWhenNothingEnablesIt(t *testing.T) {
 }
 
 func TestSelfSignedCertificateUsesRuntimePublicBase(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://config.example")
 	db, err := store.Open(server.deps.Cfg.Server.DataDir)
 	if err != nil {
@@ -326,6 +335,7 @@ func TestSelfSignedCertificateUsesRuntimePublicBase(t *testing.T) {
 }
 
 func TestTLSRejectsAHalfConfiguredKeypair(t *testing.T) {
+	t.Parallel()
 	server := serverWithDataDir(t, "https://localhost")
 	server.deps.Cfg.Server.TLSCertFile = "/tmp/kiln-missing.crt"
 	if _, err := server.tlsMaterial(); err == nil {

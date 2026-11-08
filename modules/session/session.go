@@ -29,12 +29,14 @@ var (
 )
 
 const (
-	maxDashRestarts   = 8
-	restartBaseDelay  = 2 * time.Second
-	restartMaxDelay   = 30 * time.Second
-	restartResetAfter = 90 * time.Second
-	shutdownTimeout   = 15 * time.Second
-	viewerLeaseTTL    = time.Minute
+	maxDashRestarts     = 8
+	restartBaseDelay    = 2 * time.Second
+	restartMaxDelay     = 30 * time.Second
+	restartResetAfter   = 90 * time.Second
+	shutdownTimeout     = 15 * time.Second
+	viewerLeaseTTL      = time.Minute
+	defaultReapInterval = 5 * time.Second
+	obsTouchIntervalNs  = int64(250 * time.Millisecond)
 )
 
 type RestartPolicy struct {
@@ -92,7 +94,7 @@ type Manager struct {
 	pack            packager.Packager
 	ffmpegAvailable bool
 
-	mu              sync.Mutex
+	mu              sync.RWMutex
 	sessions        map[string]*Session
 	inflight        map[string]*startWait
 	reloading       map[string]struct{}
@@ -100,6 +102,7 @@ type Manager struct {
 	viewers         map[string]map[string]time.Time
 	closing         bool
 	restart         RestartPolicy
+	reapInterval    time.Duration
 	watchers        sync.WaitGroup
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
@@ -116,6 +119,10 @@ type startWait struct {
 }
 
 type Session struct {
+	channelID    string
+	lastTouch    atomic.Int64
+	lastObsTouch atomic.Int64
+
 	Channel   config.Channel
 	SourceURL string
 	Upstream  config.Upstream
@@ -123,7 +130,6 @@ type Session struct {
 	StartedAt time.Time
 
 	mu             sync.RWMutex
-	lastTouch      time.Time
 	workDir        string
 	errors         int
 	lastError      string
@@ -139,6 +145,14 @@ type Session struct {
 
 	cancel context.CancelFunc
 	ctx    context.Context
+}
+
+func (s *Session) lastTouchTime() time.Time {
+	ns := s.lastTouch.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 func (s *Session) Publication() packager.Publication {
@@ -197,6 +211,7 @@ func newManager(cat Catalog, pullClient *pull.Client, obs *observe.Service, data
 		reloadPending:   map[string]struct{}{},
 		viewers:         map[string]map[string]time.Time{},
 		restart:         defaultRestartPolicy(),
+		reapInterval:    defaultReapInterval,
 		lifecycleCtx:    lifecycleCtx,
 		lifecycleCancel: lifecycleCancel,
 		shutdownDone:    make(chan struct{}),
@@ -271,6 +286,15 @@ func (m *Manager) SetRestartPolicy(policy RestartPolicy) {
 	m.mu.Unlock()
 }
 
+func (m *Manager) SetReapInterval(d time.Duration) {
+	if d <= 0 {
+		d = defaultReapInterval
+	}
+	m.mu.Lock()
+	m.reapInterval = d
+	m.mu.Unlock()
+}
+
 func (m *Manager) Start(ctx context.Context) {
 	m.mu.Lock()
 	if m.closing {
@@ -292,6 +316,18 @@ func (m *Manager) Start(ctx context.Context) {
 func (m *Manager) Pull() *pull.Client { return m.pull }
 
 func (m *Manager) Warmup(channelID string) error {
+	m.mu.RLock()
+	closing := m.closing
+	existing, ok := m.sessions[channelID]
+	m.mu.RUnlock()
+	if closing {
+		return context.Canceled
+	}
+	if ok {
+		m.touch(existing)
+		return nil
+	}
+
 	ch, src, up, err := m.resolve(channelID)
 	if err != nil {
 		return err
@@ -303,8 +339,8 @@ func (m *Manager) Warmup(channelID string) error {
 		return context.Canceled
 	}
 	if s, ok := m.sessions[channelID]; ok {
-		m.touch(s)
 		m.mu.Unlock()
+		m.touch(s)
 		return nil
 	}
 	if _, ok := m.inflight[channelID]; ok {
@@ -372,7 +408,7 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 		return true
 	}
 	m.reloading[channelID] = struct{}{}
-	candidate := &Session{Channel: ch, SourceURL: src, Upstream: up, Mode: ch.Ingress, StartedAt: s.StartedAt, ctx: s.ctx}
+	candidate := &Session{channelID: ch.ID, Channel: ch, SourceURL: src, Upstream: up, Mode: ch.Ingress, StartedAt: s.StartedAt, ctx: s.ctx}
 	m.watchers.Add(1)
 	m.mu.Unlock()
 
@@ -424,6 +460,18 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 }
 
 func (m *Manager) Acquire(channelID string) (*Session, error) {
+	m.mu.RLock()
+	closing := m.closing
+	s, ok := m.sessions[channelID]
+	m.mu.RUnlock()
+	if closing {
+		return nil, context.Canceled
+	}
+	if ok {
+		m.touch(s)
+		return s, nil
+	}
+
 	ch, src, up, err := m.resolve(channelID)
 	if err != nil {
 		return nil, err
@@ -436,8 +484,8 @@ func (m *Manager) Acquire(channelID string) (*Session, error) {
 			return nil, context.Canceled
 		}
 		if s, ok := m.sessions[channelID]; ok {
-			m.touch(s)
 			m.mu.Unlock()
+			m.touch(s)
 			return s, nil
 		}
 		if w, ok := m.inflight[channelID]; ok {
@@ -447,16 +495,14 @@ func (m *Manager) Acquire(channelID string) (*Session, error) {
 				return nil, w.err
 			}
 			if w.sess != nil {
-				m.mu.Lock()
-				if cur, ok := m.sessions[channelID]; ok {
+				m.mu.RLock()
+				cur, ok := m.sessions[channelID]
+				m.mu.RUnlock()
+				if ok {
 					m.touch(cur)
-					m.mu.Unlock()
 					return cur, nil
 				}
-				m.mu.Unlock()
-				if w.sess != nil {
-					return w.sess, nil
-				}
+				return w.sess, nil
 			}
 			continue
 		}
@@ -540,18 +586,21 @@ func (m *Manager) resolve(channelID string) (config.Channel, string, config.Upst
 func (m *Manager) beginStartLocked(ch config.Channel, src string, up config.Upstream) (*startWait, *Session) {
 	sctx, cancel := context.WithCancel(context.Background())
 	now := time.Now()
+	nowNs := now.UnixNano()
 	s := &Session{
+		channelID:  ch.ID,
 		Channel:    ch,
 		SourceURL:  src,
 		Upstream:   up,
 		Mode:       ch.Ingress,
 		StartedAt:  now,
-		lastTouch:  now,
 		state:      "starting",
 		generation: newGeneration(),
 		cancel:     cancel,
 		ctx:        sctx,
 	}
+	s.lastTouch.Store(nowNs)
+	s.lastObsTouch.Store(nowNs)
 	w := &startWait{done: make(chan struct{}), sess: s, cancel: cancel}
 	m.inflight[ch.ID] = w
 	m.publish(s)
@@ -592,9 +641,9 @@ func (m *Manager) finishStart(channelID string, w *startWait, s *Session) (*Sess
 	}
 	if existing, ok := m.sessions[channelID]; ok {
 		w.cancel()
-		m.touch(existing)
 		w.sess = existing
 		m.mu.Unlock()
+		m.touch(existing)
 		cleanupDashStart(started)
 		close(w.done)
 		return existing, nil
@@ -657,9 +706,9 @@ func (m *Manager) launchDash(s *Session) (*dashStart, error) {
 	if ch.PreferHeight > 0 {
 		prefer = ch.PreferHeight
 	}
-	m.mu.Lock()
+	m.mu.RLock()
 	engine := m.pack
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	job, err := engine.Start(s.ctx, packager.Request{
 		ChannelID:                ch.ID,
 		SourceURL:                sourceURL,
@@ -741,10 +790,7 @@ func (m *Manager) watchJob(channelID string, s *Session, failedJob packager.Job)
 	channel, _, _, _ := s.SourceSnapshot()
 	if channel.OnDemand {
 		idle := m.cat.Config().IdleTimeout(channel)
-		s.mu.RLock()
-		lastTouch := s.lastTouch
-		s.mu.RUnlock()
-		if time.Since(lastTouch) > idle {
+		if time.Since(s.lastTouchTime()) > idle {
 			m.log.Info("session idle end", "channel", channelID)
 			cleanup := m.detachLocked(channelID, s, true)
 			m.mu.Unlock()
@@ -871,19 +917,21 @@ func (m *Manager) currentJobLocked(channelID string, s *Session, job packager.Jo
 }
 
 func (m *Manager) isCurrentJob(channelID string, s *Session, job packager.Job) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.currentJobLocked(channelID, s, job)
 }
 
 func (m *Manager) touch(s *Session) {
 	now := time.Now()
-	s.mu.Lock()
-	s.lastTouch = now
-	channelID := s.Channel.ID
-	s.mu.Unlock()
-	if m.obs != nil {
-		m.obs.TouchSession(channelID, now)
+	nowNs := now.UnixNano()
+	s.lastTouch.Store(nowNs)
+	if m.obs == nil {
+		return
+	}
+	prev := s.lastObsTouch.Load()
+	if nowNs-prev >= obsTouchIntervalNs && s.lastObsTouch.CompareAndSwap(prev, nowNs) {
+		m.obs.TouchSession(s.channelID, now)
 	}
 }
 
@@ -963,17 +1011,18 @@ func newGeneration() string {
 }
 
 func (m *Manager) Touch(channelID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if s, ok := m.sessions[channelID]; ok {
+	m.mu.RLock()
+	s, ok := m.sessions[channelID]
+	m.mu.RUnlock()
+	if ok {
 		m.touch(s)
 	}
 }
 
 func (m *Manager) Get(channelID string) (*Session, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.mu.RLock()
 	s, ok := m.sessions[channelID]
+	m.mu.RUnlock()
 	return s, ok
 }
 
@@ -1005,9 +1054,9 @@ func (m *Manager) autostartChannel(ctx context.Context, channelID string) {
 			return
 		} else {
 			attempt++
-			m.mu.Lock()
+			m.mu.RLock()
 			policy := m.restart
-			m.mu.Unlock()
+			m.mu.RUnlock()
 			delay := restartDelay(policy, attempt)
 			m.log.Error("autostart failed", "channel", channelID, "attempt", attempt,
 				"retry_in", delay.String(), "err", err)
@@ -1032,7 +1081,13 @@ func (m *Manager) waitForRetry(ctx context.Context, delay time.Duration) bool {
 }
 
 func (m *Manager) reaper(ctx context.Context) {
-	t := time.NewTicker(5 * time.Second)
+	m.mu.RLock()
+	interval := m.reapInterval
+	m.mu.RUnlock()
+	if interval <= 0 {
+		interval = defaultReapInterval
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
@@ -1052,20 +1107,20 @@ func (m *Manager) refreshPublished() {
 	if m.obs == nil {
 		return
 	}
-	m.mu.Lock()
+	m.mu.RLock()
 	sessions := make(map[string]*Session, len(m.sessions))
 	for id, s := range m.sessions {
 		sessions[id] = s
 	}
-	m.mu.Unlock()
+	m.mu.RUnlock()
 
 	for id, s := range sessions {
 		stat := sessionStat(s)
-		m.mu.Lock()
+		m.mu.RLock()
 		if !m.closing && m.sessions[id] == s {
 			m.obs.UpsertSession(stat)
 		}
-		m.mu.Unlock()
+		m.mu.RUnlock()
 	}
 }
 
@@ -1079,10 +1134,7 @@ func (m *Manager) reapOnce() {
 			continue
 		}
 		idle := m.cat.Config().IdleTimeout(channel)
-		s.mu.RLock()
-		lastTouch := s.lastTouch
-		s.mu.RUnlock()
-		if now.Sub(lastTouch) > idle {
+		if now.Sub(s.lastTouchTime()) > idle {
 			m.log.Info("session stopped", "channel", id, "reason", "idle")
 			cleanups = append(cleanups, m.detachLocked(id, s, true))
 		}
@@ -1197,6 +1249,7 @@ func (m *Manager) publish(s *Session) {
 }
 
 func sessionStat(s *Session) observe.SessionStat {
+	lastTouch := s.lastTouchTime()
 	s.mu.RLock()
 	stat := observe.SessionStat{
 		ChannelID:      s.Channel.ID,
@@ -1205,7 +1258,7 @@ func sessionStat(s *Session) observe.SessionStat {
 		PackMode:       s.packMode,
 		FallbackReason: s.fallbackReason,
 		StartedAt:      s.StartedAt,
-		LastTouch:      s.lastTouch,
+		LastTouch:      lastTouch,
 		State:          s.state,
 		Errors:         s.errors,
 		LastError:      s.lastError,
@@ -1249,11 +1302,17 @@ func packagerStat(job packager.Job) *observe.PackagerStat {
 }
 
 func (m *Manager) HeadersFor(ch config.Channel) map[string]string {
+	if ch.Upstream == "" && len(ch.Headers) == 0 {
+		return nil
+	}
 	up, err := m.cat.Upstream(ch)
 	if err != nil {
 		return ch.Headers
 	}
-	out := map[string]string{}
+	if len(up.Headers) == 0 && len(ch.Headers) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(up.Headers)+len(ch.Headers))
 	for k, v := range up.Headers {
 		out[k] = v
 	}

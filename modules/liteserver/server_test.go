@@ -12,19 +12,51 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/babywbx/kiln/modules/auth"
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/liteserver"
+	"golang.org/x/crypto/bcrypt"
 )
 
-func TestHealthAndReadinessAreAvailableWithoutAdmin(t *testing.T) {
-	server, err := liteserver.New(withTestAuth(t, config.File{}), testLogger())
+var (
+	liteAdminHash = sync.OnceValue(func() string {
+		h, err := bcrypt.GenerateFromPassword([]byte("admin"), bcrypt.MinCost)
+		if err != nil {
+			panic(err)
+		}
+		return string(h)
+	})
+	liteViewerHash = sync.OnceValue(func() string {
+		h, err := bcrypt.GenerateFromPassword([]byte("secret-password"), bcrypt.MinCost)
+		if err != nil {
+			panic(err)
+		}
+		return string(h)
+	})
+)
+
+func newTestLiteServer(t *testing.T, cfg config.File, timeout time.Duration) *liteserver.Server {
+	t.Helper()
+	server, err := liteserver.New(cfg, testLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+	})
+	return server
+}
+
+func TestHealthAndReadinessAreAvailableWithoutAdmin(t *testing.T) {
+	server := newTestLiteServer(t, withTestAuth(t, config.File{}), time.Second)
 	tests := []struct {
 		path string
 		code int
@@ -50,12 +82,9 @@ func TestHealthAndReadinessAreAvailableWithoutAdmin(t *testing.T) {
 }
 
 func TestPublicHostAllowlistIsEnforced(t *testing.T) {
-	server, err := liteserver.New(withTestAuth(t, config.File{
+	server := newTestLiteServer(t, withTestAuth(t, config.File{
 		Security: config.Security{PublicHosts: []string{"kiln.example"}},
-	}), testLogger())
-	if err != nil {
-		t.Fatal(err)
-	}
+	}), time.Second)
 
 	allowed := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	allowed.Host = "kiln.example:8080"
@@ -109,15 +138,7 @@ func TestHLSPlaybackRewritesAndProxiesMedia(t *testing.T) {
 			ID: "news", SourceURL: origin.URL + "/index.m3u8", Ingress: "hls", OnDemand: true,
 		}},
 	}
-	server, err := liteserver.New(withTestAuth(t, cfg), testLogger())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = server.Shutdown(ctx)
-	})
+	server := newTestLiteServer(t, withTestAuth(t, cfg), time.Second)
 	loginRequest := httptest.NewRequest(
 		http.MethodPost, "/v1/auth/login", strings.NewReader(`{"username":"admin","password":"admin"}`),
 	)
@@ -165,7 +186,7 @@ data_dir = %q
 [auth]
 [[auth.users]]
 username = "admin"
-password_hash = "$2a$10$8JxhvnpdTX/TrOTi1XaYWuPlrZK1aw3ANgGIWpTO6KtD2M432w7Ie"
+password_hash = %q
 role = "admin"
 
 [security]
@@ -185,7 +206,7 @@ id = "dash"
 source_url = %q
 ingress = "dash"
 on_demand = true
-`, workingDirectory, keysPath, origin.URL+"/stream.mpd")
+`, workingDirectory, liteAdminHash(), keysPath, origin.URL+"/stream.mpd")
 	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -193,15 +214,7 @@ on_demand = true
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := liteserver.New(cfg, testLogger())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = server.Shutdown(ctx)
-	})
+	server := newTestLiteServer(t, cfg, 3*time.Second)
 
 	master := request(t, server, "/v1/play/dash/index.m3u8")
 	if master.Code != http.StatusOK || !strings.Contains(master.Body.String(), "/v1/play/dash/live/") {
@@ -224,10 +237,7 @@ func TestPlaybackAuthenticationUsesTheExistingLoginContract(t *testing.T) {
 		_, _ = io.WriteString(w, "#EXTM3U\n")
 	}))
 	defer origin.Close()
-	passwordHash, err := auth.HashPassword("secret-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	passwordHash := liteViewerHash()
 	cfg := config.File{
 		Server: config.Server{DataDir: t.TempDir()},
 		Auth: config.Auth{
@@ -245,15 +255,7 @@ func TestPlaybackAuthenticationUsesTheExistingLoginContract(t *testing.T) {
 			ID: "news", SourceURL: origin.URL, Ingress: "hls", OnDemand: true,
 		}},
 	}
-	server, err := liteserver.New(cfg, testLogger())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = server.Shutdown(ctx)
-	})
+	server := newTestLiteServer(t, cfg, time.Second)
 
 	unauthorized := request(t, server, "/v1/play/news/index.m3u8")
 	if unauthorized.Code != http.StatusUnauthorized {
@@ -325,7 +327,7 @@ func withTestAuth(t *testing.T, cfg config.File) config.File {
 	if len(cfg.Auth.Users) == 0 {
 		cfg.Auth.Users = []config.User{{
 			Username:     "admin",
-			PasswordHash: "$2a$10$8JxhvnpdTX/TrOTi1XaYWuPlrZK1aw3ANgGIWpTO6KtD2M432w7Ie",
+			PasswordHash: liteAdminHash(),
 			Role:         "admin",
 		}}
 	}

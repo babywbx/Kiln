@@ -21,11 +21,9 @@ import (
 )
 
 func TestAdminAPITokenScopesAndSessionOnlyManagement(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
-	hash, err := auth.HashPassword("secret-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := testHashSecretPassword()
 	cfg := config.File{
 		Server:   config.Server{DataDir: dir, PublicBaseURL: "http://kiln.test", ReadTimeout: 5, IdleTimeout: 30},
 		Auth:     config.Auth{TokenIssuer: "kiln", TokenAudience: "kiln", Users: []config.User{{Username: "admin", PasswordHash: hash, Role: "admin"}}},

@@ -3,6 +3,7 @@
 package httpserver
 
 import (
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,7 +23,7 @@ func (s *Server) resolveAccessToken(raw string) (store.AccessTokenRow, error) {
 	if s.deps.Store == nil {
 		return store.AccessTokenRow{}, apperr.New(apperr.CodeInternal, 500, "store unavailable")
 	}
-	row, ok, err := s.deps.Store.GetAccessTokenByHash(accesstoken.Hash(raw))
+	row, ok, err := s.deps.Store.GetAccessTokenByDigest(accesstoken.Digest(raw))
 	if err != nil {
 		return store.AccessTokenRow{}, apperr.Internal(err)
 	}
@@ -45,13 +46,17 @@ func (s *Server) logAccess(row store.AccessTokenRow, r *http.Request, channelID 
 		Status:      status,
 		Remote:      security.ClientIP(r),
 	})
-	days := 30
-	if raw, ok, _ := s.deps.Store.GetSetting("access_log_retention_days"); ok {
-		if configured, err := strconv.Atoi(raw); err == nil && configured >= 1 && configured <= 3650 {
-			days = configured
+	now := time.Now().Unix()
+	lastPrune := s.lastAccessLogPrune.Load()
+	if now-lastPrune >= 60 && s.lastAccessLogPrune.CompareAndSwap(lastPrune, now) {
+		days := 30
+		if raw, ok, _ := s.deps.Store.GetSetting("access_log_retention_days"); ok {
+			if configured, err := strconv.Atoi(raw); err == nil && configured >= 1 && configured <= 3650 {
+				days = configured
+			}
 		}
+		_, _ = s.deps.Store.DeleteAccessLogsBefore(now - int64(days)*86400)
 	}
-	_, _ = s.deps.Store.DeleteAccessLogsBefore(time.Now().Add(-time.Duration(days) * 24 * time.Hour).Unix())
 }
 
 func authInvalidAccess() error {
@@ -86,9 +91,10 @@ func (s *Server) handleDistPlaylist(w http.ResponseWriter, r *http.Request) {
 		epgURL = epgPublicURL(base)
 	}
 	body := s.deps.Catalog.M3U(chs, base, prefix, "", epgURL)
-	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write([]byte(body))
+	h := w.Header()
+	h["Content-Type"] = hdrM3UUTF8
+	h["Cache-Control"] = hdrNoStore
+	_, _ = io.WriteString(w, body)
 	s.deps.Observe.AddBytesOut(int64(len(body)))
 	s.logAccess(row, r, "", 200)
 }
@@ -107,8 +113,12 @@ func (s *Server) handleDistPlayIndex(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, apperr.New(apperr.CodeForbidden, 403, "channel not allowed for this link"))
 		return
 	}
-	s.logAccess(row, r, id, 200)
 	s.handlePlayIndex(w, r)
+	status := http.StatusOK
+	if sw, ok := w.(*statusWriter); ok {
+		status = sw.code
+	}
+	s.logAccess(row, r, id, status)
 }
 
 func (s *Server) handleDistPlayLive(w http.ResponseWriter, r *http.Request) {

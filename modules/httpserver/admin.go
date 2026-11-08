@@ -629,6 +629,7 @@ func (s *Server) handleAdminPutSettings(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
+	s.lastAccessLogPrune.Store(0)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1455,7 +1456,7 @@ func (s *Server) handleAdminEgressTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer res.Body.Close()
-	sample, sampleErr := sampleProbeBody(res.Body, start)
+	sample, sampleErr := sampleProbeBodyWithin(res.Body, start, s.effectiveProbeWindow())
 	ok := res.StatusCode == http.StatusOK
 	out["dur_ms"] = time.Since(start).Milliseconds()
 	out["ok"] = ok

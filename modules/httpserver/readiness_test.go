@@ -16,48 +16,41 @@ import (
 	"github.com/babywbx/kiln/modules/httpserver"
 	"github.com/babywbx/kiln/modules/observe"
 	"github.com/babywbx/kiln/modules/session"
-	"github.com/babywbx/kiln/modules/store"
 )
 
-func TestReadyAllowsNativeDASHWithoutFFmpeg(t *testing.T) {
-	handler := readyHandler(t, config.EngineNative)
-	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	response := httptest.NewRecorder()
-
-	handler.ServeHTTP(response, request)
-
-	if response.Code != http.StatusOK {
-		t.Fatalf("ready status = %d, want %d: %s",
-			response.Code, http.StatusOK, response.Body.String())
+func TestReadyDASHFFmpegAvailability(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		engine     string
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "native", engine: config.EngineNative, wantStatus: http.StatusOK},
+		{name: "auto", engine: config.EngineAuto, wantStatus: http.StatusOK},
+		{
+			name:       "forced ffmpeg unavailable",
+			engine:     config.EngineFFmpeg,
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   "ffmpeg compatibility engine is not available",
+		},
 	}
-}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			handler := readyHandler(t, tc.engine)
+			request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+			response := httptest.NewRecorder()
 
-func TestReadyAllowsAutoDASHWithoutFFmpeg(t *testing.T) {
-	handler := readyHandler(t, config.EngineAuto)
-	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
 
-	handler.ServeHTTP(response, request)
-
-	if response.Code != http.StatusOK {
-		t.Fatalf("ready status = %d, want %d: %s",
-			response.Code, http.StatusOK, response.Body.String())
-	}
-}
-
-func TestReadyRejectsForcedFFmpegWhenUnavailable(t *testing.T) {
-	handler := readyHandler(t, config.EngineFFmpeg)
-	request := httptest.NewRequest(http.MethodGet, "/readyz", nil)
-	response := httptest.NewRecorder()
-
-	handler.ServeHTTP(response, request)
-
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("ready status = %d, want %d: %s",
-			response.Code, http.StatusServiceUnavailable, response.Body.String())
-	}
-	if body := response.Body.String(); !strings.Contains(body, "ffmpeg compatibility engine is not available") {
-		t.Fatalf("ready body = %s, want missing compatibility engine explanation", body)
+			if response.Code != tc.wantStatus {
+				t.Fatalf("ready status = %d, want %d: %s", response.Code, tc.wantStatus, response.Body.String())
+			}
+			if tc.wantBody != "" && !strings.Contains(response.Body.String(), tc.wantBody) {
+				t.Fatalf("ready body = %s, want %q", response.Body.String(), tc.wantBody)
+			}
+		})
 	}
 }
 
@@ -85,18 +78,11 @@ func readyHandler(t *testing.T, engine string) http.Handler {
 		},
 		Packager: config.Packager{Engine: config.EngineAuto},
 	}
-	db, err := store.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	if err := db.SeedFromConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	cat := catalog.New(cfg, db)
+	cat := catalog.New(cfg, nil)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	obs := observe.New()
 	sessions := session.NewManager(cat, nil, obs, dir, cfg.FFmpeg, httpTestKeys(), log, nil)
+	t.Cleanup(sessions.Shutdown)
 	server := httpserver.New(httpserver.Deps{
 		Cfg:      cfg,
 		Catalog:  cat,

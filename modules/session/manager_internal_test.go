@@ -95,11 +95,9 @@ func TestReapOnceStopsOnlyIdleOnDemandSessions(t *testing.T) {
 		t.Fatalf("AdmitViewer(idle) error = %v", err)
 	}
 
-	stale := time.Now().Add(-time.Hour)
+	stale := time.Now().Add(-time.Hour).UnixNano()
 	for _, s := range []*Session{idleSession, pinnedSession} {
-		s.mu.Lock()
-		s.lastTouch = stale
-		s.mu.Unlock()
+		s.lastTouch.Store(stale)
 	}
 	m.reapOnce()
 

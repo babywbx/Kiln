@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,9 +15,19 @@ import (
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/observe"
 	"github.com/babywbx/kiln/modules/security"
+	"golang.org/x/crypto/bcrypt"
 )
 
+var loginTestSecretHash = sync.OnceValue(func() string {
+	h, err := bcrypt.GenerateFromPassword([]byte("secret"), bcrypt.MinCost)
+	if err != nil {
+		panic(err)
+	}
+	return string(h)
+})
+
 func TestHandleLoginErrorContract(t *testing.T) {
+	t.Parallel()
 	server := newLoginHandlerTestServer(t, 100)
 	tests := []struct {
 		name string
@@ -41,6 +52,7 @@ func TestHandleLoginErrorContract(t *testing.T) {
 }
 
 func TestHandleLoginDoesNotRevealWhichCredentialFailed(t *testing.T) {
+	t.Parallel()
 	server := newLoginHandlerTestServer(t, 100)
 	unknownUser := loginRequest(t, server, `{"username":"missing","password":"secret"}`)
 	wrongPassword := loginRequest(t, server, `{"username":"admin","password":"wrong"}`)
@@ -53,6 +65,7 @@ func TestHandleLoginDoesNotRevealWhichCredentialFailed(t *testing.T) {
 }
 
 func TestHandleLoginRateLimitContract(t *testing.T) {
+	t.Parallel()
 	server := newLoginHandlerTestServer(t, 1)
 	first := loginRequest(t, server, `{"username":"admin","password":"wrong"}`)
 	limited := loginRequest(t, server, `{"username":"admin","password":"secret"}`)
@@ -69,11 +82,7 @@ func TestHandleLoginRateLimitContract(t *testing.T) {
 
 func newLoginHandlerTestServer(t *testing.T, rate int) *Server {
 	t.Helper()
-	hash, err := auth.HashPassword("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	authService, err := auth.NewForTest([]config.User{{Username: "admin", PasswordHash: hash, Role: "admin"}}, time.Hour)
+	authService, err := auth.NewForTest([]config.User{{Username: "admin", PasswordHash: loginTestSecretHash(), Role: "admin"}}, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

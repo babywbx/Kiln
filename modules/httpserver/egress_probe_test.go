@@ -36,21 +36,21 @@ func (t *trickleReader) Close() error {
 }
 
 func TestSampleProbeBodyMeasuresSlowWindow(t *testing.T) {
+	t.Parallel()
 	reader := &trickleReader{
 		remaining: 8 << 20,
-		chunk:     1 << 10,
-		delay:     32 * time.Millisecond,
+		chunk:     400,
+		delay:     15 * time.Millisecond,
 		closed:    make(chan struct{}),
 	}
 	started := time.Now()
-	sample, err := sampleProbeBodyWithin(reader, time.Now(), 350*time.Millisecond)
+	sample, err := sampleProbeBodyWithin(reader, time.Now(), 120*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !sample.measurable {
 		t.Fatalf("sample of %d bytes was not measurable", sample.bytes)
 	}
-	// Coarse timers stretch the trickle, so the band only pins the magnitude.
 	if sample.kbps < 100 || sample.kbps > 320 {
 		t.Fatalf("throughput = %d kbps, want 100-320", sample.kbps)
 	}
@@ -66,6 +66,7 @@ func TestSampleProbeBodyMeasuresSlowWindow(t *testing.T) {
 }
 
 func TestSampleProbeBodyRefusesToJudgeASmallResponse(t *testing.T) {
+	t.Parallel()
 	requestStarted := time.Now().Add(-time.Second)
 	sample, err := sampleProbeBody(io.NopCloser(strings.NewReader(strings.Repeat("a", 4096))), requestStarted)
 	if err != nil {
@@ -83,13 +84,14 @@ func TestSampleProbeBodyRefusesToJudgeASmallResponse(t *testing.T) {
 }
 
 func TestSampleProbeBodyCountsLateFirstByteInTheWindow(t *testing.T) {
+	t.Parallel()
 	reader := &trickleReader{
 		remaining: 8 << 20,
-		chunk:     8 << 10,
-		delay:     320 * time.Millisecond,
+		chunk:     2 << 10,
+		delay:     80 * time.Millisecond,
 		closed:    make(chan struct{}),
 	}
-	sample, err := sampleProbeBodyWithin(reader, time.Now(), 350*time.Millisecond)
+	sample, err := sampleProbeBodyWithin(reader, time.Now(), 100*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,12 +101,14 @@ func TestSampleProbeBodyCountsLateFirstByteInTheWindow(t *testing.T) {
 }
 
 func TestProbeKbpsHandlesSubMillisecondTransfer(t *testing.T) {
+	t.Parallel()
 	if got := probeKbps(probeSampleBytes, 500*time.Microsecond); got <= 0 {
 		t.Fatalf("throughput = %d kbps, want a positive rate", got)
 	}
 }
 
 func TestSampleProbeBodyReportsInterruptedResponse(t *testing.T) {
+	t.Parallel()
 	body := io.NopCloser(io.MultiReader(strings.NewReader("partial"), probeErrorReader{}))
 	if _, err := sampleProbeBody(body, time.Now()); err == nil {
 		t.Fatal("interrupted response was accepted")
@@ -118,6 +122,7 @@ func (probeErrorReader) Read([]byte) (int, error) {
 }
 
 func TestProbeThroughputFloorFollowsTheConfiguredValue(t *testing.T) {
+	t.Parallel()
 	if got := probeThroughputFloor(0); got != probeDefaultFloor {
 		t.Fatalf("zero = %d, want the default %d", got, probeDefaultFloor)
 	}

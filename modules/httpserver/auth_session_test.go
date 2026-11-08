@@ -20,10 +20,7 @@ import (
 
 func newAuthSessionServer(t *testing.T) (*httptest.Server, *auth.Service, *observe.Service) {
 	t.Helper()
-	hash, err := auth.HashPassword("secret-password")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := testHashSecretPassword()
 	cfg := config.File{
 		Server: config.Server{PublicBaseURL: "http://kiln.test", DataDir: t.TempDir(), ReadTimeout: 5, IdleTimeout: 30},
 		Auth: config.Auth{TokenIssuer: "kiln", TokenAudience: "kiln", LoginRatePerMin: 100, Users: []config.User{
@@ -47,6 +44,7 @@ func newAuthSessionServer(t *testing.T) (*httptest.Server, *auth.Service, *obser
 }
 
 func TestAdminAPIRejectsQueryToken(t *testing.T) {
+	t.Parallel()
 	testServer, authService, _ := newAuthSessionServer(t)
 	login, err := authService.Login("admin", "secret-password")
 	if err != nil {
@@ -73,6 +71,7 @@ func TestAdminAPIRejectsQueryToken(t *testing.T) {
 }
 
 func TestScopedStatusOnlyIncludesAuthorizedChannels(t *testing.T) {
+	t.Parallel()
 	testServer, authService, observed := newAuthSessionServer(t)
 	observed.UpsertSession(observe.SessionStat{ChannelID: "one", State: "running", LastError: "allowed"})
 	observed.UpsertSession(observe.SessionStat{ChannelID: "two", State: "failed", LastError: "private"})

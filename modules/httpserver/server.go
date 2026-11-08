@@ -4,14 +4,18 @@ package httpserver
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/babywbx/kiln/modules/accesstoken"
@@ -50,16 +54,56 @@ type Deps struct {
 	Tracing  bool
 }
 
+var (
+	hdrNosniff               = []string{"nosniff"}
+	hdrNoReferrer            = []string{"no-referrer"}
+	hdrFrameDeny             = []string{"DENY"}
+	hdrAdminCSP              = []string{"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: http: https:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"}
+	hdrNoStoreMustRevalidate = []string{"no-store, no-cache, must-revalidate"}
+	hdrPragmaNoCache         = []string{"no-cache"}
+	hdrNoStore               = []string{"no-store"}
+	hdrJSONUTF8              = []string{"application/json; charset=utf-8"}
+	hdrM3UUTF8               = []string{"application/vnd.apple.mpegurl; charset=utf-8"}
+	hdrPromText              = []string{"text/plain; version=0.0.4; charset=utf-8"}
+
+	statusCopyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32<<10)
+			return &b
+		},
+	}
+
+	reqIDPrefix  [16]byte
+	reqIDCounter atomic.Uint64
+)
+
+func init() {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	hex.Encode(reqIDPrefix[:], raw[:])
+}
+
 type Server struct {
-	deps      Deps
-	mux       *http.ServeMux
-	http      *http.Server
-	tls       *http.Server
-	loginL    *security.Limiter
-	play      *playback.Handler
-	logo      *http.Client
-	tlsMu     sync.RWMutex
-	activeTLS *tlsMaterial
+	deps               Deps
+	mux                *http.ServeMux
+	http               *http.Server
+	tls                *http.Server
+	loginL             *security.Limiter
+	play               *playback.Handler
+	logo               *http.Client
+	publicHostsInit    bool
+	publicHosts        []string
+	probeWindow        time.Duration
+	lastAccessLogPrune atomic.Int64
+	tlsMu              sync.RWMutex
+	activeTLS          *tlsMaterial
+}
+
+func (s *Server) effectiveProbeWindow() time.Duration {
+	if s.probeWindow > 0 {
+		return s.probeWindow
+	}
+	return probeSampleWindow
 }
 
 func New(deps Deps) *Server {
@@ -67,9 +111,11 @@ func New(deps Deps) *Server {
 		deps.Log = slog.Default()
 	}
 	s := &Server{
-		deps:   deps,
-		mux:    http.NewServeMux(),
-		loginL: security.NewLimiter(deps.Cfg.Auth.LoginRatePerMin),
+		deps:            deps,
+		mux:             http.NewServeMux(),
+		loginL:          security.NewLimiter(deps.Cfg.Auth.LoginRatePerMin),
+		publicHostsInit: true,
+		publicHosts:     security.NormalizePublicHosts(deps.Cfg.Security.PublicHosts),
 		logo: &http.Client{
 			Timeout: 15 * time.Second,
 			Transport: proxyegress.NewPinnedTransport(
@@ -243,19 +289,30 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		}
 		start := time.Now()
 		s.deps.Observe.IncRequest()
-		reqID := r.Header.Get("X-Request-ID")
-		if reqID == "" {
+		var (
+			reqID      string
+			reqIDSlice []string
+		)
+		if ids := r.Header["X-Request-Id"]; len(ids) > 0 && ids[0] != "" {
+			reqID = ids[0]
+			reqIDSlice = ids[:1:1]
+		} else {
 			reqID = randomID()
-			r.Header.Set("X-Request-ID", reqID)
+			reqIDSlice = []string{reqID}
+			if r.Header == nil {
+				r.Header = make(http.Header, 1)
+			}
+			r.Header["X-Request-Id"] = reqIDSlice
 		}
 		ww := &statusWriter{ResponseWriter: w, code: 200}
-		ww.Header().Set("X-Request-ID", reqID)
-		ww.Header().Set("X-Content-Type-Options", "nosniff")
-		ww.Header().Set("Referrer-Policy", "no-referrer")
-		ww.Header().Set("X-Frame-Options", "DENY")
-		ww.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: http: https:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
-		ww.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-		ww.Header().Set("Pragma", "no-cache")
+		h := ww.Header()
+		h["X-Request-Id"] = reqIDSlice
+		h["X-Content-Type-Options"] = hdrNosniff
+		h["Referrer-Policy"] = hdrNoReferrer
+		h["X-Frame-Options"] = hdrFrameDeny
+		h["Content-Security-Policy"] = hdrAdminCSP
+		h["Cache-Control"] = hdrNoStoreMustRevalidate
+		h["Pragma"] = hdrPragmaNoCache
 		security.ApplyCORS(ww, r, s.deps.Cfg.Security.CORSOrigins)
 
 		defer func() {
@@ -312,7 +369,20 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) requestHostAllowed(r *http.Request) bool {
+	if s.publicHostsInit {
+		if len(s.publicHosts) == 0 {
+			return true
+		}
+		return security.IsLocalHealthRequest(r) || security.RequestHostAllowedNormalized(r, s.publicHosts)
+	}
+	if len(s.deps.Cfg.Security.PublicHosts) == 0 {
+		return true
+	}
 	return security.IsLocalHealthRequest(r) || security.RequestHostAllowed(r, s.deps.Cfg.Security.PublicHosts)
+}
+
+type writerOnly struct {
+	io.Writer
 }
 
 type statusWriter struct {
@@ -323,6 +393,26 @@ type statusWriter struct {
 func (w *statusWriter) WriteHeader(code int) {
 	w.code = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	bufp := statusCopyBufPool.Get().(*[]byte)
+	n, err := io.CopyBuffer(writerOnly{w.ResponseWriter}, r, *bufp)
+	statusCopyBufPool.Put(bufp)
+	return n, err
+}
+
+func (w *statusWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
@@ -502,7 +592,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, apperr.ErrNotFound)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.Header()["Content-Type"] = hdrPromText
 	if err := s.deps.Observe.WritePrometheus(w); err != nil {
 		s.deps.Log.Error("write metrics failed", "err", err)
 	}
@@ -528,9 +618,10 @@ func (s *Server) handlePlaylist(w http.ResponseWriter, r *http.Request) {
 		epgURL = epgPublicURL(base)
 	}
 	body := s.deps.Catalog.M3U(chs, base, "/v1/play/", tok, epgURL)
-	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write([]byte(body))
+	h := w.Header()
+	h["Content-Type"] = hdrM3UUTF8
+	h["Cache-Control"] = hdrNoStore
+	_, _ = io.WriteString(w, body)
 	s.deps.Observe.AddBytesOut(int64(len(body)))
 }
 
@@ -574,7 +665,11 @@ func claimsFrom(r *http.Request) auth.Claims {
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		tok := auth.BearerToken(r.Header.Get("Authorization"))
+		var authHeader string
+		if values := r.Header["Authorization"]; len(values) > 0 {
+			authHeader = values[0]
+		}
+		tok := auth.BearerToken(authHeader)
 		if admintoken.Valid(tok) {
 			s.requireAdminToken(w, r, tok, next)
 			return
@@ -657,7 +752,7 @@ func (s *Server) requireAdminToken(w http.ResponseWriter, r *http.Request, plain
 		writeAppErr(w, auth.ErrInvalidToken)
 		return
 	}
-	row, found, err := s.deps.Store.GetAdminAPITokenByHash(admintoken.Hash(plain))
+	row, found, err := s.deps.Store.GetAdminAPITokenByDigest(admintoken.Digest(plain))
 	if err != nil {
 		writeAppErr(w, apperr.Internal(err))
 		return
@@ -667,6 +762,7 @@ func (s *Server) requireAdminToken(w http.ResponseWriter, r *http.Request, plain
 		return
 	}
 	required, registered := adminTokenRouteScopes[r.Pattern]
+	scopes, scopeAllowed := admintoken.DecodeAndAllows(row.ScopeJSON, required)
 	status := http.StatusOK
 	decision := "allow"
 	reason := ""
@@ -679,7 +775,7 @@ func (s *Server) requireAdminToken(w http.ResponseWriter, r *http.Request, plain
 		status, decision, reason = http.StatusForbidden, "deny", "session_required"
 	case !registered:
 		status, decision, reason = http.StatusForbidden, "deny", "route_not_available"
-	case !admintoken.Allows(admintoken.DecodeScopes(row.ScopeJSON), required):
+	case !scopeAllowed:
 		status, decision, reason = http.StatusForbidden, "deny", "missing_scope"
 	}
 	if decision == "deny" {
@@ -694,7 +790,7 @@ func (s *Server) requireAdminToken(w http.ResponseWriter, r *http.Request, plain
 	_ = s.deps.Store.TouchAdminAPIToken(row.ID)
 	principal := requestPrincipal{
 		Kind: "api_token", Subject: row.Name, Role: "admin", TokenID: row.ID,
-		Prefix: row.Prefix, Scopes: admintoken.DecodeScopes(row.ScopeJSON),
+		Prefix: row.Prefix, Scopes: scopes,
 	}
 	ctx := context.WithValue(r.Context(), principalKey, principal)
 	next(w, r.WithContext(ctx))
@@ -750,7 +846,7 @@ func (s *Server) authorizeChannel(r *http.Request, channelID string) error {
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header()["Content-Type"] = hdrJSONUTF8
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -785,5 +881,8 @@ func redactRequestPath(raw string) string {
 }
 
 func randomID() string {
-	return strings.ReplaceAll(time.Now().UTC().Format("20060102T150405.000000000"), ".", "")
+	var buf [32]byte
+	copy(buf[:16], reqIDPrefix[:])
+	b := strconv.AppendUint(buf[:16], reqIDCounter.Add(1), 16)
+	return string(b)
 }

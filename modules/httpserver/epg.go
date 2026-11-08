@@ -110,9 +110,9 @@ func buildEmptyEPGPayloads() ([]byte, []byte) {
 func emptyEPGPayload(compressed bool) []byte {
 	plain, gzipped := emptyEPGPayloads()
 	if compressed {
-		return bytes.Clone(gzipped)
+		return gzipped
 	}
-	return bytes.Clone(plain)
+	return plain
 }
 
 func (s *Server) epgChannels() []epg.ChannelRef {

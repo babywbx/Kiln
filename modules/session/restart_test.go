@@ -94,6 +94,7 @@ func TestReloadChannelSwitchesBetweenHLSAndDASH(t *testing.T) {
 }
 
 func TestManagerUsesPreloadedGlobalKeys(t *testing.T) {
+	t.Parallel()
 	cfg := loadGlobalKeyConfig(t)
 	cfg.Channels = []config.Channel{{
 		ID: "news", SourceURL: "https://example.com/live.mpd", Ingress: "dash",
@@ -245,10 +246,12 @@ func TestManagerTouchDoesNotSynchronouslyRefreshPackagerStats(t *testing.T) {
 }
 
 func TestManagerStartRefreshesPackagerStatsPeriodically(t *testing.T) {
+	t.Parallel()
 	job := newFakeJob()
 	job.setStats(packager.Stats{SegmentsPublished: 1})
 	engine := &fakePackager{results: []startResult{{job: job}}}
 	manager, obs := newRestartManager(t, engine)
+	manager.SetReapInterval(15 * time.Millisecond)
 	manager.Start(t.Context())
 	defer manager.Shutdown()
 
@@ -257,13 +260,13 @@ func TestManagerStartRefreshesPackagerStatsPeriodically(t *testing.T) {
 	}
 	job.setStats(packager.Stats{SegmentsPublished: 2})
 
-	deadline := time.Now().Add(6 * time.Second)
+	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		stat, ok := findSession(obs, "news")
 		if ok && stat.Packager != nil && stat.Packager.SegmentsPublished == 2 {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("periodic observation did not refresh packager stats")
 }
@@ -277,8 +280,8 @@ func TestStoppedBackoffCannotReplaceNewSessionForSameChannel(t *testing.T) {
 	manager, _ := newRestartManager(t, engine)
 	manager.SetRestartPolicy(session.RestartPolicy{
 		MaxAttempts: 2,
-		BaseDelay:   80 * time.Millisecond,
-		MaxDelay:    80 * time.Millisecond,
+		BaseDelay:   25 * time.Millisecond,
+		MaxDelay:    25 * time.Millisecond,
 		ResetAfter:  time.Hour,
 	})
 	defer manager.Shutdown()
@@ -303,7 +306,7 @@ func TestStoppedBackoffCannotReplaceNewSessionForSameChannel(t *testing.T) {
 	}
 	_, generation := newSession.PublicationSnapshot()
 
-	time.Sleep(160 * time.Millisecond)
+	time.Sleep(55 * time.Millisecond)
 	current, ok := manager.Get("news")
 	if !ok || current != newSession {
 		t.Fatal("old watcher replaced or removed the new session")

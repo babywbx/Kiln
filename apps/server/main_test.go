@@ -23,6 +23,7 @@ import (
 )
 
 func TestBuildEPGServiceUsesPersistedSourcesWithoutLegacyEnabledFlag(t *testing.T) {
+	t.Parallel()
 	directory := t.TempDir()
 	db, err := store.Open(directory)
 	if err != nil {
@@ -51,6 +52,7 @@ func TestBuildEPGServiceUsesPersistedSourcesWithoutLegacyEnabledFlag(t *testing.
 }
 
 func TestBuildEPGServiceNewInstallHasNoActiveSources(t *testing.T) {
+	t.Parallel()
 	directory := t.TempDir()
 	db, err := store.Open(directory)
 	if err != nil {
@@ -78,6 +80,7 @@ func TestBuildEPGServiceNewInstallHasNoActiveSources(t *testing.T) {
 }
 
 func TestBuildEPGServiceUsesDirectByDefaultAndRejectsUnpinnableProxy(t *testing.T) {
+	t.Parallel()
 	const guide = `<tv><channel id="one"><display-name>One</display-name></channel></tv>`
 	var originRequests atomic.Int64
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -156,6 +159,7 @@ func TestBuildEPGServiceUsesDirectByDefaultAndRejectsUnpinnableProxy(t *testing.
 }
 
 func TestGoMemoryLimitMBReportsRuntimeDefaultAsUnlimited(t *testing.T) {
+	t.Parallel()
 	const maxInt64 = uint64(^uint64(0) >> 1)
 	if got := goMemoryLimitMB(maxInt64); got != 0 {
 		t.Fatalf("default Go memory limit = %d MiB, want 0", got)
@@ -166,6 +170,7 @@ func TestGoMemoryLimitMBReportsRuntimeDefaultAsUnlimited(t *testing.T) {
 }
 
 func TestFFmpegMemoryAdvisoryRequiresAConstrainedSelectableEngine(t *testing.T) {
+	t.Parallel()
 	compact := resources.Plan{Profile: resources.ProfileCompact, Constrained: true}
 	large := resources.Plan{Profile: resources.ProfileLarge}
 	auto := config.File{Packager: config.Packager{Engine: config.EngineAuto}}
@@ -213,6 +218,9 @@ role = "admin"
 
 [packager]
 engine = "native"
+
+[epg]
+cache = false
 `, listener.Addr().String(), directory)
 	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
 		t.Fatal(err)

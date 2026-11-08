@@ -31,8 +31,9 @@ func (s *Server) plaintextSurface(next http.Handler, tlsAddr string) http.Handle
 		tlsPort = ""
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHdr := r.Header["Authorization"]
 		if r.Method != http.MethodGet && r.Method != http.MethodHead ||
-			r.Header.Get("Authorization") != "" || r.URL.Query().Has("token") {
+			(len(authHdr) > 0 && authHdr[0] != "") || rawQueryHasParam(r.URL.RawQuery, "token") {
 			writeTLSRequired(w)
 			return
 		}

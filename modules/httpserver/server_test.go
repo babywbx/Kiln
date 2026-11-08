@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +29,24 @@ import (
 	"github.com/babywbx/kiln/modules/pull"
 	"github.com/babywbx/kiln/modules/session"
 	"github.com/babywbx/kiln/modules/store"
+	"golang.org/x/crypto/bcrypt"
+)
+
+var (
+	testHashSecret = sync.OnceValue(func() string {
+		h, err := bcrypt.GenerateFromPassword([]byte("secret"), bcrypt.MinCost)
+		if err != nil {
+			panic(err)
+		}
+		return string(h)
+	})
+	testHashSecretPassword = sync.OnceValue(func() string {
+		h, err := bcrypt.GenerateFromPassword([]byte("secret-password"), bcrypt.MinCost)
+		if err != nil {
+			panic(err)
+		}
+		return string(h)
+	})
 )
 
 func httpTestKeys() []config.KeyPair {
@@ -38,6 +57,7 @@ func httpTestKeys() []config.KeyPair {
 }
 
 func TestEPGEndToEnd(t *testing.T) {
+	t.Parallel()
 	var fetches int
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fetches++
@@ -48,10 +68,7 @@ func TestEPGEndToEnd(t *testing.T) {
 	}))
 	t.Cleanup(origin.Close)
 
-	hash, err := auth.HashPassword("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := testHashSecret()
 	dir := t.TempDir()
 	cache := false
 	cfg := config.File{
@@ -216,10 +233,8 @@ func TestEPGEndToEnd(t *testing.T) {
 }
 
 func TestEPGRefreshRejectsNoActiveSources(t *testing.T) {
-	hash, err := auth.HashPassword("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	hash := testHashSecret()
 	directory := t.TempDir()
 	authService, err := auth.New(config.Auth{
 		TokenIssuer: "kiln", TokenAudience: "kiln",
@@ -250,10 +265,8 @@ func TestEPGRefreshRejectsNoActiveSources(t *testing.T) {
 }
 
 func TestBuiltInEPGSourcesCanBeDeletedUntilCatalogIsEmpty(t *testing.T) {
-	hash, err := auth.HashPassword("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+	hash := testHashSecret()
 	directory := t.TempDir()
 	db, err := store.Open(directory)
 	if err != nil {
@@ -316,6 +329,7 @@ func TestBuiltInEPGSourcesCanBeDeletedUntilCatalogIsEmpty(t *testing.T) {
 }
 
 func TestEPGUnavailableReturnsLegalEmptyDocument(t *testing.T) {
+	t.Parallel()
 	cache := true
 	server := httpserver.New(httpserver.Deps{
 		Cfg: config.File{
@@ -334,6 +348,7 @@ func TestEPGUnavailableReturnsLegalEmptyDocument(t *testing.T) {
 }
 
 func TestHLSPlayEndToEnd(t *testing.T) {
+	t.Parallel()
 	var upstreamIndexQuery, upstreamMediaQuery url.Values
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -370,10 +385,7 @@ func TestHLSPlayEndToEnd(t *testing.T) {
 	}))
 	t.Cleanup(origin.Close)
 
-	hash, err := auth.HashPassword("secret")
-	if err != nil {
-		t.Fatal(err)
-	}
+	hash := testHashSecret()
 	dir := t.TempDir()
 	cfg := config.File{
 		Server: config.Server{
@@ -446,6 +458,7 @@ func TestHLSPlayEndToEnd(t *testing.T) {
 	puller := pull.New(pull.Options{Observe: obs, Allowed: allowedPrivate, MaxPlaylist: cfg.Security.MaxPlaylistBytes})
 	sessions := session.NewManager(cat, puller, obs, dir, cfg.FFmpeg, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
 	sessions.Start(t.Context())
+	t.Cleanup(sessions.Shutdown)
 
 	srv := httpserver.New(httpserver.Deps{
 		Cfg:      cfg,

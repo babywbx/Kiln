@@ -14,56 +14,68 @@ import (
 	"github.com/babywbx/kiln/modules/observe"
 )
 
-func TestRedactRequestPathRemovesDistributionToken(t *testing.T) {
-	token, err := accesstoken.Generate()
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw := "/p/" + token + "/play/news/index.m3u8"
-	got := redactRequestPath(raw)
-	if strings.Contains(got, token) {
-		t.Fatalf("redacted path leaked token: %q", got)
-	}
-	want := "/p/" + accesstoken.Prefix(token) + "…/play/news/index.m3u8"
-	if got != want {
-		t.Fatalf("redacted path = %q, want %q", got, want)
-	}
-}
-
-func TestRedactRequestPathLeavesOtherPathsAlone(t *testing.T) {
-	const path = "/v1/admin/channels/news"
-	if got := redactRequestPath(path); got != path {
-		t.Fatalf("path = %q", got)
-	}
-}
-
-func TestRedactRequestPathRemovesEncodedUpstream(t *testing.T) {
+func TestRedactRequestPath(t *testing.T) {
+	t.Parallel()
 	const upstream = "aHR0cHM6Ly9vcmlnaW4uZXhhbXBsZS9saXZlLnRzP3Rva2VuPXNlY3JldCZzaWc9c2lnbmF0dXJl"
 	token, err := accesstoken.Generate()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cases := map[string]string{
-		"direct":       "/u/[redacted]",
-		"channel":      "/v1/play/news/u/[redacted]",
-		"distribution": "/p/" + accesstoken.Prefix(token) + "…/play/news/u/[redacted]",
+	prefix := accesstoken.Prefix(token)
+	tests := []struct {
+		name      string
+		raw       string
+		want      string
+		forbidden []string
+	}{
+		{
+			name:      "distribution token",
+			raw:       "/p/" + token + "/play/news/index.m3u8",
+			want:      "/p/" + prefix + "…/play/news/index.m3u8",
+			forbidden: []string{token},
+		},
+		{
+			name: "plain admin path",
+			raw:  "/v1/admin/channels/news",
+			want: "/v1/admin/channels/news",
+		},
+		{
+			name:      "direct upstream",
+			raw:       "/u/" + upstream,
+			want:      "/u/[redacted]",
+			forbidden: []string{upstream},
+		},
+		{
+			name:      "channel upstream",
+			raw:       "/v1/play/news/u/" + upstream,
+			want:      "/v1/play/news/u/[redacted]",
+			forbidden: []string{upstream},
+		},
+		{
+			name:      "distribution upstream",
+			raw:       "/p/" + token + "/play/news/u/" + upstream,
+			want:      "/p/" + prefix + "…/play/news/u/[redacted]",
+			forbidden: []string{token, upstream},
+		},
 	}
-	paths := map[string]string{
-		"direct":       "/u/" + upstream,
-		"channel":      "/v1/play/news/u/" + upstream,
-		"distribution": "/p/" + token + "/play/news/u/" + upstream,
-	}
-	for name, want := range cases {
-		t.Run(name, func(t *testing.T) {
-			got := redactRequestPath(paths[name])
-			if got != want || strings.Contains(got, upstream) {
-				t.Fatalf("redacted path = %q, want %q", got, want)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := redactRequestPath(tc.raw)
+			if got != tc.want {
+				t.Fatalf("redactRequestPath(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			for _, secret := range tc.forbidden {
+				if strings.Contains(got, secret) {
+					t.Fatalf("redacted path leaked %q: %q", secret, got)
+				}
 			}
 		})
 	}
 }
 
 func TestRequestLogsRedactEncodedUpstream(t *testing.T) {
+	t.Parallel()
 	const upstream = "aHR0cHM6Ly9vcmlnaW4uZXhhbXBsZS9saXZlLnRzP3Rva2VuPXNlY3JldCZzaWc9c2lnbmF0dXJl"
 	var output bytes.Buffer
 	server := &Server{deps: Deps{
@@ -100,12 +112,32 @@ func TestRequestLogsRedactEncodedUpstream(t *testing.T) {
 }
 
 func TestPublicURLRemovesCredentialsAndQuery(t *testing.T) {
-	got := publicURL("https://user:secret@example.com/live/index.m3u8?token=abc&quality=4k", false)
-	if got != "https://example.com/live/index.m3u8" {
-		t.Fatalf("public url = %q", got)
+	t.Parallel()
+	tests := []struct {
+		name     string
+		raw      string
+		hostOnly bool
+		want     string
+	}{
+		{
+			name:     "full path strips credentials and query",
+			raw:      "https://user:secret@example.com/live/index.m3u8?token=abc&quality=4k",
+			hostOnly: false,
+			want:     "https://example.com/live/index.m3u8",
+		},
+		{
+			name:     "host only strips credentials",
+			raw:      "socks5://user:secret@127.0.0.1:6153",
+			hostOnly: true,
+			want:     "socks5://127.0.0.1:6153",
+		},
 	}
-	host := publicURL("socks5://user:secret@127.0.0.1:6153", true)
-	if host != "socks5://127.0.0.1:6153" {
-		t.Fatalf("public proxy url = %q", host)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := publicURL(tc.raw, tc.hostOnly); got != tc.want {
+				t.Fatalf("publicURL(%q, %v) = %q, want %q", tc.raw, tc.hostOnly, got, tc.want)
+			}
+		})
 	}
 }

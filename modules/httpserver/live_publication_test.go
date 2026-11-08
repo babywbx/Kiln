@@ -18,7 +18,6 @@ import (
 
 	"net/http/httptest"
 
-	"github.com/babywbx/kiln/modules/auth"
 	"github.com/babywbx/kiln/modules/catalog"
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/httpserver"
@@ -26,7 +25,6 @@ import (
 	"github.com/babywbx/kiln/modules/packager"
 	"github.com/babywbx/kiln/modules/pull"
 	"github.com/babywbx/kiln/modules/session"
-	"github.com/babywbx/kiln/modules/store"
 )
 
 const (
@@ -143,16 +141,7 @@ func newLiveServer(t *testing.T) (*httptest.Server, *session.Manager) {
 	t.Helper()
 	dir := t.TempDir()
 
-	hash, err := auth.HashPassword("secret-password")
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg := config.File{
-		Auth: config.Auth{
-			TokenIssuer:   "kiln",
-			TokenAudience: "kiln",
-			Users:         []config.User{{Username: "admin", PasswordHash: hash, Role: "admin"}},
-		},
 		Security: config.Security{PlayRequireAuth: config.Bool(false), MaxPlaylistBytes: 1 << 20, MaxBodyBytes: 1 << 20},
 		Upstreams: []config.Upstream{{
 			ID:      "origin",
@@ -171,31 +160,18 @@ func newLiveServer(t *testing.T) (*httptest.Server, *session.Manager) {
 	}
 
 	obs := observe.New()
-	authSvc, err := auth.New(cfg.Auth, time.Hour, auth.Options{DataDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := store.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	if err := db.SeedFromConfig(cfg); err != nil {
-		t.Fatal(err)
-	}
-	cat := catalog.New(cfg, db)
+	cat := catalog.New(cfg, nil)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	puller := pull.New(pull.Options{Observe: obs, MaxPlaylist: cfg.Security.MaxPlaylistBytes})
 	sessions := session.NewManager(cat, puller, obs, dir, cfg.FFmpeg, httpTestKeys(), log, nil)
 	sessions.SetPackager(fakePackager{})
+	t.Cleanup(sessions.Shutdown)
 
 	srv := httpserver.New(httpserver.Deps{
 		Cfg:      cfg,
-		Auth:     authSvc,
 		Catalog:  cat,
 		Sessions: sessions,
 		Observe:  obs,
-		Store:    db,
 		Log:      log,
 		Allowed:  cfg.AllowedHostSet(),
 	})
@@ -224,6 +200,7 @@ func body(t *testing.T, resp *http.Response) string {
 }
 
 func TestLivePublicationServesFullChain(t *testing.T) {
+	t.Parallel()
 	ts, _ := newLiveServer(t)
 
 	playlistResponse := get(t, ts.URL+"/v1/playlist.m3u")
@@ -265,6 +242,7 @@ func TestLivePublicationServesFullChain(t *testing.T) {
 }
 
 func TestImmutableAssetsAreCacheable(t *testing.T) {
+	t.Parallel()
 	ts, _ := newLiveServer(t)
 	pl0 := get(t, ts.URL+"/v1/play/dash1/index.m3u8")
 	pl0.Body.Close()
@@ -293,6 +271,7 @@ func TestImmutableAssetsAreCacheable(t *testing.T) {
 }
 
 func TestPublishedFMP4AssetsSupportSingleAndMultipleRanges(t *testing.T) {
+	t.Parallel()
 	ts, _ := newLiveServer(t)
 	playlist := get(t, ts.URL+"/v1/play/dash1/index.m3u8")
 	playlist.Body.Close()
@@ -350,6 +329,7 @@ func TestPublishedFMP4AssetsSupportSingleAndMultipleRanges(t *testing.T) {
 }
 
 func TestAdminResponsesStayUncacheable(t *testing.T) {
+	t.Parallel()
 	ts, _ := newLiveServer(t)
 
 	resp := get(t, ts.URL+"/v1/status")
@@ -360,6 +340,7 @@ func TestAdminResponsesStayUncacheable(t *testing.T) {
 }
 
 func TestSegmentRequestDoesNotStartSession(t *testing.T) {
+	t.Parallel()
 	ts, sessions := newLiveServer(t)
 
 	resp := get(t, ts.URL+"/v1/play/dash1/live/video-main-000001.m4s")
@@ -382,6 +363,7 @@ func TestSegmentRequestDoesNotStartSession(t *testing.T) {
 }
 
 func TestOldPublicationGenerationReanchorsPlaylistsAndRejectsSegments(t *testing.T) {
+	t.Parallel()
 	ts, sessions := newLiveServer(t)
 	masterBody := body(t, get(t, ts.URL+"/v1/play/dash1/index.m3u8"))
 	var oldPlaylistURL string
@@ -451,6 +433,7 @@ func TestOldPublicationGenerationReanchorsPlaylistsAndRejectsSegments(t *testing
 }
 
 func TestUnpublishedAssetIsNotServed(t *testing.T) {
+	t.Parallel()
 	ts, _ := newLiveServer(t)
 	pl := get(t, ts.URL+"/v1/play/dash1/index.m3u8")
 	pl.Body.Close()
@@ -465,6 +448,7 @@ func TestUnpublishedAssetIsNotServed(t *testing.T) {
 }
 
 func TestLLHLSWaitsHaveHTTPDeadlines(t *testing.T) {
+	t.Parallel()
 	ts, sessions := newLiveServer(t)
 	deadlineSeen := func(ctx context.Context) error {
 		deadline, ok := ctx.Deadline()

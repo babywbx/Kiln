@@ -24,6 +24,7 @@ import (
 )
 
 func TestNormalizeEgressDraftRejectsDisabledProxyReferences(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		draft egressDraft
@@ -57,6 +58,7 @@ func TestNormalizeEgressDraftRejectsDisabledProxyReferences(t *testing.T) {
 }
 
 func TestEgressTestWithoutConfiguredRouterMakesARealRequest(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name   string
 		status int
@@ -90,6 +92,7 @@ func TestEgressTestWithoutConfiguredRouterMakesARealRequest(t *testing.T) {
 }
 
 func TestEgressTestReusesRedirectConnectionAndClosesIt(t *testing.T) {
+	t.Parallel()
 	var connections atomic.Int64
 	closed := make(chan struct{}, 1)
 	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +145,7 @@ func TestEgressTestReusesRedirectConnectionAndClosesIt(t *testing.T) {
 }
 
 func TestEgressTestRejectsInterruptedResponse(t *testing.T) {
+	t.Parallel()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "1024")
 		w.WriteHeader(http.StatusOK)
@@ -166,6 +170,7 @@ func TestEgressTestRejectsInterruptedResponse(t *testing.T) {
 }
 
 func TestEgressTestMeasuresIdentityBytes(t *testing.T) {
+	t.Parallel()
 	encoding := make(chan string, 1)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		encoding <- r.Header.Get("Accept-Encoding")
@@ -175,7 +180,7 @@ func TestEgressTestMeasuresIdentityBytes(t *testing.T) {
 			writer := gzip.NewWriter(&compressed)
 			_, _ = writer.Write(bytes.Repeat([]byte("x"), probeSampleBytes))
 			_ = writer.Close()
-			ticker := time.NewTicker(100 * time.Millisecond)
+			ticker := time.NewTicker(10 * time.Millisecond)
 			defer ticker.Stop()
 			for compressed.Len() > 0 {
 				select {
@@ -193,8 +198,8 @@ func TestEgressTestMeasuresIdentityBytes(t *testing.T) {
 			return
 		}
 
-		chunk := bytes.Repeat([]byte("x"), 16<<10)
-		ticker := time.NewTicker(250 * time.Millisecond)
+		chunk := bytes.Repeat([]byte("x"), 1<<10)
+		ticker := time.NewTicker(15 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -212,10 +217,13 @@ func TestEgressTestMeasuresIdentityBytes(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	server := &Server{deps: Deps{
-		Cfg:     configForEgressTest(),
-		Allowed: map[string]struct{}{"127.0.0.1": {}},
-	}}
+	server := &Server{
+		probeWindow: 100 * time.Millisecond,
+		deps: Deps{
+			Cfg:     configForEgressTest(),
+			Allowed: map[string]struct{}{"127.0.0.1": {}},
+		},
+	}
 	request := httptest.NewRequest(http.MethodPost, "/v1/admin/egress/test", strings.NewReader(`{"target":"source","url":"`+origin.URL+`"}`))
 	request = request.WithContext(context.WithValue(request.Context(), principalKey, requestPrincipal{Kind: "session", Role: "admin"}))
 	response := httptest.NewRecorder()
@@ -260,6 +268,7 @@ func TestEgressTestReturnsDNSOutcomeForInvalidDomain(t *testing.T) {
 }
 
 func TestEgressProbeFailurePrioritizesNetworkErrors(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name string
 		err  error
@@ -277,6 +286,7 @@ func TestEgressProbeFailurePrioritizesNetworkErrors(t *testing.T) {
 }
 
 func TestEgressTestPresetCannotOverrideItsDestination(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"public", "bing"} {
 		t.Run(target, func(t *testing.T) {
 			var originHit atomic.Bool
@@ -601,6 +611,7 @@ func configForEgressTest(allowedHosts ...string) config.File {
 }
 
 func TestChannelUpsertRequestKeepsFlatChannelAndEgressFields(t *testing.T) {
+	t.Parallel()
 	var request channelUpsertRequest
 	if err := json.Unmarshal([]byte(`{
 		"id":"demo","title":"Demo","source_url":"https://example.com/live.mpd","ingress":"dash",

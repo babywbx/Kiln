@@ -21,18 +21,21 @@ func TestRunRequiresExplicitConfig(t *testing.T) {
 }
 
 func TestRunAllowsVersionWithoutConfig(t *testing.T) {
+	t.Parallel()
 	if code := run([]string{"-version"}); code != 0 {
 		t.Fatalf("run -version returned %d, want 0", code)
 	}
 }
 
 func TestRunAllowsHelpWithoutConfig(t *testing.T) {
+	t.Parallel()
 	if code := run([]string{"-h"}); code != 0 {
 		t.Fatalf("run -h returned %d, want 0", code)
 	}
 }
 
 func TestRunAllowsHealthcheckWithoutConfig(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -44,6 +47,7 @@ func TestRunAllowsHealthcheckWithoutConfig(t *testing.T) {
 }
 
 func TestLocalHealthcheck(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		tls    bool
@@ -58,6 +62,7 @@ func TestLocalHealthcheck(t *testing.T) {
 		{"plain redirect", false, 301, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var requests atomic.Int32
 			s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				requests.Add(1)
@@ -87,11 +92,12 @@ func TestLocalHealthcheck(t *testing.T) {
 }
 
 func TestLocalHealthcheckRespectsDeadline(t *testing.T) {
+	t.Parallel()
 	s := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	}))
 	defer s.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	err := probeLocalHealth(ctx, s.Listener.Addr().(*net.TCPAddr).Port)
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -100,6 +106,7 @@ func TestLocalHealthcheckRespectsDeadline(t *testing.T) {
 }
 
 func TestLocalHealthcheckDoesNotDowngradeOnTLSFailure(t *testing.T) {
+	t.Parallel()
 	var connections atomic.Int32
 	s := httptest.NewUnstartedServer(http.NotFoundHandler())
 	s.Config.ConnState = func(_ net.Conn, state http.ConnState) {

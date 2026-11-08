@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -23,19 +24,28 @@ import (
 	"github.com/babywbx/kiln/modules/version"
 )
 
+var (
+	hdrNosniff    = []string{"nosniff"}
+	hdrNoReferrer = []string{"no-referrer"}
+	hdrNoStore    = []string{"no-store"}
+	hdrJSONUTF8   = []string{"application/json; charset=utf-8"}
+	hdrM3UUTF8    = []string{"application/vnd.apple.mpegurl; charset=utf-8"}
+)
+
 type Server struct {
 	log  *slog.Logger
 	mux  *http.ServeMux
 	http *http.Server
 
-	cfg      config.File
-	catalog  *staticcatalog.Service
-	sessions *session.Manager
-	observe  *observe.Service
-	playback *playback.Handler
-	cancel   context.CancelFunc
-	auth     *auth.Service
-	login    *security.Limiter
+	cfg         config.File
+	publicHosts []string
+	catalog     *staticcatalog.Service
+	sessions    *session.Manager
+	observe     *observe.Service
+	playback    *playback.Handler
+	cancel      context.CancelFunc
+	auth        *auth.Service
+	login       *security.Limiter
 }
 
 type requestContextKey int
@@ -70,7 +80,8 @@ func New(cfg config.File, log *slog.Logger) (*Server, error) {
 	sessions.Start(lifecycle)
 	mux := http.NewServeMux()
 	server := &Server{
-		log: log, mux: mux, cfg: cfg, catalog: catalog, sessions: sessions,
+		log: log, mux: mux, cfg: cfg, publicHosts: security.NormalizePublicHosts(cfg.Security.PublicHosts),
+		catalog: catalog, sessions: sessions,
 		observe: metrics, cancel: cancel,
 		auth: authService, login: security.NewLimiter(cfg.Auth.LoginRatePerMin),
 	}
@@ -153,15 +164,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Cache-Control", "no-store")
+		h := w.Header()
+		h["X-Content-Type-Options"] = hdrNosniff
+		h["Referrer-Policy"] = hdrNoReferrer
+		h["Cache-Control"] = hdrNoStore
 		security.ApplyCORS(w, r, s.cfg.Security.CORSOrigins)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		if !security.IsLocalHealthRequest(r) && !security.RequestHostAllowed(r, s.cfg.Security.PublicHosts) {
+		if len(s.publicHosts) > 0 && !security.IsLocalHealthRequest(r) && !security.RequestHostAllowedNormalized(r, s.publicHosts) {
 			writeAppError(w, apperr.New(apperr.CodeForbidden, http.StatusForbidden, "host not allowed"))
 			return
 		}
@@ -182,14 +194,15 @@ func (s *Server) handlePlaylist(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	body := s.catalog.Playlist(channels, playToken(r))
-	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	h := w.Header()
+	h["Content-Type"] = hdrM3UUTF8
+	h["Cache-Control"] = hdrNoStore
 	_, _ = io.WriteString(w, body)
 	s.observe.AddBytesOut(int64(len(body)))
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header()["Content-Type"] = hdrJSONUTF8
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
@@ -236,8 +249,38 @@ func (s *Server) authorizeChannel(r *http.Request, channelID string) error {
 }
 
 func playToken(r *http.Request) string {
-	if token := auth.BearerToken(r.Header.Get("Authorization")); token != "" {
-		return token
+	if values := r.Header["Authorization"]; len(values) > 0 {
+		if token := auth.BearerToken(values[0]); token != "" {
+			return token
+		}
 	}
-	return r.URL.Query().Get("token")
+	if raw := r.URL.RawQuery; raw != "" && strings.Contains(raw, "token") {
+		for raw != "" {
+			var part string
+			part, raw, _ = strings.Cut(raw, "&")
+			if part == "" {
+				continue
+			}
+			k, v, _ := strings.Cut(part, "=")
+			if strings.IndexByte(k, '%') >= 0 || strings.IndexByte(k, '+') >= 0 {
+				var err error
+				k, err = url.QueryUnescape(k)
+				if err != nil {
+					continue
+				}
+			}
+			if k != "token" {
+				continue
+			}
+			if strings.IndexByte(v, '%') >= 0 || strings.IndexByte(v, '+') >= 0 {
+				unescaped, err := url.QueryUnescape(v)
+				if err != nil {
+					continue
+				}
+				return unescaped
+			}
+			return v
+		}
+	}
+	return ""
 }
