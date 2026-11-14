@@ -197,8 +197,14 @@ cleanup() {
   fi
   if [ -n "$SERVER_PID" ]; then
     kill "$SERVER_PID" >/dev/null 2>&1 || true
-    sleep 1
-    kill -9 "$SERVER_PID" >/dev/null 2>&1 || true
+    stop_attempt=1
+    while [ "$stop_attempt" -le 10 ] && kill -0 "$SERVER_PID" >/dev/null 2>&1; do
+      sleep 0.1
+      stop_attempt=$((stop_attempt + 1))
+    done
+    if kill -0 "$SERVER_PID" >/dev/null 2>&1; then
+      kill -9 "$SERVER_PID" >/dev/null 2>&1 || true
+    fi
     wait "$SERVER_PID" 2>/dev/null || true
   fi
   if [ "$KEEP" = 1 ]; then

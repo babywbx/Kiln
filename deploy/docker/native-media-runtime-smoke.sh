@@ -28,9 +28,7 @@ PROBE_VOLUME=kiln-$SMOKE_VARIANT-probe-$RUN_ID
 
 cleanup() {
   docker rm -f "$ORIGIN" "$SERVER" "$PERF_SERVER" >/dev/null 2>&1 || true
-  docker volume rm -f "$DATA_VOLUME" >/dev/null 2>&1 || true
-  docker volume rm -f "$PERF_DATA_VOLUME" >/dev/null 2>&1 || true
-  docker volume rm -f "$PROBE_VOLUME" >/dev/null 2>&1 || true
+  docker volume rm -f "$DATA_VOLUME" "$PERF_DATA_VOLUME" "$PROBE_VOLUME" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
@@ -55,6 +53,22 @@ check_health() {
   esac
 }
 
+wait_endpoint() {
+  target_container=$1
+  attempt=1
+  while [ "$attempt" -le 75 ]; do
+    if check_health "$target_container" readyz >/dev/null 2>&1; then
+      return 0
+    fi
+    if [ "$attempt" -eq 75 ]; then
+      docker logs "$target_container"
+      return 1
+    fi
+    attempt=$((attempt + 1))
+    sleep 0.2
+  done
+}
+
 docker network create "$NETWORK" >/dev/null
 docker volume create "$DATA_VOLUME" >/dev/null
 docker volume create "$PROBE_VOLUME" >/dev/null
@@ -74,40 +88,45 @@ docker run -d --name "$SERVER" --network "$NETWORK" \
   -v "$ROOT/deploy/docker/core-smoke.keys:/etc/kiln/kiln.keys:ro" \
   "$IMAGE" >/dev/null
 
-attempt=1
-while [ "$attempt" -le 15 ]; do
-  if docker run --rm --network "container:$SERVER" "$BUSYBOX_IMAGE" \
-    wget -q -O /dev/null http://127.0.0.1:8080/readyz; then
-    break
-  fi
-  if [ "$attempt" -eq 15 ]; then
-    docker logs "$SERVER"
-    exit 1
-  fi
-  attempt=$((attempt + 1))
-  sleep 1
-done
-
+wait_endpoint "$SERVER"
 check_health "$SERVER" healthz
+
 logs=$(docker logs "$SERVER" 2>&1)
 if [ "$CHECK_RESOURCES" = "1" ]; then
-  printf '%s\n' "$logs" | grep -q 'resource_constrained=true'
-  printf '%s\n' "$logs" | grep -q "resource_profile=$EXPECTED_PROFILE"
-  printf '%s\n' "$logs" | grep -q "memory_limit_mb=$EXPECTED_MEMORY_LIMIT_MB"
-  printf '%s\n' "$logs" | grep -q "inflight_mb=$EXPECTED_INFLIGHT_MB"
-  printf '%s\n' "$logs" | grep -q "max_segment_mb=$EXPECTED_MAX_SEGMENT_MB"
-  printf '%s\n' "$logs" | grep -q "gc_percent=$EXPECTED_GC_PERCENT"
-  printf '%s\n' "$logs" | grep -q 'drop_file_cache=true'
+  for expected in \
+    'resource_constrained=true' \
+    "resource_profile=$EXPECTED_PROFILE" \
+    "memory_limit_mb=$EXPECTED_MEMORY_LIMIT_MB" \
+    "inflight_mb=$EXPECTED_INFLIGHT_MB" \
+    "max_segment_mb=$EXPECTED_MAX_SEGMENT_MB" \
+    "gc_percent=$EXPECTED_GC_PERCENT" \
+    'drop_file_cache=true'
+  do
+    case "$logs" in
+      *"$expected"*) ;;
+      *)
+        echo "FATAL: $SERVER missing expected log: $expected" >&2
+        printf '%s\n' "$logs" >&2
+        exit 1
+        ;;
+    esac
+  done
 fi
-iteration=1
-while [ "$iteration" -le "$ITERATIONS" ]; do
-  docker run --rm --network "$NETWORK" -v "$ROOT:/src:ro" "$BUSYBOX_IMAGE" \
-    sh /src/deploy/docker/native-media-chain-smoke.sh "http://$SERVER:8080"
-  iteration=$((iteration + 1))
-done
 
-process=$(docker run --rm --pid "container:$SERVER" "$BUSYBOX_IMAGE" \
-  sh -c "tr '\\000' ' ' < /proc/1/cmdline")
+docker run --rm --network "$NETWORK" -v "$ROOT:/src:ro" \
+  -e ITERATIONS="$ITERATIONS" -e TARGET="http://$SERVER:8080" "$BUSYBOX_IMAGE" \
+  sh -ec '
+    iteration=1
+    while [ "$iteration" -le "$ITERATIONS" ]; do
+      sh /src/deploy/docker/native-media-chain-smoke.sh "$TARGET"
+      iteration=$((iteration + 1))
+    done
+  '
+
+proc_info=$(docker run --rm --pid "container:$SERVER" "$BUSYBOX_IMAGE" \
+  sh -c 'tr "\000" " " < /proc/1/cmdline; printf "\n"; awk "/^VmRSS:/ { print \$2; exit }" /proc/1/status')
+process=$(printf '%s\n' "$proc_info" | sed -n '1p')
+rss_kb=$(printf '%s\n' "$proc_info" | sed -n '2p')
 case "$process" in
   *"/usr/local/bin/kiln"*) ;;
   *)
@@ -116,26 +135,27 @@ case "$process" in
     ;;
 esac
 if [ "$CHECK_RESOURCES" = "1" ]; then
-  rss_kb=$(docker run --rm --pid "container:$SERVER" "$BUSYBOX_IMAGE" \
-    awk '/^VmRSS:/ { print $2; exit }' /proc/1/status)
   if [ -z "$rss_kb" ] || [ "$rss_kb" -gt "$MAX_RSS_KB" ]; then
     echo "FATAL: $SMOKE_VARIANT RSS is ${rss_kb:-unknown} KiB, want <= $MAX_RSS_KB KiB" >&2
     exit 1
   fi
   echo "${SMOKE_VARIANT}_rss=$rss_kb KiB"
 
-  current_bytes=$(docker exec "$SERVER" /probe/loader --library-path /probe/lib \
-    /probe/busybox cat /sys/fs/cgroup/memory.current)
-  peak_bytes=$(docker exec "$SERVER" /probe/loader --library-path /probe/lib \
-    /probe/busybox cat /sys/fs/cgroup/memory.peak)
-  anon_bytes=$(docker exec "$SERVER" /probe/loader --library-path /probe/lib \
-    /probe/busybox awk '$1 == "anon" { print $2 }' /sys/fs/cgroup/memory.stat)
-  file_bytes=$(docker exec "$SERVER" /probe/loader --library-path /probe/lib \
-    /probe/busybox awk '$1 == "file" { print $2 }' /sys/fs/cgroup/memory.stat)
-  oom_events=$(docker exec "$SERVER" /probe/loader --library-path /probe/lib \
-    /probe/busybox awk '$1 == "oom" { print $2 }' /sys/fs/cgroup/memory.events)
-  oom_kills=$(docker exec "$SERVER" /probe/loader --library-path /probe/lib \
-    /probe/busybox awk '$1 == "oom_kill" { print $2 }' /sys/fs/cgroup/memory.events)
+  cgroup_metrics=$(docker exec "$SERVER" /probe/loader --library-path /probe/lib \
+    /probe/busybox awk '
+      FILENAME == "/sys/fs/cgroup/memory.current" { current = $1 }
+      FILENAME == "/sys/fs/cgroup/memory.peak" { peak = $1 }
+      FILENAME == "/sys/fs/cgroup/memory.stat" && $1 == "anon" { anon = $2 }
+      FILENAME == "/sys/fs/cgroup/memory.stat" && $1 == "file" { file = $2 }
+      FILENAME == "/sys/fs/cgroup/memory.events" && $1 == "oom" { oom = $2 }
+      FILENAME == "/sys/fs/cgroup/memory.events" && $1 == "oom_kill" { oom_kill = $2 }
+      END { printf "%s %s %s %s %s %s\n", current, peak, anon, file, oom, oom_kill }
+    ' /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.stat /sys/fs/cgroup/memory.events)
+  IFS=' ' read -r current_bytes peak_bytes anon_bytes file_bytes oom_events oom_kills <<EOF
+$cgroup_metrics
+EOF
+  oom_events=${oom_events:-0}
+  oom_kills=${oom_kills:-0}
   if [ -z "$current_bytes" ] || [ -z "$peak_bytes" ] ||
     [ -z "$anon_bytes" ] || [ -z "$file_bytes" ]; then
     echo "FATAL: cgroup memory metrics are unavailable" >&2
@@ -165,20 +185,16 @@ docker run -d --name "$PERF_SERVER" --network "$NETWORK" --read-only \
   -v "$ROOT/deploy/docker/core-smoke.toml:/etc/kiln/kiln.toml:ro" \
   -v "$ROOT/deploy/docker/core-smoke.keys:/etc/kiln/kiln.keys:ro" \
   "$IMAGE" >/dev/null
-attempt=1
-while [ "$attempt" -le 15 ]; do
-  if check_health "$PERF_SERVER" readyz; then
-    break
-  fi
-  if [ "$attempt" -eq 15 ]; then
-    docker logs "$PERF_SERVER"
-    exit 1
-  fi
-  attempt=$((attempt + 1))
-  sleep 1
-done
+wait_endpoint "$PERF_SERVER"
 performance_logs=$(docker logs "$PERF_SERVER" 2>&1)
-printf '%s\n' "$performance_logs" | grep -q 'resource_mode=performance'
-printf '%s\n' "$performance_logs" | grep -q 'resource_constrained=false'
-printf '%s\n' "$performance_logs" | grep -q 'drop_file_cache=false'
+for expected in 'resource_mode=performance' 'resource_constrained=false' 'drop_file_cache=false'; do
+  case "$performance_logs" in
+    *"$expected"*) ;;
+    *)
+      echo "FATAL: $PERF_SERVER missing expected log: $expected" >&2
+      printf '%s\n' "$performance_logs" >&2
+      exit 1
+      ;;
+  esac
+done
 echo "RESULT: PASS - $SMOKE_VARIANT fixture smoke and cgroup instrumentation hold."

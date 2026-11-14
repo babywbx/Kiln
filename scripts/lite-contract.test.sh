@@ -19,12 +19,14 @@ case "$version_output" in
 esac
 
 build_info=$(go version -m "$BINARY")
-for forbidden in modernc.org/sqlite go.opentelemetry.io/ google.golang.org/grpc google.golang.org/protobuf; do
-  if printf '%s\n' "$build_info" | grep -Fq "$forbidden"; then
-    echo "lite binary contains forbidden dependency: $forbidden" >&2
-    exit 1
-  fi
-done
+if printf '%s\n' "$build_info" | grep -Eq 'modernc\.org/sqlite|go\.opentelemetry\.io/|google\.golang\.org/grpc|google\.golang\.org/protobuf'; then
+  for forbidden in modernc.org/sqlite go.opentelemetry.io/ google.golang.org/grpc google.golang.org/protobuf; do
+    if printf '%s\n' "$build_info" | grep -Fq "$forbidden"; then
+      echo "lite binary contains forbidden dependency: $forbidden" >&2
+      exit 1
+    fi
+  done
+fi
 
 size=$(wc -c < "$BINARY" | tr -d ' ')
 if [ "$size" -gt "$MAX_BYTES" ]; then

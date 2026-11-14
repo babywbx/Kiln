@@ -15,8 +15,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+IMAGE_META=$(docker image inspect "$IMAGE" --format 'USER={{.Config.User}}
+SIZE={{.Size}}
+HEALTHCHECK={{json .Config.Healthcheck.Test}}
+{{range $k, $v := .Config.Labels}}LABEL:{{$k}}={{$v}}
+{{end}}')
+
+meta_value() {
+  awk -v prefix="$1=" 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); found = 1; exit } END { if (!found) print "" }' <<EOF
+$IMAGE_META
+EOF
+}
+
 label() {
-  docker image inspect "$IMAGE" --format "{{ index .Config.Labels \"$1\" }}"
+  meta_value "LABEL:$1"
 }
 
 expect_label() {
@@ -62,13 +74,13 @@ expect_label io.kiln.available.epg false
 expect_label io.kiln.available.ffmpeg false
 expect_label io.kiln.available.telemetry false
 
-user=$(docker image inspect "$IMAGE" --format '{{.Config.User}}')
+user=$(meta_value USER)
 if [ "$user" != "999:999" ]; then
   echo "FATAL: $IMAGE runs as $user, want 999:999" >&2
   exit 1
 fi
 
-healthcheck=$(docker image inspect "$IMAGE" --format '{{json .Config.Healthcheck.Test}}')
+healthcheck=$(meta_value HEALTHCHECK)
 expected_healthcheck='["CMD","/usr/local/bin/kiln","-healthcheck","http://127.0.0.1:8080/healthz"]'
 if [ "$healthcheck" != "$expected_healthcheck" ]; then
   echo "FATAL: unexpected lite healthcheck: $healthcheck" >&2
@@ -87,12 +99,14 @@ if [ "$binary_size" -gt "$MAX_BINARY_BYTES" ]; then
   exit 1
 fi
 build_info=$(go version -m "$temporary/kiln")
-for forbidden in modernc.org/sqlite go.opentelemetry.io/ google.golang.org/grpc google.golang.org/protobuf; do
-  if printf '%s\n' "$build_info" | grep -Fq "$forbidden"; then
-    echo "FATAL: lite binary contains forbidden dependency: $forbidden" >&2
-    exit 1
-  fi
-done
+if printf '%s\n' "$build_info" | grep -Eq 'modernc\.org/sqlite|go\.opentelemetry\.io/|google\.golang\.org/grpc|google\.golang\.org/protobuf'; then
+  for forbidden in modernc.org/sqlite go.opentelemetry.io/ google.golang.org/grpc google.golang.org/protobuf; do
+    if printf '%s\n' "$build_info" | grep -Fq "$forbidden"; then
+      echo "FATAL: lite binary contains forbidden dependency: $forbidden" >&2
+      exit 1
+    fi
+  done
+fi
 
 for required in etc/passwd etc/group etc/ssl/certs/ca-certificates.crt usr/local/bin/kiln; do
   if ! grep -qx "$required" "$temporary/rootfs"; then
@@ -105,7 +119,7 @@ if grep -Eq '(^|/)(bin/sh|bin/busybox|usr/local/bin/ffmpeg)$' "$temporary/rootfs
   exit 1
 fi
 
-image_size=$(docker image inspect "$IMAGE" --format '{{.Size}}')
+image_size=$(meta_value SIZE)
 if [ "$image_size" -gt "$MAX_IMAGE_BYTES" ]; then
   echo "FATAL: lite image is too large: $image_size > $MAX_IMAGE_BYTES bytes" >&2
   exit 1

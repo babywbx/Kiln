@@ -5,9 +5,39 @@ CORE_IMAGE="${1:-kiln:core}"
 FULL_IMAGE="${2:-kiln:full}"
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 
+inspect_image() {
+  docker image inspect "$1" --format 'USER={{.Config.User}}
+SIZE={{.Size}}
+HEALTHCHECK={{json .Config.Healthcheck.Test}}
+{{range $k, $v := .Config.Labels}}LABEL:{{$k}}={{$v}}
+{{end}}'
+}
+
+meta_value() {
+  awk -v prefix="$2=" 'index($0, prefix) == 1 { print substr($0, length(prefix) + 1); found = 1; exit } END { if (!found) print "" }' <<EOF
+$1
+EOF
+}
+
+CORE_META="$(inspect_image "$CORE_IMAGE")"
+FULL_META="$(inspect_image "$FULL_IMAGE")"
+
+meta_for() {
+  if [ "$1" = "$CORE_IMAGE" ]; then
+    printf '%s\n' "$CORE_META"
+  else
+    printf '%s\n' "$FULL_META"
+  fi
+}
+
+label() {
+  meta_value "$(meta_for "$1")" "LABEL:$2"
+}
+
 check_health() (
   image=$1
-  probe=$(docker image inspect "$image" --format '{{json .Config.Healthcheck.Test}}')
+  meta=$2
+  probe=$(meta_value "$meta" HEALTHCHECK)
   if [ "$probe" != '["CMD","/usr/local/bin/kiln","-healthcheck","local"]' ]; then
     echo "FATAL: $image must run the built-in local probe directly" >&2
     exit 1
@@ -22,19 +52,21 @@ check_health() (
   ' EXIT
   trap 'exit 1' HUP INT TERM
   id=$(docker run --rm -d --cidfile "$tmp/cid" --init=false --network none --read-only --pids-limit 64 \
-    --health-interval=1s --health-start-period=1s \
+    --health-interval=200ms --health-start-period=200ms \
     --tmpfs /var/lib/kiln/data:uid=999,gid=999,mode=0700 \
     -v "$ROOT/deploy/docker/resource-smoke.toml:/etc/kiln/kiln.toml:ro" "$image")
-  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  attempt=1
+  while [ "$attempt" -le 75 ]; do
     checks=$(docker inspect -f '{{range .State.Health.Log}}{{.ExitCode}} {{end}}' "$id")
     case " $checks" in
       *" 0 0 0 ") break ;;
     esac
-    if [ "$attempt" = 15 ]; then
+    if [ "$attempt" = 75 ]; then
       echo "FATAL: $image did not pass three consecutive health checks" >&2
       exit 1
     fi
-    sleep 1
+    attempt=$((attempt + 1))
+    sleep 0.2
   done
   test "$(docker exec "$id" cat /proc/1/comm)" = kiln
   states=$(docker exec "$id" ps -o stat)
@@ -43,10 +75,6 @@ check_health() (
     exit 1
   fi
 )
-
-label() {
-  docker image inspect "$1" --format "{{ index .Config.Labels \"$2\" }}"
-}
 
 expect_label() {
   image="$1"
@@ -129,12 +157,13 @@ if [ "$core_base" != "$full_base" ]; then
 fi
 
 for image in "$CORE_IMAGE" "$FULL_IMAGE"; do
-  user="$(docker image inspect "$image" --format '{{.Config.User}}')"
+  meta="$(meta_for "$image")"
+  user="$(meta_value "$meta" USER)"
   if [ "$user" != "kiln" ]; then
     echo "FATAL: $image runs as $user, want kiln" >&2
     exit 1
   fi
-  check_health "$image"
+  check_health "$image" "$meta"
 done
 
 docker run --rm --entrypoint /bin/sh "$CORE_IMAGE" -ec '
@@ -157,8 +186,8 @@ docker run --rm --entrypoint /bin/sh "$FULL_IMAGE" -ec '
   grep -qx "packager_default=auto" /usr/local/share/kiln/build-verified
 '
 
-core_size="$(docker image inspect "$CORE_IMAGE" --format '{{.Size}}')"
-full_size="$(docker image inspect "$FULL_IMAGE" --format '{{.Size}}')"
+core_size="$(meta_value "$CORE_META" SIZE)"
+full_size="$(meta_value "$FULL_META" SIZE)"
 if [ "$core_size" -ge "$full_size" ]; then
   echo "FATAL: core image is not smaller than full ($core_size >= $full_size)" >&2
   exit 1

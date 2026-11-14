@@ -32,17 +32,17 @@ docker run -d --name "$CONTAINER" \
   "$IMAGE" >/dev/null
 
 attempt=1
-while [ "$attempt" -le 15 ]; do
+while [ "$attempt" -le 75 ]; do
   if docker exec "$CONTAINER" wget -q -O /dev/null \
     http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
     break
   fi
-  if [ "$attempt" -eq 15 ]; then
+  if [ "$attempt" -eq 75 ]; then
     docker logs "$CONTAINER" >&2
     exit 1
   fi
   attempt=$((attempt + 1))
-  sleep 1
+  sleep 0.2
 done
 
 logs=$(docker logs "$CONTAINER" 2>&1)
@@ -57,11 +57,14 @@ for value in \
   'ffmpeg_scope=subprocess' \
   'advisory_only=true'
 do
-  if ! printf '%s\n' "$logs" | grep -Fq "$value"; then
-    echo "$CONTAINER: missing log value: $value" >&2
-    printf '%s\n' "$logs" >&2
-    exit 1
-  fi
+  case "$logs" in
+    *"$value"*) ;;
+    *)
+      echo "$CONTAINER: missing log value: $value" >&2
+      printf '%s\n' "$logs" >&2
+      exit 1
+      ;;
+  esac
 done
 
 echo 'RESULT: PASS - full image reports FFmpeg memory as advisory-only.'

@@ -2,9 +2,6 @@
 
 set -eu
 
-SELF="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
-BASE_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-
 fake_curl() {
 	out=""
 	url=""
@@ -42,7 +39,7 @@ fake_curl() {
 		;;
 	*.tar.gz)
 		if [ "$head" = 1 ]; then
-			sleep "${KILN_TEST_PROBE_DELAY:-0}"
+			[ -z "${KILN_TEST_PROBE_DELAY:-}" ] || [ "${KILN_TEST_PROBE_DELAY:-0}" = 0 ] || sleep "$KILN_TEST_PROBE_DELAY"
 		else
 			cp "$KILN_TEST_ARCHIVE" "$out"
 		fi
@@ -91,7 +88,7 @@ fake_wget() {
 		;;
 	*.tar.gz)
 		if [ "$spider" = 1 ]; then
-			sleep "${KILN_TEST_PROBE_DELAY:-0}"
+			[ -z "${KILN_TEST_PROBE_DELAY:-}" ] || [ "${KILN_TEST_PROBE_DELAY:-0}" = 0 ] || sleep "$KILN_TEST_PROBE_DELAY"
 		else
 			cp "$KILN_TEST_ARCHIVE" "$out"
 		fi
@@ -143,7 +140,7 @@ fake_binary() {
 	printf 'kiln version=%s commit=test built_at=test variant=%s\n' "$version" "$variant"
 }
 
-case "$(basename -- "$0")" in
+case "${0##*/}" in
 curl) fake_curl "$@"; exit ;;
 uname) fake_uname "$@"; exit ;;
 wget) fake_wget "$@"; exit ;;
@@ -153,13 +150,29 @@ chown) exit ;;
 kiln | kiln-lite | .kiln.new.*) fake_binary "$@"; exit ;;
 esac
 
-HERE="$(dirname -- "$SELF")"
+SELF="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/${0##*/}"
+BASE_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+HERE="${SELF%/*}"
 INSTALLER="$HERE/../install.sh"
 RELEASE_WORKFLOW="$HERE/../.github/workflows/release.yml"
 CI_WORKFLOW="$HERE/../.github/workflows/ci.yml"
 TEST_SHELL="${TEST_SHELL:-/bin/sh}"
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kiln-install-test.XXXXXX")"
 trap 'rm -rf "$TEST_ROOT"' EXIT HUP INT TERM
+
+SHARED_DIR="$TEST_ROOT/shared"
+SHARED_ARCHIVE="$SHARED_DIR/kiln_1.2.3_linux_amd64.tar.gz"
+SHARED_SUMS="$SHARED_DIR/SHA256SUMS"
+mkdir -p "$SHARED_DIR/stage"
+cp "$SELF" "$SHARED_DIR/stage/kiln"
+chmod 0755 "$SHARED_DIR/stage/kiln"
+tar -czf "$SHARED_ARCHIVE" -C "$SHARED_DIR/stage" kiln
+if command -v sha256sum >/dev/null 2>&1; then
+	SHARED_HASH="$(sha256sum "$SHARED_ARCHIVE" | awk '{print $1}')"
+else
+	SHARED_HASH="$(shasum -a 256 "$SHARED_ARCHIVE" | awk '{print $1}')"
+fi
+printf '%s  kiln_1.2.3_linux_amd64.tar.gz\n' "$SHARED_HASH" >"$SHARED_SUMS"
 
 fail() {
 	printf 'not ok - %s\n' "$1" >&2
@@ -168,20 +181,30 @@ fail() {
 
 make_case() {
 	case_dir="$TEST_ROOT/$1"
-	mkdir -p "$case_dir/fakebin" "$case_dir/home" "$case_dir/stage" "$case_dir/target" "$case_dir/tmp"
-	cp "$SELF" "$case_dir/stage/kiln"
-	chmod 0755 "$case_dir/stage/kiln"
-	archive="$case_dir/kiln_1.2.3_linux_amd64.tar.gz"
-	tar -czf "$archive" -C "$case_dir/stage" kiln
-	if command -v sha256sum >/dev/null 2>&1; then
-		hash="$(sha256sum "$archive" | awk '{print $1}')"
-	else
-		hash="$(shasum -a 256 "$archive" | awk '{print $1}')"
-	fi
-	printf '%s  %s\n' "$hash" "$(basename -- "$archive")" >"$case_dir/SHA256SUMS"
+	mkdir -p "$case_dir/fakebin" "$case_dir/home" "$case_dir/target" "$case_dir/tmp"
+	ln "$SHARED_ARCHIVE" "$case_dir/kiln_1.2.3_linux_amd64.tar.gz" 2>/dev/null ||
+		cp "$SHARED_ARCHIVE" "$case_dir/kiln_1.2.3_linux_amd64.tar.gz"
+	ln "$SHARED_SUMS" "$case_dir/SHA256SUMS" 2>/dev/null ||
+		cp "$SHARED_SUMS" "$case_dir/SHA256SUMS"
 	ln -s "$SELF" "$case_dir/fakebin/curl"
 	ln -s "$SELF" "$case_dir/fakebin/uname"
 	printf '%s\n' "$case_dir"
+}
+
+case_env() {
+	dir="$1"
+	shift
+	env \
+		HOME="$dir/home" \
+		PATH="$dir/fakebin:$BASE_PATH" \
+		TMPDIR="$dir/tmp" \
+		NO_COLOR=1 \
+		KILN_YES=1 \
+		KILN_TEST_ARCHIVE="$dir/kiln_1.2.3_linux_amd64.tar.gz" \
+		KILN_TEST_SUMS="$dir/SHA256SUMS" \
+		KILN_TEST_RELEASE_VERSION=1.2.3 \
+		KILN_TEST_RELEASE_VARIANT=full \
+		"$@"
 }
 
 link_base_tools() {
@@ -196,17 +219,7 @@ test_direct_probe_skips_mirrors() {
 	case_dir="$(make_case direct-probe)"
 	: >"$case_dir/requests"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
-		KILN_TEST_LOG="$case_dir/requests" \
+	case_env "$case_dir" KILN_TEST_LOG="$case_dir/requests" \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 0 ] || fail "direct install returned $status"
@@ -221,18 +234,7 @@ test_mirror_archive_uses_canonical_checksum() {
 	case_dir="$(make_case mirror-archive)"
 	: >"$case_dir/requests"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
-		KILN_TEST_DIRECT_PROBE_FAIL=1 \
-		KILN_TEST_LOG="$case_dir/requests" \
+	case_env "$case_dir" KILN_TEST_DIRECT_PROBE_FAIL=1 KILN_TEST_LOG="$case_dir/requests" \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 0 ] || fail "mirror archive install returned $status"
@@ -249,19 +251,7 @@ test_missing_canonical_checksum_fails_closed() {
 	case_dir="$(make_case missing-canonical-sums)"
 	: >"$case_dir/requests"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
-		KILN_TEST_DIRECT_PROBE_FAIL=1 \
-		KILN_TEST_CANONICAL_SUMS_FAIL=1 \
-		KILN_TEST_LOG="$case_dir/requests" \
+	case_env "$case_dir" KILN_TEST_DIRECT_PROBE_FAIL=1 KILN_TEST_CANONICAL_SUMS_FAIL=1 KILN_TEST_LOG="$case_dir/requests" \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 3 ] || fail "missing canonical checksum returned $status"
@@ -276,18 +266,7 @@ test_missing_canonical_metadata_fails_closed() {
 	case_dir="$(make_case missing-canonical-metadata)"
 	: >"$case_dir/requests"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
-		KILN_TEST_CANONICAL_METADATA_FAIL=1 \
-		KILN_TEST_LOG="$case_dir/requests" \
+	case_env "$case_dir" KILN_TEST_CANONICAL_METADATA_FAIL=1 KILN_TEST_LOG="$case_dir/requests" \
 		"$TEST_SHELL" "$INSTALLER" --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 3 ] || fail "missing canonical release metadata returned $status"
@@ -302,17 +281,7 @@ test_failed_binary_preserves_existing_target() {
 	case_dir="$(make_case staged-check)"
 	printf 'old binary\n' >"$case_dir/target/kiln"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
-		KILN_TEST_BINARY_FAIL=1 \
+	case_env "$case_dir" KILN_TEST_BINARY_FAIL=1 \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" != 0 ] || fail "installer accepted a binary that failed its version check"
@@ -327,16 +296,7 @@ test_binary_directory_is_rejected() {
 	case_dir="$(make_case binary-directory)"
 	mkdir "$case_dir/target/kiln"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
+	case_env "$case_dir" \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 1 ] || fail "installer accepted a directory as the target binary"
@@ -352,17 +312,7 @@ test_wrong_binary_version_preserves_existing_target() {
 	printf 'old binary\n' >"$case_dir/target/kiln"
 	chmod 0755 "$case_dir/target/kiln"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
-		KILN_TEST_BINARY_VERSION=9.9.9 \
+	case_env "$case_dir" KILN_TEST_BINARY_VERSION=9.9.9 \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 1 ] || fail "installer accepted a binary with the wrong version"
@@ -375,17 +325,7 @@ test_wrong_binary_variant_preserves_existing_target() {
 	printf 'old binary\n' >"$case_dir/target/kiln"
 	chmod 0755 "$case_dir/target/kiln"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
-		KILN_TEST_BINARY_VARIANT=lite \
+	case_env "$case_dir" KILN_TEST_BINARY_VARIANT=lite \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 1 ] || fail "installer accepted a binary with the wrong variant"
@@ -398,13 +338,7 @@ test_stable_release_upgrades_prerelease() {
 	cp "$SELF" "$case_dir/target/kiln"
 	chmod 0755 "$case_dir/target/kiln"
 	printf '1.0.0-rc.1 full\n' >"$case_dir/target/kiln.meta"
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_DRY_RUN=1 \
+	case_env "$case_dir" KILN_DRY_RUN=1 \
 		"$TEST_SHELL" "$INSTALLER" --version 1.0.0 --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || fail "stable release upgrade failed"
 	grep -q 'upgrading from v1.0.0-rc.1' "$case_dir/output" || fail "stable release was not treated as newer than its prerelease"
@@ -416,13 +350,7 @@ test_same_version_switches_variant() {
 	cp "$SELF" "$case_dir/target/kiln"
 	chmod 0755 "$case_dir/target/kiln"
 	printf '1.2.3 full\n' >"$case_dir/target/kiln.meta"
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_DRY_RUN=1 \
+	case_env "$case_dir" KILN_DRY_RUN=1 \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --lite --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || fail "same-version variant switch failed"
 	grep -q 'kiln-lite_1.2.3_linux_amd64.tar.gz' "$case_dir/output" || fail "same version with a different variant was skipped"
@@ -435,14 +363,7 @@ test_same_version_still_configures_service() {
 	chmod 0755 "$case_dir/target/kiln"
 	printf '1.2.3 full\n' >"$case_dir/target/kiln.meta"
 	ln -s "$SELF" "$case_dir/fakebin/systemctl"
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_DRY_RUN=1 \
-		KILN_TEST_ROOT="$case_dir/root" \
+	case_env "$case_dir" KILN_DRY_RUN=1 KILN_TEST_ROOT="$case_dir/root" \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --service --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || fail "same-version service setup failed"
 	grep -q 'kiln.service' "$case_dir/output" || fail "same-version install skipped service setup"
@@ -458,18 +379,7 @@ test_service_upgrade_restarts_process() {
 	: >"$case_dir/root/etc/kiln/kiln.toml"
 	: >"$case_dir/systemctl.log"
 	for tool in systemctl id chown; do ln -s "$SELF" "$case_dir/fakebin/$tool"; done
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ROOT="$case_dir/root" \
-		KILN_TEST_SYSTEMCTL_LOG="$case_dir/systemctl.log" \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
+	case_env "$case_dir" KILN_TEST_ROOT="$case_dir/root" KILN_TEST_SYSTEMCTL_LOG="$case_dir/systemctl.log" \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --service --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || fail "service upgrade failed"
 	grep -q '^restart kiln$' "$case_dir/systemctl.log" || fail "service upgrade did not restart the running process"
@@ -490,21 +400,12 @@ test_service_failure_restores_binary_and_unit() {
 	: >"$case_dir/systemctl.log"
 	for tool in systemctl id chown; do ln -s "$SELF" "$case_dir/fakebin/$tool"; done
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin:$BASE_PATH" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
+	case_env "$case_dir" \
 		KILN_TEST_ROOT="$case_dir/root" \
 		KILN_TEST_SYSTEMCTL_LOG="$case_dir/systemctl.log" \
 		KILN_TEST_SYSTEMCTL_ENABLED_STATE="$case_dir/systemctl.enabled" \
 		KILN_TEST_SYSTEMCTL_FAIL='restart kiln' \
 		KILN_TEST_SYSTEMCTL_FAIL_MARKER="$case_dir/restart.failed" \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
 		"$TEST_SHELL" "$INSTALLER" --version 1.2.3 --service --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 1 ] || fail "service restart failure returned $status"
@@ -560,17 +461,7 @@ test_wget_resolves_latest_from_canonical_source() {
 	link_base_tools "$case_dir/fakebin"
 	: >"$case_dir/requests"
 	status=0
-	env \
-		HOME="$case_dir/home" \
-		PATH="$case_dir/fakebin" \
-		TMPDIR="$case_dir/tmp" \
-		NO_COLOR=1 \
-		KILN_YES=1 \
-		KILN_TEST_ARCHIVE="$case_dir/kiln_1.2.3_linux_amd64.tar.gz" \
-		KILN_TEST_SUMS="$case_dir/SHA256SUMS" \
-		KILN_TEST_RELEASE_VERSION=1.2.3 \
-		KILN_TEST_RELEASE_VARIANT=full \
-		KILN_TEST_LOG="$case_dir/requests" \
+	case_env "$case_dir" PATH="$case_dir/fakebin" KILN_TEST_LOG="$case_dir/requests" \
 		"$TEST_SHELL" "$INSTALLER" --mirror https://mirror.example --dir "$case_dir/target" \
 		>"$case_dir/output" 2>&1 || status=$?
 	[ "$status" = 0 ] || fail "wget mirror install returned $status"
@@ -720,28 +611,45 @@ test_release_guard_runs_installer_contract() {
 	printf 'ok - release guard runs the installer contract\n'
 }
 
-test_direct_probe_skips_mirrors
-test_mirror_archive_uses_canonical_checksum
-test_missing_canonical_checksum_fails_closed
-test_missing_canonical_metadata_fails_closed
-test_failed_binary_preserves_existing_target
-test_binary_directory_is_rejected
-test_wrong_binary_version_preserves_existing_target
-test_wrong_binary_variant_preserves_existing_target
-test_stable_release_upgrades_prerelease
-test_same_version_switches_variant
-test_same_version_still_configures_service
-test_service_upgrade_restarts_process
-test_service_failure_restores_binary_and_unit
-test_invalid_values_are_rejected
-test_mirror_options_are_consistent
-test_wget_resolves_latest_from_canonical_source
-test_uninstall_uses_explicit_dir_without_install_dependencies
-test_uninstall_ignores_unknown_path_binary
-test_uninstall_handles_service_without_binary
-test_uninstall_reports_service_privilege_first
-test_semver_order_and_exact_identity
-test_prerelease_identifier_allows_hyphens
-test_unsupported_versions_are_rejected
-test_semver_orders_hyphenated_identifiers
-test_release_guard_runs_installer_contract
+run_all_tests() {
+	for fn in "$@"; do
+		"$fn" >"$TEST_ROOT/$fn.out" &
+		printf '%s\n' "$!" >"$TEST_ROOT/$fn.pid"
+	done
+	failed=0
+	for fn in "$@"; do
+		read -r pid <"$TEST_ROOT/$fn.pid"
+		if ! wait "$pid"; then
+			failed=1
+		fi
+		cat "$TEST_ROOT/$fn.out"
+	done
+	[ "$failed" = 0 ]
+}
+
+run_all_tests \
+	test_direct_probe_skips_mirrors \
+	test_mirror_archive_uses_canonical_checksum \
+	test_missing_canonical_checksum_fails_closed \
+	test_missing_canonical_metadata_fails_closed \
+	test_failed_binary_preserves_existing_target \
+	test_binary_directory_is_rejected \
+	test_wrong_binary_version_preserves_existing_target \
+	test_wrong_binary_variant_preserves_existing_target \
+	test_stable_release_upgrades_prerelease \
+	test_same_version_switches_variant \
+	test_same_version_still_configures_service \
+	test_service_upgrade_restarts_process \
+	test_service_failure_restores_binary_and_unit \
+	test_invalid_values_are_rejected \
+	test_mirror_options_are_consistent \
+	test_wget_resolves_latest_from_canonical_source \
+	test_uninstall_uses_explicit_dir_without_install_dependencies \
+	test_uninstall_ignores_unknown_path_binary \
+	test_uninstall_handles_service_without_binary \
+	test_uninstall_reports_service_privilege_first \
+	test_semver_order_and_exact_identity \
+	test_prerelease_identifier_allows_hyphens \
+	test_unsupported_versions_are_rejected \
+	test_semver_orders_hyphenated_identifiers \
+	test_release_guard_runs_installer_contract
