@@ -288,8 +288,10 @@ func readInt64(path string) (int64, bool) {
 func detectMemoryBytes(self, mounts string, v2Dirs []string) int64 {
 	var detected int64
 	for _, dir := range v2Dirs {
-		if value, ok := readByteLimit(path.Join(dir, "memory.max")); ok && (detected == 0 || value < detected) {
-			detected = value
+		for _, file := range [...]string{"memory.max", "memory.high"} {
+			if value, ok := readByteLimit(path.Join(dir, file)); ok && (detected == 0 || value < detected) {
+				detected = value
+			}
 		}
 	}
 	for _, dir := range cgroupDirectoriesOrFallback(self, mounts, "memory", "/sys/fs/cgroup/memory") {
@@ -299,6 +301,11 @@ func detectMemoryBytes(self, mounts string, v2Dirs []string) int64 {
 	}
 	if value, ok := readMemTotal("/proc/meminfo"); ok && (detected == 0 || value < detected) {
 		detected = value
+	}
+	if detected == 0 {
+		if value, ok := detectPlatformMemoryBytes(); ok && value > 0 {
+			detected = value
+		}
 	}
 	return detected
 }
