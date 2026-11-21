@@ -948,3 +948,41 @@ func TestSeedRewritesProxyCredentialsTheConfigFileDeclares(t *testing.T) {
 		t.Fatalf("proxy url = %q; rotating a credential in the config file must take effect", profiles[0].URL)
 	}
 }
+
+func TestOpenWithLowMemoryAndBoundedUnauthAuditQueue(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	db, err := store.OpenWithOptions(dir, store.OpenOptions{LowMemory: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for idx := range 4000 {
+		if err := db.InsertAccessLog(store.AccessLogRow{
+			TokenPrefix: "probe",
+			Path:        "/p/<redacted>/playlist.m3u",
+			Status:      401,
+			CreatedAt:   int64(1700000000 + idx),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.InsertAccessLog(store.AccessLogRow{
+		TokenID:     "tok-valid",
+		TokenPrefix: "kiln_ok",
+		Path:        "/p/<redacted>/playlist.m3u",
+		Status:      200,
+		CreatedAt:   1700005000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	validLogs, err := db.ListAccessLogs(10, "tok-valid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(validLogs) != 1 || validLogs[0].TokenID != "tok-valid" {
+		t.Fatalf("validLogs = %#v, want authenticated log preserved during 401 flood", validLogs)
+	}
+}

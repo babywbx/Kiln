@@ -30,7 +30,9 @@ type DB struct {
 
 	logMu          sync.Mutex
 	accessLogQueue []AccessLogRow
+	accessLogSpare []AccessLogRow
 	adminLogQueue  []AdminAPITokenLogRow
+	adminLogSpare  []AdminAPITokenLogRow
 	logSignal      chan struct{}
 	logBatchReady  chan struct{}
 	logStop        chan struct{}
@@ -48,7 +50,15 @@ const currentSchemaVersion = 14
 
 const accessTokenTouchInterval = time.Minute
 
+type OpenOptions struct {
+	LowMemory bool
+}
+
 func Open(dataDir string) (*DB, error) {
+	return OpenWithOptions(dataDir, OpenOptions{})
+}
+
+func OpenWithOptions(dataDir string, opts OpenOptions) (*DB, error) {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return nil, err
 	}
@@ -67,7 +77,11 @@ func Open(dataDir string) (*DB, error) {
 	if err := restrictSQLiteSidecarPermissions(path); err != nil {
 		return nil, err
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)"
+	pragmas := "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-4000)&_pragma=wal_autocheckpoint(1000)"
+	if opts.LowMemory {
+		pragmas = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(FILE)&_pragma=cache_size(-512)&_pragma=wal_autocheckpoint(256)"
+	}
+	dsn := "file:" + path + pragmas
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -1796,9 +1810,34 @@ type AccessLogRow struct {
 }
 
 const (
-	logFlushInterval  = 50 * time.Millisecond
-	logFlushBatchSize = 64
+	logFlushInterval      = 50 * time.Millisecond
+	logFlushBatchSize     = 64
+	maxQueuedAuditLogs    = 2048
+	unauthLogSoftCap      = 512
+	maxRetainedQueueSlice = 1024
+	accessLogSQLBatchSize = 32
+	accessLogSQLCols      = 7
+	insertAccessLogPrefix = `INSERT INTO access_logs(token_id, token_prefix, path, channel_id, status, remote, created_at) VALUES`
 )
+
+var batchInsertAccessLogSQL string
+
+func init() {
+	var b strings.Builder
+	b.Grow(len(insertAccessLogPrefix) + accessLogSQLBatchSize*16)
+	b.WriteString(insertAccessLogPrefix)
+	for idx := range accessLogSQLBatchSize {
+		if idx > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString("(?,?,?,?,?,?,?)")
+	}
+	batchInsertAccessLogSQL = b.String()
+}
+
+func insertAccessLogSQLForCount(count int) string {
+	return batchInsertAccessLogSQL[:len(insertAccessLogPrefix)+15+(count-1)*16]
+}
 
 func (db *DB) ensureLogFlusherLocked() {
 	if db.logStarted {
@@ -1873,13 +1912,35 @@ func (db *DB) flushLogsLocked() error {
 	db.logMu.Lock()
 	accessBatch := db.accessLogQueue
 	adminBatch := db.adminLogQueue
-	db.accessLogQueue = nil
-	db.adminLogQueue = nil
+	if cap(db.accessLogSpare) <= maxRetainedQueueSlice {
+		db.accessLogQueue = db.accessLogSpare[:0]
+	} else {
+		db.accessLogQueue = nil
+	}
+	db.accessLogSpare = nil
+	if cap(db.adminLogSpare) <= maxRetainedQueueSlice {
+		db.adminLogQueue = db.adminLogSpare[:0]
+	} else {
+		db.adminLogQueue = nil
+	}
+	db.adminLogSpare = nil
 	db.logMu.Unlock()
 
 	if len(accessBatch) == 0 && len(adminBatch) == 0 {
 		return nil
 	}
+	defer func() {
+		clear(accessBatch)
+		clear(adminBatch)
+		db.logMu.Lock()
+		if db.accessLogSpare == nil && cap(accessBatch) <= maxRetainedQueueSlice {
+			db.accessLogSpare = accessBatch[:0]
+		}
+		if db.adminLogSpare == nil && cap(adminBatch) <= maxRetainedQueueSlice {
+			db.adminLogSpare = adminBatch[:0]
+		}
+		db.logMu.Unlock()
+	}()
 
 	tx, err := db.sql.Begin()
 	if err != nil {
@@ -1888,18 +1949,43 @@ func (db *DB) flushLogsLocked() error {
 	defer func() { _ = tx.Rollback() }()
 
 	if len(accessBatch) > 0 {
-		stmt, err := tx.Prepare(`INSERT INTO access_logs(token_id, token_prefix, path, channel_id, status, remote, created_at)
-			VALUES (?,?,?,?,?,?,?)`)
-		if err != nil {
-			return err
-		}
-		for _, row := range accessBatch {
-			if _, err := stmt.Exec(row.TokenID, row.TokenPrefix, row.Path, row.ChannelID, row.Status, row.Remote, row.CreatedAt); err != nil {
-				_ = stmt.Close()
-				return err
+		var args [accessLogSQLBatchSize * accessLogSQLCols]any
+		var fullStmt *sql.Stmt
+		for offset := 0; offset < len(accessBatch); offset += accessLogSQLBatchSize {
+			chunk := accessBatch[offset:min(offset+accessLogSQLBatchSize, len(accessBatch))]
+			for idx, row := range chunk {
+				base := idx * accessLogSQLCols
+				args[base+0] = row.TokenID
+				args[base+1] = row.TokenPrefix
+				args[base+2] = row.Path
+				args[base+3] = row.ChannelID
+				args[base+4] = row.Status
+				args[base+5] = row.Remote
+				args[base+6] = row.CreatedAt
+			}
+			if len(chunk) == accessLogSQLBatchSize {
+				if fullStmt == nil {
+					fullStmt, err = tx.Prepare(batchInsertAccessLogSQL)
+					if err != nil {
+						return err
+					}
+				}
+				if _, err := fullStmt.Exec(args[:]...); err != nil {
+					_ = fullStmt.Close()
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(insertAccessLogSQLForCount(len(chunk)), args[:len(chunk)*accessLogSQLCols]...); err != nil {
+					if fullStmt != nil {
+						_ = fullStmt.Close()
+					}
+					return err
+				}
 			}
 		}
-		_ = stmt.Close()
+		if fullStmt != nil {
+			_ = fullStmt.Close()
+		}
 		_, _ = tx.Exec(`DELETE FROM access_logs WHERE id <= COALESCE((
 			SELECT id FROM access_logs ORDER BY id DESC LIMIT 1 OFFSET 5000
 		), 0)`)
@@ -1941,6 +2027,11 @@ func (db *DB) InsertAccessLog(row AccessLogRow) error {
 			row.TokenID, row.TokenPrefix, row.Path, row.ChannelID, row.Status, row.Remote, row.CreatedAt,
 		)
 		return err
+	}
+	if len(db.accessLogQueue) >= maxQueuedAuditLogs ||
+		(len(db.accessLogQueue) >= unauthLogSoftCap && row.TokenID == "") {
+		db.logMu.Unlock()
+		return nil
 	}
 	wasEmpty := len(db.accessLogQueue)+len(db.adminLogQueue) == 0
 	db.accessLogQueue = append(db.accessLogQueue, row)
@@ -2613,6 +2704,11 @@ func (db *DB) InsertAdminAPITokenLog(row AdminAPITokenLogRow) error {
 			row.Scope, row.Decision, row.Reason, row.Status, row.Remote, row.UserAgent,
 			row.RequestID, row.CreatedAt)
 		return err
+	}
+	if len(db.adminLogQueue) >= maxQueuedAuditLogs ||
+		(len(db.adminLogQueue) >= unauthLogSoftCap && row.TokenID == "") {
+		db.logMu.Unlock()
+		return nil
 	}
 	wasEmpty := len(db.accessLogQueue)+len(db.adminLogQueue) == 0
 	db.adminLogQueue = append(db.adminLogQueue, row)
