@@ -14,12 +14,19 @@ import (
 	"github.com/Eyevinn/mp4ff/mp4"
 )
 
+const (
+	maxPooledPartItems   = 4096
+	maxPooledPartCurrent = 2048
+	maxPooledPartBytes   = 1 << 20
+)
+
 type partWorkspace struct {
 	dec         mp4.FragmentDecoder
 	sr          *bits.FixedSliceReader
 	items       []queuedPartSample
 	fragSamples []mp4.FullSample
 	current     []mp4.FullSample
+	encodeBuf   []byte
 	encFrag     *mp4.Fragment
 }
 
@@ -36,12 +43,29 @@ func acquirePartWorkspace() *partWorkspace {
 }
 
 func releasePartWorkspace(ws *partWorkspace) {
-	clear(ws.items)
-	ws.items = ws.items[:0]
-	clear(ws.fragSamples)
-	ws.fragSamples = ws.fragSamples[:0]
-	clear(ws.current)
-	ws.current = ws.current[:0]
+	if cap(ws.items) > maxPooledPartItems {
+		ws.items = nil
+	} else {
+		clear(ws.items)
+		ws.items = ws.items[:0]
+	}
+	if cap(ws.fragSamples) > maxPooledPartItems {
+		ws.fragSamples = nil
+	} else {
+		clear(ws.fragSamples)
+		ws.fragSamples = ws.fragSamples[:0]
+	}
+	if cap(ws.current) > maxPooledPartCurrent {
+		ws.current = nil
+	} else {
+		clear(ws.current)
+		ws.current = ws.current[:0]
+	}
+	if cap(ws.encodeBuf) > maxPooledPartBytes {
+		ws.encodeBuf = nil
+	} else {
+		ws.encodeBuf = ws.encodeBuf[:0]
+	}
 	ws.sr.Reset(nil)
 	if ws.encFrag != nil {
 		_ = ws.encFrag.Reset(1)
@@ -197,6 +221,112 @@ func (i *Init) SplitPartsFromSequence(
 		}
 	}()
 	return i.splitParts(clearSegment, target, &firstSequence)
+}
+
+func (i *Init) SplitPartsEach(
+	clearSegment []byte,
+	target time.Duration,
+	emit func(Part) error,
+) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = unsupportedf(ReasonMalformed, "part split crashed the box parser: %v", recovered)
+		}
+	}()
+	return i.splitPartsEach(clearSegment, target, emit)
+}
+
+func (i *Init) splitPartsEach(clearSegment []byte, target time.Duration, emit func(Part) error) error {
+	if i == nil {
+		return unsupportedf(ReasonMalformed, "nil init segment")
+	}
+	if target <= 0 {
+		return unsupportedf(ReasonMalformed, "part target must be positive")
+	}
+	if i.Track.Timescale == 0 {
+		return unsupportedf(ReasonMalformed, "track timescale is zero")
+	}
+	targetTicks, err := durationTicks(target, i.Track.Timescale)
+	if err != nil {
+		return err
+	}
+
+	ws := acquirePartWorkspace()
+	defer releasePartWorkspace(ws)
+
+	var samples []queuedPartSample
+	var sourceSequence uint32
+	if isSimpleFragmentStream(clearSegment) {
+		samples, sourceSequence, _, err = i.partSamplesFast(clearSegment, ws)
+		if err != nil {
+			return err
+		}
+	} else {
+		file, decErr := decodeOwnedSegment(clearSegment)
+		if decErr != nil {
+			return unsupportedf(ReasonMalformed, "decode clear media segment: %v", decErr)
+		}
+		if len(file.Segments) != 1 {
+			return unsupportedf(ReasonNotFragmented, "expected 1 media segment, got %d", len(file.Segments))
+		}
+		samples, sourceSequence, _, err = i.partSamples(file.Segments[0])
+		if err != nil {
+			return err
+		}
+	}
+
+	current := ws.current[:0]
+	var currentEvents []EventMessage
+	var currentDuration uint64
+	sequence := sourceSequence
+	sequenceExhausted := false
+	flush := func() error {
+		if sequenceExhausted {
+			return unsupportedf(ReasonMalformed, "part sequence overflows uint32")
+		}
+		part, encErr := i.encodePartStreaming(ws, sequence, current, currentEvents, currentDuration)
+		if encErr != nil {
+			return encErr
+		}
+		if emit != nil {
+			if emitErr := emit(part); emitErr != nil {
+				return emitErr
+			}
+		}
+		if sequence == math.MaxUint32 {
+			sequenceExhausted = true
+		} else {
+			sequence++
+		}
+		current = current[:0]
+		currentEvents = nil
+		currentDuration = 0
+		return nil
+	}
+
+	for _, item := range samples {
+		current = append(current, item.sample)
+		currentEvents = append(currentEvents, item.events...)
+		if currentDuration > math.MaxUint64-uint64(item.sample.Dur) {
+			ws.current = current
+			return unsupportedf(ReasonMalformed, "part duration overflows")
+		}
+		currentDuration += uint64(item.sample.Dur)
+		if currentDuration >= targetTicks {
+			if err := flush(); err != nil {
+				ws.current = current
+				return err
+			}
+		}
+	}
+	if len(current) > 0 {
+		if err := flush(); err != nil {
+			ws.current = current
+			return err
+		}
+	}
+	ws.current = current
+	return nil
 }
 
 func (i *Init) splitParts(clearSegment []byte, target time.Duration, requestedSequence *uint32) ([]Part, error) {
@@ -573,6 +703,72 @@ func (i *Init) encodePartWithWorkspace(
 		if accErr := sw.AccError(); accErr != nil {
 			return Part{}, fmt.Errorf("encode part fragment: %w", accErr)
 		}
+	}
+	seqOffset := int64(20)
+	if len(events) > 0 || len(data) < 24 || binary.BigEndian.Uint32(data[12:16]) != fourccMfhd {
+		seqOffset = findPartSequenceOffset(data)
+	}
+	independent := i.Track.Kind != KindVideo || samples[0].IsSync()
+	return Part{
+		Data:           data,
+		BaseTime:       samples[0].DecodeTime,
+		Duration:       duration,
+		Independent:    independent,
+		Events:         cloneEvents(events),
+		SequenceOffset: seqOffset,
+	}, nil
+}
+
+func (i *Init) encodePartStreaming(
+	ws *partWorkspace,
+	sequence uint32,
+	samples []mp4.FullSample,
+	events []EventMessage,
+	duration uint64,
+) (Part, error) {
+	if len(samples) == 0 {
+		return Part{}, unsupportedf(ReasonMalformed, "cannot encode an empty part")
+	}
+	var fragment *mp4.Fragment
+	var err error
+	if ws != nil && ws.encFrag != nil && len(events) == 0 {
+		ws.encFrag.Moof.Traf.Tfhd.TrackID = i.Track.ID
+		if resetErr := ws.encFrag.Reset(sequence); resetErr == nil {
+			fragment = ws.encFrag
+		}
+	}
+	if fragment == nil {
+		fragment, err = mp4.CreateFragment(sequence, i.Track.ID)
+		if err != nil {
+			return Part{}, fmt.Errorf("create part fragment: %w", err)
+		}
+		if ws != nil && ws.encFrag == nil && len(events) == 0 {
+			ws.encFrag = fragment
+		}
+	}
+	for _, event := range events {
+		fragment.AddEmsg(eventBox(event))
+	}
+	fragment.AddFullSamples(samples)
+	size := fragment.Size()
+	if size > uint64(maxInt()) {
+		return Part{}, unsupportedf(ReasonMalformed, "encoded part is too large")
+	}
+	var data []byte
+	if ws != nil {
+		if cap(ws.encodeBuf) < int(size) {
+			ws.encodeBuf = make([]byte, int(size))
+		}
+		data = ws.encodeBuf[:int(size)]
+	} else {
+		data = make([]byte, int(size))
+	}
+	sw := bits.NewFixedSliceWriterFromSlice(data)
+	if err := fragment.EncodeSW(sw); err != nil {
+		return Part{}, fmt.Errorf("encode part fragment: %w", err)
+	}
+	if accErr := sw.AccError(); accErr != nil {
+		return Part{}, fmt.Errorf("encode part fragment: %w", accErr)
 	}
 	seqOffset := int64(20)
 	if len(events) > 0 || len(data) < 24 || binary.BigEndian.Uint32(data[12:16]) != fourccMfhd {

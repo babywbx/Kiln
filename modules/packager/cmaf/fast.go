@@ -726,9 +726,28 @@ func (i *Init) tryFastDecryptReserved(raw []byte, keys KeySet, reserve func(int6
 		return nil, true, fmt.Errorf("decrypt segment (kid %s): %w", i.Track.KID, err)
 	}
 	decryptDuration := time.Since(started)
-	out := make([]byte, plan.clearSize)
-	hdrLen := writeFastClearHeader(out, raw, &plan)
-	copy(out[hdrLen:], raw[plan.mdat.start:plan.mdat.end])
+	mdatLen := plan.mdat.end - plan.mdat.start
+	hdrSize := plan.clearSize - mdatLen
+	var out []byte
+	if hdrSize >= 0 && hdrSize <= plan.mdat.start && plan.clearSize <= len(raw) {
+		var stackHdr [4096]byte
+		var hdrBuf []byte
+		if hdrSize <= len(stackHdr) {
+			hdrBuf = stackHdr[:hdrSize]
+		} else {
+			hdrBuf = make([]byte, hdrSize)
+		}
+		writeFastClearHeader(hdrBuf, raw, &plan)
+		copy(raw[:hdrSize], hdrBuf)
+		if hdrSize != plan.mdat.start {
+			copy(raw[hdrSize:plan.clearSize], raw[plan.mdat.start:plan.mdat.end])
+		}
+		out = raw[:plan.clearSize]
+	} else {
+		out = make([]byte, plan.clearSize)
+		hdrLen := writeFastClearHeader(out, raw, &plan)
+		copy(out[hdrLen:], raw[plan.mdat.start:plan.mdat.end])
+	}
 	return &Segment{
 		Clear:           out,
 		BaseTime:        plan.baseTime,

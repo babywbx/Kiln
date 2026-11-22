@@ -410,6 +410,71 @@ func BenchmarkSplitParts(b *testing.B) {
 	}
 }
 
+func TestSplitPartsEachMatchesSplitParts(t *testing.T) {
+	init := Init{Track: Track{ID: 1, Timescale: 1000, Kind: KindVideo}}
+	fragments := make([]partFixtureFragment, 4)
+	payload := string(bytes.Repeat([]byte{7}, 512))
+	var dts uint64
+	for index := range fragments {
+		for sampleIdx := range 10 {
+			flags := mp4.NonSyncSampleFlags
+			if sampleIdx == 0 {
+				flags = mp4.SyncSampleFlags
+			}
+			sample := partSample(dts, 40, flags, payload)
+			fragments[index].samples = append(fragments[index].samples, sample)
+			dts += uint64(sample.Dur)
+		}
+	}
+	raw := encodePartFixture(t, init.Track.ID, fragments)
+	want, err := init.SplitParts(raw, 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("SplitParts: %v", err)
+	}
+	var got []Part
+	if err := init.SplitPartsEach(raw, 200*time.Millisecond, func(part Part) error {
+		part.Data = bytes.Clone(part.Data)
+		got = append(got, part)
+		return nil
+	}); err != nil {
+		t.Fatalf("SplitPartsEach: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("SplitPartsEach count = %d, want %d", len(got), len(want))
+	}
+	for idx := range want {
+		if !bytes.Equal(got[idx].Data, want[idx].Data) ||
+			got[idx].BaseTime != want[idx].BaseTime ||
+			got[idx].Duration != want[idx].Duration ||
+			got[idx].Independent != want[idx].Independent ||
+			got[idx].SequenceOffset != want[idx].SequenceOffset {
+			t.Fatalf("part %d mismatch: got=%+v want=%+v", idx, got[idx], want[idx])
+		}
+	}
+}
+
+func BenchmarkSplitPartsEach(b *testing.B) {
+	init := Init{Track: Track{ID: 1, Timescale: 1000, Kind: KindVideo}}
+	fragments := make([]partFixtureFragment, 8)
+	payload := string(bytes.Repeat([]byte{1}, 1024))
+	var dts uint64
+	for index := range fragments {
+		for range 12 {
+			sample := partSample(dts, 20, mp4.SyncSampleFlags, payload)
+			fragments[index].samples = append(fragments[index].samples, sample)
+			dts += uint64(sample.Dur)
+		}
+	}
+	raw := encodePartFixture(b, init.Track.ID, fragments)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	for b.Loop() {
+		if err := init.SplitPartsEach(raw, 200*time.Millisecond, func(Part) error { return nil }); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func decodePart(t *testing.T, raw []byte, trex *mp4.TrexBox) *mp4.File {
 	t.Helper()
 	decoded, err := mp4.DecodeFile(bytes.NewReader(raw))
