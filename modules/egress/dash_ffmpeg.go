@@ -71,6 +71,7 @@ type DashOptions struct {
 	DockerImage              string
 	SpawnGate                SpawnGate
 	UpgradeInsecureRedirects bool
+	LowMemory                bool
 }
 
 var kidRe = regexp.MustCompile(`(?i)default_KID="([0-9a-fA-F-]{32,36})"`)
@@ -354,6 +355,13 @@ func buildPackagerArgs(opt DashOptions, att packAttempt, key, indexPath, segPatt
 		"-protocol_whitelist", protocols,
 		"-fflags", "+genpts+discardcorrupt",
 	}
+	if opt.LowMemory {
+		args = append(args,
+			"-threads", "1",
+			"-probesize", "1048576",
+			"-analyzeduration", "2000000",
+		)
+	}
 	if att.network && networkInput(att.input) {
 		maxRedirects := "0"
 		if opt.UpgradeInsecureRedirects {
@@ -385,6 +393,11 @@ func buildPackagerArgs(opt DashOptions, att packAttempt, key, indexPath, segPatt
 		"-c", "copy",
 		"-tag:v", "hvc1",
 		"-avoid_negative_ts", "make_zero",
+	)
+	if opt.LowMemory {
+		args = append(args, "-max_muxing_queue_size", "256")
+	}
+	args = append(args,
 		"-f", "hls",
 		"-hls_time", strconv.Itoa(opt.HLSTime),
 		"-hls_list_size", strconv.Itoa(opt.HLSListSize),

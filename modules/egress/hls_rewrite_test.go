@@ -137,3 +137,26 @@ func TestUpstreamRoundTripKeepsMediaExtension(t *testing.T) {
 		}
 	}
 }
+
+func TestRewritePlaylistBytesAppendsQueryOnlyToRewrittenLocalURLs(t *testing.T) {
+	in := []byte("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\nseg0.ts\nhttps://passthrough.example/seg1.ts\n")
+	out, err := RewritePlaylistBytes(
+		in,
+		"https://origin.example/live/index.m3u8",
+		"/v1/play/ch/u/",
+		"&token=tok1&viewer=vw1",
+		nil,
+		func(abs string) bool { return !strings.Contains(abs, "passthrough.example") },
+		func(string) string { return "deadbeef" },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if strings.Count(text, "?sig=deadbeef&token=tok1&viewer=vw1") != 2 {
+		t.Fatalf("rewritten local URLs missing merged query suffix:\n%s", text)
+	}
+	if !strings.Contains(text, "\nhttps://passthrough.example/seg1.ts\n") {
+		t.Fatalf("passthrough URL was modified:\n%s", text)
+	}
+}

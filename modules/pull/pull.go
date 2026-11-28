@@ -20,12 +20,21 @@ import (
 )
 
 type Client struct {
-	router      *proxyegress.Router
-	observe     *observe.Service
-	allowed     map[string]struct{}
-	maxPlaylist int64
-	stall       time.Duration
-	pinned      http.RoundTripper
+	router        *proxyegress.Router
+	observe       *observe.Service
+	allowed       map[string]struct{}
+	maxPlaylist   int64
+	stall         time.Duration
+	pinned        http.RoundTripper
+	defaultClient *http.Client
+	upgradeClient *http.Client
+}
+
+var pullScratchPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32<<10)
+		return &b
+	},
 }
 
 const (
@@ -69,7 +78,7 @@ func New(opt Options) *Client {
 			tr.Proxy = http.ProxyURL(u)
 		}
 	}
-	return &Client{
+	client := &Client{
 		router:      opt.Router,
 		observe:     opt.Observe,
 		allowed:     opt.Allowed,
@@ -77,6 +86,9 @@ func New(opt Options) *Client {
 		stall:       opt.StallTimeout,
 		pinned:      proxyegress.NewPinnedTransport(tr, opt.Router, "", opt.Allowed),
 	}
+	client.defaultClient = client.buildPinnedClient(nil, nil, false, false)
+	client.upgradeClient = client.buildPinnedClient(nil, nil, false, true)
+	return client
 }
 
 type Result struct {
@@ -253,6 +265,82 @@ func (c *Client) GetBytesLimitReserve(ctx context.Context, req Request, max int6
 			}
 		}
 		b = make([]byte, 0, int(knownLength))
+	} else if max > 0 {
+		scratchCap := min(int64(32<<10), max)
+		if reserve != nil {
+			if err := reserve(scratchCap); err != nil {
+				return nil, "", err
+			}
+		}
+		scratchPtr := pullScratchPool.Get().(*[]byte)
+		scratchReleased := false
+		releaseScratch := func() {
+			if !scratchReleased {
+				scratchReleased = true
+				pullScratchPool.Put(scratchPtr)
+			}
+		}
+		defer releaseScratch()
+		scratch := (*scratchPtr)[:0:int(scratchCap)]
+		for {
+			if int64(len(scratch)) == max {
+				done, readErr := confirmBodyEnd(res.Body, "upstream response too large")
+				if readErr != nil {
+					return nil, "", readErr
+				}
+				if done {
+					out := make([]byte, len(scratch))
+					copy(out, scratch)
+					releaseScratch()
+					if reserve != nil && len(out) > 0 {
+						if err := reserve(int64(len(out))); err != nil {
+							return nil, "", err
+						}
+					}
+					return out, res.FinalURL, nil
+				}
+				continue
+			}
+			if len(scratch) == cap(scratch) {
+				next := min(scratchCap*2, max)
+				if next <= scratchCap {
+					return nil, "", apperr.New(apperr.CodeUpstream, 502, "upstream response too large")
+				}
+				if reserve != nil {
+					if next > int64(^uint64(0)>>1)-scratchCap {
+						return nil, "", apperr.New(apperr.CodeUpstream, 502, "upstream response too large")
+					}
+					if err := reserve(scratchCap + next); err != nil {
+						return nil, "", err
+					}
+				}
+				b = make([]byte, len(scratch), next)
+				copy(b, scratch)
+				releaseScratch()
+				if reserve != nil {
+					if err := reserve(next); err != nil {
+						return nil, "", err
+					}
+				}
+				break
+			}
+			n, readErr := res.Body.Read(scratch[len(scratch):cap(scratch)])
+			scratch = scratch[:len(scratch)+n]
+			if readErr == io.EOF {
+				out := make([]byte, len(scratch))
+				copy(out, scratch)
+				releaseScratch()
+				if reserve != nil && len(out) > 0 {
+					if err := reserve(int64(len(out))); err != nil {
+						return nil, "", err
+					}
+				}
+				return out, res.FinalURL, nil
+			}
+			if readErr != nil {
+				return nil, "", apperr.Wrap(apperr.CodeUpstream, 502, "read upstream body failed", readErr)
+			}
+		}
 	}
 	for {
 		if knownLength >= 0 && int64(len(b)) == knownLength {
@@ -354,6 +442,23 @@ func (c *Client) UpgradeInsecureURL(u *url.URL) bool {
 }
 
 func (c *Client) pinnedClient(
+	originURL *url.URL,
+	customHeaders map[string]string,
+	stopRedirect bool,
+	upgradeInsecure bool,
+) *http.Client {
+	if originURL == nil && len(customHeaders) == 0 && !stopRedirect {
+		if upgradeInsecure && c.upgradeClient != nil {
+			return c.upgradeClient
+		}
+		if !upgradeInsecure && c.defaultClient != nil {
+			return c.defaultClient
+		}
+	}
+	return c.buildPinnedClient(originURL, customHeaders, stopRedirect, upgradeInsecure)
+}
+
+func (c *Client) buildPinnedClient(
 	originURL *url.URL,
 	customHeaders map[string]string,
 	stopRedirect bool,

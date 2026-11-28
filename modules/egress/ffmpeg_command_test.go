@@ -74,6 +74,19 @@ func TestBuildPackagerArgs(t *testing.T) {
 			wantContains: []string{"-protocol_whitelist\x00file,http,https,tcp,tls,crypto,httpproxy"},
 			wantAbsent:   []string{"-max_redirects", "-reconnect", "-http_proxy", "-user_agent", "-headers"},
 		},
+		{
+			name: "injects low-memory demux and mux bounds",
+			opt:  DashOptions{HLSTime: 2, HLSListSize: 6, LowMemory: true},
+			attempt: func(string) packAttempt {
+				return packAttempt{input: "input.mpd", vMap: "0:v:0", aMap: "0:a:0?"}
+			},
+			wantContains: []string{
+				"-threads\x001",
+				"-probesize\x001048576",
+				"-analyzeduration\x002000000",
+				"-max_muxing_queue_size\x00256",
+			},
+		},
 	}
 
 	for _, tc := range tests {

@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"bytes"
 	"encoding/base64"
 	"net/url"
 	"strings"
@@ -14,14 +15,15 @@ type RewriteDecision func(absURL string) bool
 type UpstreamSigner func(absURL string) string
 
 type playlistRewriter struct {
-	playlistURL    string
-	proxyPrefix    string
-	allowedPrivate map[string]struct{}
-	shouldRewrite  RewriteDecision
-	sign           UpstreamSigner
-	base           mediaurl.Base
-	baseParsed     bool
-	verifiedOrigin string
+	playlistURL      string
+	proxyPrefix      string
+	localQuerySuffix string
+	allowedPrivate   map[string]struct{}
+	shouldRewrite    RewriteDecision
+	sign             UpstreamSigner
+	base             mediaurl.Base
+	baseParsed       bool
+	verifiedOrigin   string
 }
 
 func (r *playlistRewriter) resolve(ref string) (string, error) {
@@ -75,7 +77,62 @@ func (r *playlistRewriter) writeMappedURL(b *strings.Builder, abs string) error 
 	} else {
 		b.WriteString(url.QueryEscape(signature))
 	}
+	if r.localQuerySuffix != "" {
+		b.WriteString(r.localQuerySuffix)
+	}
 	return nil
+}
+
+func (r *playlistRewriter) appendMappedURLBytes(dst []byte, abs string) ([]byte, error) {
+	if r.shouldRewrite != nil && !r.shouldRewrite(abs) {
+		return append(dst, abs...), nil
+	}
+	if err := r.checkHost(abs); err != nil {
+		return nil, err
+	}
+	if r.sign == nil {
+		return append(dst, abs...), nil
+	}
+	signature := r.sign(abs)
+	if signature == "" {
+		return append(dst, abs...), nil
+	}
+	dst = append(dst, r.proxyPrefix...)
+	dst = base64.RawURLEncoding.AppendEncode(dst, []byte(abs))
+	dst = append(dst, mediaExtension(abs)...)
+	dst = append(dst, "?sig="...)
+	if isQueryUnescaped(signature) {
+		dst = append(dst, signature...)
+	} else {
+		dst = append(dst, url.QueryEscape(signature)...)
+	}
+	if r.localQuerySuffix != "" {
+		dst = append(dst, r.localQuerySuffix...)
+	}
+	return dst, nil
+}
+
+func (r *playlistRewriter) appendTagURIBytes(dst, tag []byte) ([]byte, error) {
+	const key = `URI="`
+	idx := bytes.Index(tag, []byte(key))
+	if idx < 0 {
+		return append(dst, tag...), nil
+	}
+	start := idx + len(key)
+	end := bytes.IndexByte(tag[start:], '"')
+	if end < 0 {
+		return append(dst, tag...), nil
+	}
+	abs, err := r.resolve(string(tag[start : start+end]))
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, tag[:start]...)
+	dst, err = r.appendMappedURLBytes(dst, abs)
+	if err != nil {
+		return nil, err
+	}
+	return append(dst, tag[start+end:]...), nil
 }
 
 func (r *playlistRewriter) writeTagURI(b *strings.Builder, tag string) error {
@@ -150,6 +207,60 @@ func RewritePlaylist(
 		rest = after
 	}
 	return b.String(), nil
+}
+
+func RewritePlaylistBytes(
+	playlist []byte,
+	playlistURL, proxyPrefix, localQuerySuffix string,
+	allowedPrivate map[string]struct{},
+	shouldRewrite RewriteDecision,
+	sign UpstreamSigner,
+) ([]byte, error) {
+	if !strings.HasPrefix(proxyPrefix, "/") || strings.HasPrefix(proxyPrefix, "//") {
+		localQuerySuffix = ""
+	}
+	rw := playlistRewriter{
+		playlistURL:      playlistURL,
+		proxyPrefix:      proxyPrefix,
+		localQuerySuffix: localQuerySuffix,
+		allowedPrivate:   allowedPrivate,
+		shouldRewrite:    shouldRewrite,
+		sign:             sign,
+	}
+	out := make([]byte, 0, len(playlist)+len(playlist)/2+64)
+	for rest := playlist; ; {
+		line, after, hasNL := bytes.Cut(rest, []byte{'\n'})
+		trim := bytes.TrimSpace(line)
+		var err error
+		switch {
+		case len(trim) == 0:
+			out = append(out, line...)
+		case trim[0] == '#':
+			if bytes.Contains(trim, []byte(`URI="`)) {
+				out, err = rw.appendTagURIBytes(out, trim)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				out = append(out, line...)
+			}
+		default:
+			abs, resolveErr := rw.resolve(string(trim))
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			out, err = rw.appendMappedURLBytes(out, abs)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !hasNL {
+			break
+		}
+		out = append(out, '\n')
+		rest = after
+	}
+	return out, nil
 }
 
 func EncodeUpstream(absolute string) string {
