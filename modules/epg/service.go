@@ -38,6 +38,9 @@ type ServiceConfig struct {
 	GeneratorInfoName     string
 	MaxRefreshConcurrency int
 	MaxSourceBytes        int64
+	MaxPastAge            time.Duration
+	MaxFutureHorizon      time.Duration
+	Now                   func() time.Time
 	OnError               func(error)
 }
 
@@ -362,7 +365,7 @@ func (s *Service) ingestSource(source Source, known knownState, fetched FetchRes
 	}
 	scanErr := scanIngest(reader, s.timezoneFor(source), Handler{
 		Channel:   item.addChannel,
-		Programme: item.addProgramme,
+		Programme: s.programmeIngestFilter(item.addProgramme),
 	})
 	if limited.err != nil {
 		return SourceState{}, known.digest, false, limited.err
@@ -420,6 +423,34 @@ func (s *Service) timezoneFor(source Source) string {
 		return source.Timezone
 	}
 	return s.config.DefaultTimezone
+}
+
+func (s *Service) programmeIngestFilter(next func(Programme) error) func(Programme) error {
+	if s.config.MaxPastAge <= 0 && s.config.MaxFutureHorizon <= 0 {
+		return next
+	}
+	nowFn := s.config.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn().UTC()
+	pastCutoff := now.Add(-s.config.MaxPastAge)
+	futureCutoff := now.Add(s.config.MaxFutureHorizon)
+	return func(programme Programme) error {
+		if s.config.MaxPastAge > 0 {
+			end := programme.Start.Time
+			if programme.Stop != nil && !programme.Stop.Time.IsZero() {
+				end = programme.Stop.Time
+			}
+			if !end.IsZero() && end.Before(pastCutoff) {
+				return nil
+			}
+		}
+		if s.config.MaxFutureHorizon > 0 && !programme.Start.Time.IsZero() && programme.Start.Time.After(futureCutoff) {
+			return nil
+		}
+		return next(programme)
+	}
 }
 
 func (s *Service) Run(ctx context.Context) {
@@ -555,20 +586,37 @@ func getPooledXMLBuffer() *bytes.Buffer {
 }
 
 func putPooledXMLBuffer(buf *bytes.Buffer) {
-	if buf.Cap() <= 4<<20 {
+	if buf.Cap() <= 256<<10 {
 		buf.Reset()
 		xmlBufferPool.Put(buf)
 	}
 }
 
-func (s *Service) streamChannelsAndProgrammesXML(channels []ChannelRef, chanBuf, progBuf *bytes.Buffer) bool {
+type matchedXMLChannel struct {
+	ref    ChannelRef
+	source storedChannel
+	tz     string
+}
+
+func (s *Service) writeDocumentXML(dst io.Writer, channels []ChannelRef) error {
+	docHeader := Document{GeneratorInfoName: s.config.GeneratorInfoName}
+	chunkBuf := getPooledXMLBuffer()
+	defer putPooledXMLBuffer(chunkBuf)
+
 	if s.store == nil || len(channels) == 0 {
-		return false
+		writeDocumentOpen(chunkBuf, &docHeader)
+		writeDocumentClose(chunkBuf, false)
+		_, err := dst.Write(chunkBuf.Bytes())
+		return err
 	}
 	sourceIDs, sourceTimezones := s.snapshotSourcesAndTimezones()
 	if len(sourceIDs) == 0 {
-		return false
+		writeDocumentOpen(chunkBuf, &docHeader)
+		writeDocumentClose(chunkBuf, false)
+		_, err := dst.Write(chunkBuf.Bytes())
+		return err
 	}
+
 	s.store.mu.RLock()
 	var readErrors []error
 	defer func() {
@@ -577,7 +625,9 @@ func (s *Service) streamChannelsAndProgrammesXML(channels []ChannelRef, chanBuf,
 			s.reportError(err)
 		}
 	}()
-	hasChildren := false
+
+	writeDocumentOpen(chunkBuf, &docHeader)
+	matched := make([]matchedXMLChannel, 0, len(channels))
 	seenKilnIDs := make(map[string]struct{}, len(channels))
 	for _, channel := range channels {
 		if channel.ID == "" {
@@ -598,64 +648,71 @@ func (s *Service) streamChannelsAndProgrammesXML(channels []ChannelRef, chanBuf,
 		if tz == "" {
 			tz = s.config.DefaultTimezone
 		}
-		progSnap := progBuf.Len()
-		if err := s.store.writeChannelProgrammesXML(progBuf, source.SourceID, channel.ID, source.ChannelID, tz); err != nil {
-			progBuf.Truncate(progSnap)
+		if _, err := loadSourceLocation(tz); err != nil {
 			readErrors = append(readErrors, err)
 			continue
 		}
 		seenKilnIDs[channel.ID] = struct{}{}
-		writeChannelXML(chanBuf, Channel{
+		matched = append(matched, matchedXMLChannel{ref: channel, source: source, tz: tz})
+		writeChannelXML(chunkBuf, Channel{
 			ID: channel.ID, DisplayNames: source.DisplayNames,
 			URLs: source.URLs, Icons: outputIcons(channel, source),
 		})
-		hasChildren = true
 	}
-	return hasChildren
+	hasChildren := len(matched) > 0
+	if !hasChildren {
+		writeDocumentClose(chunkBuf, false)
+		_, err := dst.Write(chunkBuf.Bytes())
+		return err
+	}
+	if _, err := dst.Write(chunkBuf.Bytes()); err != nil {
+		return err
+	}
+	for _, item := range matched {
+		chunkBuf.Reset()
+		if err := s.store.writeChannelProgrammesXML(chunkBuf, item.source.SourceID, item.ref.ID, item.source.ChannelID, item.tz); err != nil {
+			readErrors = append(readErrors, err)
+			continue
+		}
+		if chunkBuf.Len() > 0 {
+			if _, err := dst.Write(chunkBuf.Bytes()); err != nil {
+				return err
+			}
+		}
+	}
+	chunkBuf.Reset()
+	writeDocumentClose(chunkBuf, true)
+	_, err := dst.Write(chunkBuf.Bytes())
+	return err
+}
+
+func (s *Service) WriteXML(dst io.Writer, channels []ChannelRef) error {
+	return s.writeDocumentXML(dst, channels)
 }
 
 func (s *Service) XML(channels []ChannelRef) ([]byte, error) {
-	chanBuf := getPooledXMLBuffer()
-	defer putPooledXMLBuffer(chanBuf)
-	progBuf := getPooledXMLBuffer()
-	defer putPooledXMLBuffer(progBuf)
-
-	hasChildren := s.streamChannelsAndProgrammesXML(channels, chanBuf, progBuf)
-	docHeader := Document{GeneratorInfoName: s.config.GeneratorInfoName}
 	var out bytes.Buffer
-	out.Grow(96 + len(docHeader.GeneratorInfoName) + chanBuf.Len() + progBuf.Len())
-	writeDocumentOpen(&out, &docHeader)
-	out.Write(chanBuf.Bytes())
-	out.Write(progBuf.Bytes())
-	writeDocumentClose(&out, hasChildren)
+	out.Grow(max(len(channels)*256, 128))
+	if err := s.writeDocumentXML(&out, channels); err != nil {
+		return nil, err
+	}
 	return out.Bytes(), nil
 }
 
-func (s *Service) GzipXML(channels []ChannelRef) ([]byte, error) {
-	if payload, _, ok := s.cachedGzipOutput(channels); ok {
+func (s *Service) buildOrGetGzipXML(channels []ChannelRef) ([]byte, error) {
+	if payload, _, ok := s.cachedGzipRef(channels); ok {
 		return payload, nil
 	}
 
 	s.gzipMu.Lock()
 	defer s.gzipMu.Unlock()
-	cachedPayload, generation, ok := s.cachedGzipOutput(channels)
+	cachedPayload, generation, ok := s.cachedGzipRef(channels)
 	if ok {
 		return cachedPayload, nil
 	}
 
-	chanBuf := getPooledXMLBuffer()
-	defer putPooledXMLBuffer(chanBuf)
-	progBuf := getPooledXMLBuffer()
-	defer putPooledXMLBuffer(progBuf)
-	hasChildren := s.streamChannelsAndProgrammesXML(channels, chanBuf, progBuf)
-
-	var headerBuf bytes.Buffer
-	headerBuf.Grow(96 + len(s.config.GeneratorInfoName))
-	docHeader := Document{GeneratorInfoName: s.config.GeneratorInfoName}
-	writeDocumentOpen(&headerBuf, &docHeader)
-
 	var compressed bytes.Buffer
-	compressed.Grow(max((chanBuf.Len()+progBuf.Len())/6, 128))
+	compressed.Grow(max(len(channels)*128, 128))
 	writer := gzipWriterPool.Get().(*gzip.Writer)
 	writer.Reset(&compressed)
 	defer func() {
@@ -663,22 +720,7 @@ func (s *Service) GzipXML(channels []ChannelRef) ([]byte, error) {
 		gzipWriterPool.Put(writer)
 	}()
 
-	if _, err := writer.Write(headerBuf.Bytes()); err != nil {
-		return nil, fmt.Errorf("compress XMLTV: %w", err)
-	}
-	if chanBuf.Len() > 0 {
-		if _, err := writer.Write(chanBuf.Bytes()); err != nil {
-			return nil, fmt.Errorf("compress XMLTV: %w", err)
-		}
-	}
-	if progBuf.Len() > 0 {
-		if _, err := writer.Write(progBuf.Bytes()); err != nil {
-			return nil, fmt.Errorf("compress XMLTV: %w", err)
-		}
-	}
-	var closeBuf bytes.Buffer
-	writeDocumentClose(&closeBuf, hasChildren)
-	if _, err := writer.Write(closeBuf.Bytes()); err != nil {
+	if err := s.writeDocumentXML(writer, channels); err != nil {
 		return nil, fmt.Errorf("compress XMLTV: %w", err)
 	}
 	if err := writer.Close(); err != nil {
@@ -699,17 +741,34 @@ func (s *Service) GzipXML(channels []ChannelRef) ([]byte, error) {
 		s.gzipOutputCache = cached
 	}
 	s.mu.Unlock()
-	return compressedPayload, nil
+	return cached.payload, nil
 }
 
-func (s *Service) cachedGzipOutput(channels []ChannelRef) ([]byte, uint64, bool) {
+func (s *Service) WriteGzipXML(dst io.Writer, channels []ChannelRef) error {
+	payload, err := s.buildOrGetGzipXML(channels)
+	if err != nil {
+		return err
+	}
+	_, err = dst.Write(payload)
+	return err
+}
+
+func (s *Service) GzipXML(channels []ChannelRef) ([]byte, error) {
+	payload, err := s.buildOrGetGzipXML(channels)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(payload), nil
+}
+
+func (s *Service) cachedGzipRef(channels []ChannelRef) ([]byte, uint64, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	generation := s.outputGeneration
 	if s.gzipOutputCache.payload != nil &&
 		s.gzipOutputCache.generation == generation &&
 		slices.Equal(s.gzipOutputCache.channels, channels) {
-		return bytes.Clone(s.gzipOutputCache.payload), generation, true
+		return s.gzipOutputCache.payload, generation, true
 	}
 	return nil, generation, false
 }

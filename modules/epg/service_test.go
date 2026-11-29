@@ -916,3 +916,34 @@ func gunzipEPG(t *testing.T, payload []byte) string {
 	}
 	return string(decoded)
 }
+
+func TestServiceRetentionWindowFiltersOutOfRangeProgrammesDuringIngest(t *testing.T) {
+	t.Parallel()
+	const guide = `<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <channel id="one"><display-name>One</display-name></channel>
+  <programme start="20260713010000 +0000" stop="20260713020000 +0000" channel="one"><title>Expired</title></programme>
+  <programme start="20260713113000 +0000" stop="20260713123000 +0000" channel="one"><title>Current</title></programme>
+  <programme start="20260720120000 +0000" stop="20260720130000 +0000" channel="one"><title>TooFar</title></programme>
+</tv>`
+	refNow := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	service := epg.NewService(epg.ServiceConfig{
+		Sources:          []epg.Source{{ID: "s1"}},
+		MaxPastAge:       2 * time.Hour,
+		MaxFutureHorizon: 48 * time.Hour,
+		Now:              func() time.Time { return refNow },
+	}, streamingSourceFetcher{data: []byte(guide)}, nil)
+	t.Cleanup(func() { _ = service.Close() })
+
+	if err := service.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var streamed bytes.Buffer
+	if err := service.WriteXML(&streamed, []epg.ChannelRef{{ID: "ch1", EPGID: "one"}}); err != nil {
+		t.Fatal(err)
+	}
+	out := streamed.String()
+	if !strings.Contains(out, "Current") || strings.Contains(out, "Expired") || strings.Contains(out, "TooFar") {
+		t.Fatalf("unexpected filtered XML output:\n%s", out)
+	}
+}

@@ -49,6 +49,10 @@ type storedChannel struct {
 }
 
 func NewDiskStore(directory string) (*Store, error) {
+	return NewDiskStoreWithOptions(directory, false)
+}
+
+func NewDiskStoreWithOptions(directory string, lowMemory bool) (*Store, error) {
 	if directory == "" {
 		return nil, fmt.Errorf("EPG cache directory is empty")
 	}
@@ -70,7 +74,11 @@ func NewDiskStore(directory string) (*Store, error) {
 	if err := restrictStoreSidecars(path); err != nil {
 		return nil, err
 	}
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-2000)"
+	pragmas := "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-2000)&_pragma=wal_autocheckpoint(1000)"
+	if lowMemory {
+		pragmas = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(FILE)&_pragma=cache_size(-512)&_pragma=wal_autocheckpoint(256)"
+	}
+	dsn := "file:" + path + pragmas
 	store, err := openStore(dsn, path)
 	if err != nil {
 		return nil, err
