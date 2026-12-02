@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -28,18 +29,22 @@ var (
 )
 
 type Service struct {
-	priv       ed25519.PrivateKey
-	pub        ed25519.PublicKey
-	ttl        time.Duration
-	issuer     string
-	audience   string
-	bcryptCost int
-	parser     *jwt.Parser
-	keyFunc    jwt.Keyfunc
-	users      map[string]config.User
-	mu         sync.RWMutex
-	cacheMu    sync.RWMutex
-	tokenCache map[[32]byte]Claims
+	priv          ed25519.PrivateKey
+	pub           ed25519.PublicKey
+	ttl           time.Duration
+	issuer        string
+	audience      string
+	bcryptCost    int
+	bcryptSem     chan struct{}
+	parser        *jwt.Parser
+	keyFunc       jwt.Keyfunc
+	users         map[string]config.User
+	mu            sync.RWMutex
+	cacheMu       sync.RWMutex
+	tokenCache    map[[32]byte]Claims
+	tokenRing     [maxJWTCacheEntries][32]byte
+	tokenRingUsed [maxJWTCacheEntries]bool
+	tokenRingNext int
 }
 
 type LoginResult struct {
@@ -102,6 +107,7 @@ func New(cfg config.Auth, ttl time.Duration, opts Options) (*Service, error) {
 		issuer:     issuer,
 		audience:   audience,
 		bcryptCost: bcrypt.DefaultCost,
+		bcryptSem:  make(chan struct{}, max(min(runtime.GOMAXPROCS(0)/2, 4), 1)),
 		parser:     newJWTParser(issuer, audience),
 		keyFunc:    edDSAKeyFunc(km.Public),
 		users:      m,
@@ -133,7 +139,7 @@ func (s *Service) Login(username, password string) (LoginResult, error) {
 	if !ok {
 		return LoginResult{}, ErrInvalidCredentials
 	}
-	if err := VerifyPassword(u.PasswordHash, password); err != nil {
+	if err := s.verifyPasswordBounded(u.PasswordHash, password); err != nil {
 		return LoginResult{}, ErrInvalidCredentials
 	}
 	now := time.Now().UTC()
@@ -229,8 +235,16 @@ func (s *Service) Parse(token string) (Claims, error) {
 			return Claims{}, err
 		}
 		s.cacheMu.Lock()
-		if len(s.tokenCache) >= maxJWTCacheEntries {
-			clear(s.tokenCache)
+		if _, exists := s.tokenCache[digest]; !exists {
+			if s.tokenRingUsed[s.tokenRingNext] {
+				victim := s.tokenRing[s.tokenRingNext]
+				if victim != digest {
+					delete(s.tokenCache, victim)
+				}
+			}
+			s.tokenRing[s.tokenRingNext] = digest
+			s.tokenRingUsed[s.tokenRingNext] = true
+			s.tokenRingNext = (s.tokenRingNext + 1) % maxJWTCacheEntries
 		}
 		s.tokenCache[digest] = claims
 		s.cacheMu.Unlock()
@@ -268,13 +282,13 @@ func (s *Service) ChangeCredentials(
 	s.mu.RLock()
 	user, ok := s.users[username]
 	s.mu.RUnlock()
-	if !ok || VerifyPassword(user.PasswordHash, currentPassword) != nil {
+	if !ok || s.verifyPasswordBounded(user.PasswordHash, currentPassword) != nil {
 		return LoginResult{}, ErrCurrentPassword
 	}
 	updated := user
 	updated.Username = newUsername
 	if newPassword != "" {
-		hash, err := hashPasswordWithCost(newPassword, s.bcryptCost)
+		hash, err := s.hashPasswordBounded(newPassword)
 		if err != nil {
 			return LoginResult{}, apperr.Internal(err)
 		}
@@ -304,6 +318,8 @@ func (s *Service) ChangeCredentials(
 
 	s.cacheMu.Lock()
 	clear(s.tokenCache)
+	clear(s.tokenRingUsed[:])
+	s.tokenRingNext = 0
 	s.cacheMu.Unlock()
 
 	password := currentPassword
@@ -334,6 +350,22 @@ func BearerToken(h string) string {
 		return strings.TrimSpace(h[7:])
 	}
 	return ""
+}
+
+func (s *Service) verifyPasswordBounded(hash, plain string) error {
+	if s.bcryptSem != nil {
+		s.bcryptSem <- struct{}{}
+		defer func() { <-s.bcryptSem }()
+	}
+	return VerifyPassword(hash, plain)
+}
+
+func (s *Service) hashPasswordBounded(plain string) (string, error) {
+	if s.bcryptSem != nil {
+		s.bcryptSem <- struct{}{}
+		defer func() { <-s.bcryptSem }()
+	}
+	return hashPasswordWithCost(plain, s.bcryptCost)
 }
 
 func FormatUserError(err error) string {

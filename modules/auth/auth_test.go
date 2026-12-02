@@ -318,3 +318,36 @@ func TestKeyMismatch(t *testing.T) {
 		t.Fatalf("want mismatch, got %v", err)
 	}
 }
+
+func TestTokenCacheRingEvictsOldestWithoutWipingRecentEntries(t *testing.T) {
+	t.Parallel()
+	svc, err := NewForTest(nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := make([]string, maxJWTCacheEntries+8)
+	for idx := range tokens {
+		tok, _, issueErr := svc.IssuePreview("news", 5*time.Minute)
+		if issueErr != nil {
+			t.Fatal(issueErr)
+		}
+		tokens[idx] = tok
+		if _, parseErr := svc.Parse(tok); parseErr != nil {
+			t.Fatal(parseErr)
+		}
+	}
+	svc.cacheMu.RLock()
+	cacheLen := len(svc.tokenCache)
+	_, recentCached := svc.tokenCache[tokenDigest(tokens[len(tokens)-2])]
+	_, oldestCached := svc.tokenCache[tokenDigest(tokens[0])]
+	svc.cacheMu.RUnlock()
+	if cacheLen > maxJWTCacheEntries {
+		t.Fatalf("tokenCache len = %d, exceeds max %d", cacheLen, maxJWTCacheEntries)
+	}
+	if !recentCached || cacheLen < maxJWTCacheEntries-1 {
+		t.Fatalf("ring eviction wiped recent entries: len=%d recentCached=%v", cacheLen, recentCached)
+	}
+	if oldestCached {
+		t.Fatal("oldest entry survived ring wrap-around")
+	}
+}
