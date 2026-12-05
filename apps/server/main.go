@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"runtime/metrics"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -99,7 +100,8 @@ func runServer(cfgPath string) int {
 		return 1
 	}
 
-	db, err := store.Open(cfg.Server.DataDir)
+	lowMemorySQLite := resourcePlan.Profile == resources.ProfileCompact
+	db, err := store.OpenWithOptions(cfg.Server.DataDir, store.OpenOptions{LowMemory: lowMemorySQLite})
 	if err != nil {
 		log.Error("sqlite open failed", "err", err)
 		return 1
@@ -128,7 +130,7 @@ func runServer(cfgPath string) int {
 		log.Error("egress router failed", "err", err)
 		return 1
 	}
-	epgSvc, err := buildEPGService(cfg, db, egressRouter, log)
+	epgSvc, err := buildEPGServiceWithOptions(cfg, db, egressRouter, log, lowMemorySQLite)
 	if err != nil {
 		log.Error("EPG init failed", "err", err)
 		return 1
@@ -285,6 +287,10 @@ func goMemoryLimitMB(limit uint64) uint64 {
 }
 
 func buildEPGService(cfg config.File, db *store.DB, router *proxyegress.Router, log *slog.Logger) (*epg.Service, error) {
+	return buildEPGServiceWithOptions(cfg, db, router, log, false)
+}
+
+func buildEPGServiceWithOptions(cfg config.File, db *store.DB, router *proxyegress.Router, log *slog.Logger, lowMemory bool) (*epg.Service, error) {
 	rows, err := db.ListEPGSources()
 	if err != nil {
 		return nil, err
@@ -315,7 +321,7 @@ func buildEPGService(cfg config.File, db *store.DB, router *proxyegress.Router, 
 			if cacheDirectory == "" {
 				cacheDirectory = filepath.Join(cfg.Server.DataDir, "epg")
 			}
-			cache, err = epg.NewDiskStore(cacheDirectory)
+			cache, err = epg.NewDiskStoreWithOptions(cacheDirectory, lowMemory)
 		}
 		if err != nil {
 			return nil, err
@@ -364,10 +370,24 @@ func buildEPGService(cfg config.File, db *store.DB, router *proxyegress.Router, 
 		RefreshInterval:       time.Duration(cfg.EPG.RefreshIntervalMin) * time.Minute,
 		MaxRefreshConcurrency: cfg.EPG.MaxRefreshConcurrency,
 		MaxSourceBytes:        cfg.EPG.MaxSourceBytes,
+		MaxPastAge:            positiveEnvHours("KILN_EPG_PAST_HOURS"),
+		MaxFutureHorizon:      positiveEnvHours("KILN_EPG_FUTURE_HOURS"),
 		OnError: func(err error) {
 			log.Warn("EPG refresh failed", "err", err)
 		},
 	}, fetcher, cache), nil
+}
+
+func positiveEnvHours(name string) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0
+	}
+	hours, err := strconv.Atoi(raw)
+	if err != nil || hours <= 0 || hours > 24*365 {
+		return 0
+	}
+	return time.Duration(hours) * time.Hour
 }
 
 func activeEPGSourceCount(service *epg.Service) int {

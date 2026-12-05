@@ -10,6 +10,7 @@ import (
 
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/egress"
+	"github.com/babywbx/kiln/modules/filecache"
 	"github.com/babywbx/kiln/modules/proxyegress"
 	"github.com/babywbx/kiln/modules/pull"
 	"github.com/babywbx/kiln/modules/version"
@@ -71,6 +72,7 @@ func (a *FFmpegAdapter) Start(ctx context.Context, req Request) (Job, error) {
 		ChannelID:                req.ChannelID,
 		SpawnGate:                a.spawn,
 		UpgradeInsecureRedirects: req.UpgradeInsecureRedirects,
+		LowMemory:                filecache.Enabled(),
 	})
 	if err != nil {
 		return nil, err

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,6 +88,7 @@ type Manager struct {
 	obs             *observe.Service
 	egress          *proxyegress.Router
 	dataDir         string
+	sessionDir      string
 	ffmpeg          config.FFmpeg
 	keys            []config.KeyPair
 	log             *slog.Logger
@@ -195,12 +197,17 @@ func newManager(cat Catalog, pullClient *pull.Client, obs *observe.Service, data
 		log = slog.Default()
 	}
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
+	sessionDir := strings.TrimSpace(os.Getenv("KILN_SESSION_DIR"))
+	if sessionDir == "" {
+		sessionDir = filepath.Join(dataDir, "sessions")
+	}
 	m := &Manager{
 		cat:             cat,
 		pull:            pullClient,
 		obs:             obs,
 		egress:          egress,
 		dataDir:         dataDir,
+		sessionDir:      sessionDir,
 		ffmpeg:          ff,
 		keys:            append([]config.KeyPair(nil), keys...),
 		log:             log,
@@ -695,7 +702,7 @@ func (m *Manager) launchDash(s *Session) (*dashStart, error) {
 	}
 	keys := append([]config.KeyPair(nil), m.keys...)
 	generation := newGeneration()
-	work := filepath.Join(m.dataDir, "sessions", ch.ID, generation)
+	work := filepath.Join(m.sessionDir, ch.ID, generation)
 	headers := maps.Clone(upstream.Headers)
 	if headers == nil {
 		headers = map[string]string{}

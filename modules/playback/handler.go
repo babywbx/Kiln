@@ -287,8 +287,10 @@ func (h *Handler) serveHLSIndex(w http.ResponseWriter, r *http.Request, channel 
 	} else {
 		token = h.deps.Token(r)
 	}
-	rewritten, err := egress.RewritePlaylist(
-		string(body), finalURL, prefix, h.deps.Allowed, h.shouldRewriteChannel(channel),
+	var qbuf [256]byte
+	querySuffix := formatUpstreamQuerySuffix(&qbuf, token, rawQueryGet(r.URL.RawQuery, viewerQuery))
+	rewritten, err := egress.RewritePlaylistBytes(
+		body, finalURL, prefix, querySuffix, h.deps.Allowed, h.shouldRewriteChannel(channel),
 		h.signUpstream(channel.ID),
 	)
 	if err != nil {
@@ -296,10 +298,6 @@ func (h *Handler) serveHLSIndex(w http.ResponseWriter, r *http.Request, channel 
 		writeAppError(w, apperr.Wrap(apperr.CodeUpstream, http.StatusBadGateway, "invalid upstream playlist", err))
 		return
 	}
-	if token != "" {
-		rewritten = appendTokenToPlaylistURLs(rewritten, token)
-	}
-	rewritten = appendViewerToPlaylistURLs(rewritten, rawQueryGet(r.URL.RawQuery, viewerQuery))
 	if channel.MaxViewers > 0 && !h.admitViewer(w, channel.ID, viewerID) {
 		return
 	}
@@ -307,7 +305,7 @@ func (h *Handler) serveHLSIndex(w http.ResponseWriter, r *http.Request, channel 
 	hdr := w.Header()
 	hdr["Content-Type"] = hdrM3U8
 	hdr["Cache-Control"] = hdrNoStore
-	_, _ = io.WriteString(w, rewritten)
+	_, _ = w.Write(rewritten)
 }
 
 func (h *Handler) shouldRewrite(channelID string) egress.RewriteDecision {
@@ -646,23 +644,21 @@ func (h *Handler) HandleUpstream(w http.ResponseWriter, r *http.Request) {
 		} else {
 			token = h.deps.Token(r)
 		}
-		out, err := egress.RewritePlaylist(
-			string(body), response.FinalURL, prefix, h.deps.Allowed, h.shouldRewriteChannel(channel),
+		var qbuf [256]byte
+		querySuffix := formatUpstreamQuerySuffix(&qbuf, token, rawQueryGet(r.URL.RawQuery, viewerQuery))
+		out, err := egress.RewritePlaylistBytes(
+			body, response.FinalURL, prefix, querySuffix, h.deps.Allowed, h.shouldRewriteChannel(channel),
 			h.signUpstream(id),
 		)
 		if err != nil {
 			writeAppError(w, apperr.Wrap(apperr.CodeUpstream, http.StatusBadGateway, "invalid upstream playlist", err))
 			return
 		}
-		if token != "" {
-			out = appendTokenToPlaylistURLs(out, token)
-		}
-		out = appendViewerToPlaylistURLs(out, rawQueryGet(r.URL.RawQuery, viewerQuery))
 		h.deps.Observe.AddBytesOut(int64(len(out)))
 		hdr := w.Header()
 		hdr["Content-Type"] = hdrM3U8
 		hdr["Cache-Control"] = hdrNoStore
-		_, _ = io.WriteString(w, out)
+		_, _ = w.Write(out)
 		return
 	}
 	hdr := w.Header()
@@ -1110,6 +1106,22 @@ func contentTypeFor(name string) string {
 	return contentTypeHeaderFor(name)[0]
 }
 
+func formatUpstreamQuerySuffix(buf *[256]byte, token, viewer string) string {
+	if token == "" && viewer == "" {
+		return ""
+	}
+	b := buf[:0]
+	if token != "" {
+		b = append(b, "&token="...)
+		b = appendQueryEscaped(b, token)
+	}
+	if viewer != "" {
+		b = append(b, "&viewer="...)
+		b = appendQueryEscaped(b, viewer)
+	}
+	return string(b)
+}
+
 func appendTokenToPlaylistURLs(playlist, token string) string {
 	return appendQueryToPlaylistURLs(playlist, "token", token, true)
 }
@@ -1122,23 +1134,32 @@ func appendViewerToPlaylistURLs(playlist, viewer string) string {
 }
 
 func appendQueryToPlaylistURLs(playlist, key, value string, localOnly bool) string {
-	lines := strings.Split(playlist, "\n")
-	for index, line := range lines {
+	var b strings.Builder
+	b.Grow(len(playlist) + 64)
+	for rest := playlist; ; {
+		line, after, hasNL := strings.Cut(rest, "\n")
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "#") {
+		switch {
+		case trimmed == "":
+			b.WriteString(line)
+		case trimmed[0] == '#':
 			if strings.Contains(trimmed, `URI="`) {
-				lines[index] = injectQueryInURITag(trimmed, key, value, localOnly)
+				b.WriteString(injectQueryInURITag(trimmed, key, value, localOnly))
+			} else {
+				b.WriteString(line)
 			}
-			continue
+		case playlistQueryTarget(trimmed, localOnly):
+			b.WriteString(appendQuery(trimmed, key, value))
+		default:
+			b.WriteString(line)
 		}
-		if playlistQueryTarget(trimmed, localOnly) {
-			lines[index] = appendQuery(trimmed, key, value)
+		if !hasNL {
+			break
 		}
+		b.WriteByte('\n')
+		rest = after
 	}
-	return strings.Join(lines, "\n")
+	return b.String()
 }
 
 func injectQueryInURITag(tag, key, value string, localOnly bool) string {

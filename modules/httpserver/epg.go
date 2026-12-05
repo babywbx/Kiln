@@ -60,6 +60,18 @@ func (s *Server) handleChannelLogo(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(logo.Data)
 }
 
+type epgCommitWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *epgCommitWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		w.wrote = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
 func (s *Server) serveEPG(w http.ResponseWriter, r *http.Request, compressed bool) {
 	channels := s.epgChannels()
 	if s.epgActive() && !s.deps.Cfg.EPG.CacheEnabled() {
@@ -67,29 +79,31 @@ func (s *Server) serveEPG(w http.ResponseWriter, r *http.Request, compressed boo
 			s.deps.Log.Warn("EPG on-demand refresh failed", "err", err)
 		}
 	}
-	payload, err := s.epgPayload(channels, compressed)
-	if err != nil {
-		s.deps.Log.Error("render EPG failed", "err", err)
-		payload = emptyEPGPayload(compressed)
-	}
 	if compressed {
 		w.Header().Set("Content-Type", "application/gzip")
 	} else {
 		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	}
 	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(payload)
-}
-
-func (s *Server) epgPayload(channels []epg.ChannelRef, compressed bool) ([]byte, error) {
 	if !s.epgActive() {
-		return emptyEPGPayload(compressed), nil
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(emptyEPGPayload(compressed))
+		return
 	}
+	cw := &epgCommitWriter{ResponseWriter: w}
+	var err error
 	if compressed {
-		return s.deps.EPG.GzipXML(channels)
+		err = s.deps.EPG.WriteGzipXML(cw, channels)
+	} else {
+		err = s.deps.EPG.WriteXML(cw, channels)
 	}
-	return s.deps.EPG.XML(channels)
+	if err != nil {
+		s.deps.Log.Error("render EPG failed", "err", err)
+		if !cw.wrote {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(emptyEPGPayload(compressed))
+		}
+	}
 }
 
 func (s *Server) epgActive() bool {

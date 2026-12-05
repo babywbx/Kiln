@@ -1479,6 +1479,9 @@ func (n *Native) prepare(ctx context.Context, ts *trackState, seg mpd.Segment) (
 		return res
 	}
 	n.observeBudget("plaintext")
+	if len(raw) > 0 && len(clear.Clear) > 0 && &raw[0] == &clear.Clear[0] {
+		reservation.shrink(int64(cap(raw)))
+	}
 
 	res.baseTime = clear.BaseTime
 	res.duration = clear.Duration
@@ -1509,37 +1512,47 @@ func (n *Native) prepareParts(ctx context.Context, ts *trackState, raw, clear []
 	if ts.init.Track.Kind == cmaf.KindText || n.opts.PartTarget <= 0 {
 		return nil
 	}
-	peak := addBytes(int64(cap(raw)), addBytes(int64(cap(clear)), addBytes(int64(len(clear)), int64(len(clear)))))
+	baseLive := addBytes(int64(cap(raw)), int64(cap(clear)))
+	if len(raw) > 0 && len(clear) > 0 && &raw[0] == &clear[0] {
+		baseLive = int64(cap(raw))
+	}
+	partOverhead := min(max(int64(len(clear))/2, 256<<10), 2<<20)
+	peak := addBytes(baseLive, partOverhead)
 	if peak > n.gate.capacity() || !reservation.resizeContext(ctx, peak) {
 		n.log.Warn("LL-HLS parts skipped for memory budget", "track", ts.name, "segment_bytes", len(clear))
 		return nil
 	}
-	parts, err := ts.init.SplitParts(clear, n.opts.PartTarget)
-	if err != nil {
-		n.log.Warn("LL-HLS part split failed; publishing whole segment", "track", ts.name, "err", err)
-		return nil
-	}
-	prepared := make([]preparedPart, 0, len(parts))
-	for index := range parts {
-		duration := float64(parts[index].Duration) / float64(ts.init.Track.Timescale)
+	defer reservation.shrink(baseLive)
+	var prepared []preparedPart
+	var stageFailed error
+	err := ts.init.SplitPartsEach(clear, n.opts.PartTarget, func(part cmaf.Part) error {
+		duration := float64(part.Duration) / float64(ts.init.Track.Timescale)
 		if duration <= 0 {
-			continue
-		}
-		staged, stageErr := n.pub.Stage(parts[index].Data)
-		parts[index].Data = nil
-		if stageErr != nil {
-			for _, part := range prepared {
-				n.pub.Discard(part.staged)
-			}
-			n.log.Warn("LL-HLS part staging failed; publishing whole segment", "track", ts.name, "err", stageErr)
 			return nil
+		}
+		staged, stageErr := n.pub.Stage(part.Data)
+		if stageErr != nil {
+			stageFailed = stageErr
+			return stageErr
 		}
 		prepared = append(prepared, preparedPart{
 			staged:         staged,
 			duration:       duration,
-			independent:    parts[index].Independent,
-			sequenceOffset: parts[index].SequenceOffset,
+			independent:    part.Independent,
+			sequenceOffset: part.SequenceOffset,
 		})
+		return nil
+	})
+	if err != nil {
+		for _, part := range prepared {
+			n.pub.Discard(part.staged)
+		}
+		if stageFailed != nil {
+			n.log.Warn("LL-HLS part staging failed; publishing whole segment", "track", ts.name, "err", stageFailed)
+		} else {
+			n.log.Warn("LL-HLS part split failed; publishing whole segment", "track", ts.name, "err", err)
+		}
+		return nil
 	}
 	return prepared
 }
