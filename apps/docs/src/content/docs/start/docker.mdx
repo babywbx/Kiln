@@ -146,3 +146,33 @@ Kiln 不会改写线路里的代理地址，容器里填的地址必须从容器
 lite 不创建数据库，`data_dir` 只存自动生成的登录密钥和临时媒体文件；配合 `--read-only` 使用时，把可写卷挂在 `/var/lib/kiln` 上。
 
 挂进容器的 `kiln.toml` 与 `kiln.keys` 建议一律加 `:ro`。密钥文件在启动时一次性完整校验，修改后需要重启容器才会生效。
+
+## 会话目录放进内存
+
+频道播放期间，引擎会持续写入并轮换 HLS 分片，默认位置是数据卷里的 `/var/lib/kiln/data/sessions`。这些文件不需要持久化。用 `KILN_SESSION_DIR` 把它们挪到 tmpfs 上，数据卷就只承担数据库、密钥这类低频写入，适合 SD 卡、eMMC 或者按写入量计费的存储。
+
+```yaml title="compose.yaml"
+services:
+  kiln:
+    environment:
+      KILN_SESSION_DIR: "/var/lib/kiln/sessions"
+    tmpfs:
+      - /var/lib/kiln/sessions:size=256m,mode=0750,uid=999,gid=999
+```
+
+只用 `docker run` 时，等价写法是：
+
+```bash
+docker run ... \
+  -e KILN_SESSION_DIR=/var/lib/kiln/sessions \
+  --tmpfs /var/lib/kiln/sessions:size=256m,mode=0750,uid=999,gid=999 \
+  ghcr.io/babywbx/kiln:core
+```
+
+三个镜像都以 uid/gid `999` 运行。写了 `mode=0750` 却省略 `uid` 与 `gid` 时，挂载点归 root 所有，Kiln 无法在其中创建会话目录，频道会启动失败。这个写法同样适用于 `--read-only` 的 lite 容器，tmpfs 可以直接挂在可写卷 `/var/lib/kiln` 的子路径上。
+
+<Aside type="caution" title="tmpfs 占用的是内存">
+  tmpfs 里的文件计入容器的内存用量，与 Kiln 进程共享 `--memory` 限制，资源自适应计算预算时不会扣除这一部分。`size` 要按同时播放的频道数和码率留足余量：写满后新分片无法写入，对应频道会中断。不确定时，先在默认位置跑一段峰值负载，用 `du -sh /var/lib/kiln/data/sessions` 观察实际占用，再决定大小和容器的内存上限。
+</Aside>
+
+变量的完整行为见 [环境变量](/reference/env/#kiln_session_dir-只迁移会话工作目录)。

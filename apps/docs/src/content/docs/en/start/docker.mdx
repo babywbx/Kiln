@@ -146,3 +146,33 @@ Kiln never rewrites the address on a route, so an address configured inside a co
 Lite creates no database: its `data_dir` holds only the auto-generated login key and transient media files. When running with `--read-only`, mount the writable volume at `/var/lib/kiln`.
 
 Mount `kiln.toml` and `kiln.keys` read-only. The key file is fully validated once at startup, so changing it requires restarting the container.
+
+## Keeping session files in memory
+
+While channels play, the engine keeps writing and rotating HLS segments, by default under `/var/lib/kiln/data/sessions` on the data volume. None of these files need to persist. Moving them to tmpfs with `KILN_SESSION_DIR` leaves the data volume with only low-frequency writes such as the database and keys, which suits SD cards, eMMC, or storage billed by write volume.
+
+```yaml title="compose.yaml"
+services:
+  kiln:
+    environment:
+      KILN_SESSION_DIR: "/var/lib/kiln/sessions"
+    tmpfs:
+      - /var/lib/kiln/sessions:size=256m,mode=0750,uid=999,gid=999
+```
+
+The equivalent with plain `docker run`:
+
+```bash
+docker run ... \
+  -e KILN_SESSION_DIR=/var/lib/kiln/sessions \
+  --tmpfs /var/lib/kiln/sessions:size=256m,mode=0750,uid=999,gid=999 \
+  ghcr.io/babywbx/kiln:core
+```
+
+All three images run as uid/gid `999`. With `mode=0750` but no `uid` and `gid`, the mount point belongs to root, Kiln cannot create session directories in it, and channels fail to start. The same setup works for a lite container running with `--read-only`: the tmpfs can be mounted directly on a subpath of the writable `/var/lib/kiln` volume.
+
+<Aside type="caution" title="tmpfs is memory">
+  Files on tmpfs count toward the container's memory usage and share the `--memory` limit with the Kiln process, and resource adaptation does not subtract them when computing its budgets. Size it with headroom for the number of concurrently playing channels and their bitrates: once it is full, new segments cannot be written and the affected channels stop. If unsure, run a peak load at the default location first, check the real footprint with `du -sh /var/lib/kiln/data/sessions`, then pick the size and the container memory limit.
+</Aside>
+
+See [Environment variables](/en/reference/env/#kiln_session_dir-only-moves-the-session-working-directory) for the full behavior of the variable.

@@ -80,6 +80,47 @@ For a manual run, call `POST /v1/admin/epg/refresh` with the `refresh` scope. It
 - An oversized download fails the round. Existing data stays available and is flagged as stale rather than being replaced by a truncated body. The limit trips while streaming, so an oversized body is never buffered in full.
 - Under `auto` the limit is lowered with memory: below 256 MiB of memory it drops to 4 MiB, and other constrained profiles land somewhere between 4 MiB and 64 MiB depending on available memory. In disk mode it primarily bounds download and database size rather than a retained Go object graph.
 
+## Retention window
+
+By default every program in a source is stored. Many XMLTV sources carry several days of past listings and one to two weeks of upcoming ones, while players usually need only a day or two around the present. Two environment variables keep programs outside a window from being stored at ingest:
+
+| Variable | Programs dropped | Judged by |
+| --- | --- | --- |
+| `KILN_EPG_PAST_HOURS` | Programs that had already ended more than N hours before the ingest | `stop`, or `start` when it is missing |
+| `KILN_EPG_FUTURE_HOURS` | Programs that start more than N hours after the ingest | `start` |
+
+Values are integers from 1 to 8760, in hours. Anything else is treated as unset, without an error. The two are independent, have no config key, and are read once at process startup.
+
+```bash
+# Keep programs from 12 hours ago to 48 hours ahead
+KILN_EPG_PAST_HOURS=12
+KILN_EPG_FUTURE_HOURS=48
+```
+
+A narrower window shrinks `epg.db` (or memory use in memory mode), the write volume of each ingest, and the size of `/v1/epg.xml` and `/v1/epg.xml.gz` responses. The `programme_count` in each source status counts what was actually stored, so it shows the effect of trimming.
+
+### When the window is computed
+
+The window is computed once, from the moment each source is ingested, and does not move afterwards:
+
+- Stored programs are not cleaned up between ingests. In the past direction, a program can be kept for up to about N hours plus the gap between two ingests.
+- In the future direction, coverage shrinks as time passes until the next ingest fills it in again. Set `KILN_EPG_FUTURE_HOURS` well above the refresh interval `refresh_interval_min`; otherwise players may see very few upcoming listings shortly before the next ingest.
+- A source is ingested again only when its content changes. When the source answers 304, or the downloaded body is byte-for-byte identical to the previous round, Kiln keeps the existing data and trimming does not run again. If a source goes a long time without updating, both gaps above grow with it.
+
+### Applying a new window immediately
+
+The disk cache survives restarts. After enabling or changing either variable on an instance with an existing `epg.db`, a restart only makes Kiln read the new value; stored programs are replaced under the new window the next time the source changes.
+
+To apply it immediately, stop Kiln, delete `epg.db`, `epg.db-wal`, and `epg.db-shm` from the cache directory, then start it again. The first refresh fetches everything in full and stores it under the new window. Deleting the database is also the only way to reduce disk usage right away: space freed during ingest is reused inside the database, not returned to the filesystem.
+
+Neither memory mode nor `cache = false` keeps data across restarts, so the first ingest after a restart already uses the new window with no extra steps.
+
+<Aside type="caution" title="Keep the past window generous">
+  Players that show what just aired, or offer a look back at earlier programs, rely on past listings. With a window that is too short, that information disappears after the next ingest. Without real memory or disk pressure, leave the default in place.
+</Aside>
+
+Lite has no EPG and does not read either variable.
+
 ## Time zones
 
 - Every source carries its own IANA time zone, used when parsing timestamps that lack an explicit offset. Custom sources created in the console default to `UTC`.
