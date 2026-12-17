@@ -271,7 +271,7 @@ jobs:
       - name: Smoke Test Core Compact Media Path
         run: >-
           deploy/docker/core-media-smoke.sh kiln:ci-core-amd64
-          busybox:1.38.0@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616
+          busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
 
       - name: Smoke Test Image Defaults and Readiness
         run: |
@@ -311,7 +311,7 @@ jobs:
       - name: Run Installer Tests in BusyBox
         run: >-
           docker run --rm -v "$PWD:/src" -w /src
-          busybox:1.38.0@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616
+          busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
           sh scripts/install.test.sh
 
       - name: Build Core Image (arm64)
@@ -378,7 +378,7 @@ jobs:
           docker network create kilnsmoke
           docker run -d --name kiln-origin --network kilnsmoke \
             -v "$PWD/testdata/cenc:/www:ro" \
-            busybox:1.38.0@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616 \
+            busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 \
             httpd -f -p 8000 -h /www
           docker run -d --name kiln-core-media --network kilnsmoke \
             -e KILN_PLAY_OPEN=1 \

@@ -145,7 +145,7 @@ expect_label "$FULL_IMAGE" io.kiln.available.telemetry true
 core_base="$(label "$CORE_IMAGE" org.opencontainers.image.base.name)"
 full_base="$(label "$FULL_IMAGE" org.opencontainers.image.base.name)"
 case "$core_base" in
-  alpine:3.24.1@sha256:*) ;;
+  alpine:3.25.1@sha256:*) ;;
   *)
     echo "FATAL: unexpected core base image $core_base" >&2
     exit 1

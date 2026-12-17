@@ -10,7 +10,7 @@ FFmpeg binary. The core image does not contain FFmpeg. Kiln itself does not
 link against FFmpeg; the full variant invokes the binary as a separate
 process.
 
-  FFmpeg 9.0
+  FFmpeg 9.1
   https://ffmpeg.org
   Licensed under the GNU General Public License version 3 or later (GPLv3+),
   as the binary is built with --enable-gpl --enable-version3.
@@ -18,8 +18,8 @@ process.
   The binary is copied verbatim from the upstream multi-arch image pinned in
   deploy/docker/Dockerfile:
 
-    mwader/static-ffmpeg:9.0
-    sha256:b90574a4e2ae62b763c39c384526689e7eb435da6398f4fb3f6c3f1c6a14ce33
+    mwader/static-ffmpeg:9.1
+    sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9
 
   The exact build configuration is embedded in the binary and can be printed
   with `ffmpeg -buildconf`. Corresponding source for this version of FFmpeg is
