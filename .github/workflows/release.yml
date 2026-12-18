@@ -219,7 +219,7 @@ jobs:
           ls -lh dist
 
       - name: Attest Binary Provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest@v4
         with:
           subject-path: dist/kiln*.tar.gz,dist/kiln*.zip
 
@@ -246,6 +246,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      artifact-metadata: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -412,21 +413,21 @@ jobs:
         run: deploy/docker/native-media-runtime-smoke.sh kiln:release-lite-amd64 "$BUSYBOX_IMAGE"
 
       - name: Attest Core Image Provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest@v4
         with:
           subject-name: ${{ steps.refs.outputs.base }}
           subject-digest: ${{ steps.push-core.outputs.digest }}
           push-to-registry: true
 
       - name: Attest Full Image Provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest@v4
         with:
           subject-name: ${{ steps.refs.outputs.base }}
           subject-digest: ${{ steps.push-full.outputs.digest }}
           push-to-registry: true
 
       - name: Attest Lite Image Provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest@v4
         with:
           subject-name: ${{ steps.refs.outputs.base }}
           subject-digest: ${{ steps.push-lite.outputs.digest }}

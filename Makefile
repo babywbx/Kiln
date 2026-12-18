@@ -134,6 +134,7 @@ lint:
 vuln:
 	@command -v govulncheck >/dev/null 2>&1 || { echo "govulncheck not found: go install golang.org/x/vuln/cmd/govulncheck@latest"; exit 1; }
 	govulncheck ./...
+	govulncheck -tags=lite ./...
 
 ci: fmt vet vet-cross lint build test test-lite test-admin-ui test-docker-targets test-install media-oracle vuln
 

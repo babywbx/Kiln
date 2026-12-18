@@ -32,16 +32,12 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - name: Set Up Node.js and Install Dependencies
+        uses: pnpm/setup@v3
         with:
-          node-version: 24.19.0
-
-      - name: Enable Corepack
-        run: corepack enable
-
-      - name: Install Dependencies
-        run: pnpm install --frozen-lockfile
+          runtime: node@26.15.1
+          cache: true
+          require-lockfile: true
 
       - name: Run Admin UI Tests
         run: make test-admin-ui
@@ -60,16 +56,13 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - name: Set Up Node.js and Install Dependencies
+        uses: pnpm/setup@v3
         with:
-          node-version: 24.19.0
-
-      - name: Enable Corepack
-        run: corepack enable
-
-      - name: Install Dependencies
-        run: pnpm install --frozen-lockfile
+          runtime: node@26.15.1
+          cache: true
+          require-lockfile: true
+          working-directory: apps/docs
 
       - name: Typecheck Docs
         run: pnpm typecheck
@@ -99,8 +92,8 @@ jobs:
 
       - name: Install Lint and Vulnerability Tools
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
-          go install golang.org/x/vuln/cmd/govulncheck@v1.6.0
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Run gofmt Check
         run: make fmt
