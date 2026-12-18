@@ -32,11 +32,11 @@ The embedded administration interface includes the following locally served
 browser libraries. Their complete license texts are retained
 next to the distributed files under modules/httpserver/admin/assets/third_party/.
 
-  hls.js 1.6.16
+  hls.js 1.7.5
   Copyright (c) 2017 Dailymotion
   Apache License 2.0
 
-  Lucide Icons (subset sourced from @iconify-json/lucide 1.2.116)
+  Lucide Icons (subset sourced from @iconify-json/lucide 1.2.168)
   Copyright (c) 2026 Lucide Icons and Contributors
   ISC License; selected Feather-derived icons remain MIT licensed
 
@@ -49,6 +49,6 @@ Character Database by scripts/gen-romanize-data.go, which reads the kMandarin,
 kXHC1983, kTGHZ2013, kCantonese, and kSimplifiedVariant fields and re-encodes
 them. No Unicode source file is redistributed verbatim.
 
-  Unicode Character Database (Unihan)
-  Copyright © 1991-2025 Unicode, Inc. All rights reserved.
+  Unicode Character Database 18.0.0 (Unihan)
+  Copyright © 1991-2026 Unicode, Inc. All rights reserved.
   Distributed under the Terms of Use in https://www.unicode.org/copyright.html
