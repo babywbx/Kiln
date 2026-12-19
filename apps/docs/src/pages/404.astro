@@ -2,9 +2,18 @@
 import BaseLayout from "../layouts/BaseLayout.astro";
 import Header from "../components/Header.astro";
 import { config } from "virtual:nimbus/config";
+
+const title = `页面不存在 · ${config.title}`;
+const description = "页面不存在或已被移动。";
 ---
 
-<BaseLayout title={`页面不存在 · ${config.title}`} description="页面不存在或已被移动。" noindex>
+<BaseLayout title={title} description={description} noindex>
+  <Fragment slot="metadata">
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="robots" content="noindex" />
+    <link rel="icon" href="/favicon.ico" />
+  </Fragment>
   <div class="flex flex-col min-h-screen">
     <Header />
     <main id="main-content" class="flex-1 mx-auto max-w-2xl w-full px-6 py-24 text-center">

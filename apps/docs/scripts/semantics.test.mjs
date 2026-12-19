@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import test from "node:test";
+import worker from "../worker/index.js";
 
 const distUrl = new URL("../dist/", import.meta.url);
 const sourceUrl = new URL("../src/content/docs/", import.meta.url);
@@ -56,10 +57,28 @@ test("landing and 404 pages expose the skip-link target", async () => {
   }
 });
 
+test("the Worker respects explicit language choices and keeps redirects private", async () => {
+  const env = { ASSETS: { fetch: () => new Response("page") } };
+  const home = (headers) => worker.fetch(new Request("https://kiln.test/", { headers }), env);
+  const english = { "accept-language": "en-US,zh-CN;q=0.5" };
+  const redirect = await home(english);
+  assert.equal(redirect.status, 302);
+  assert.equal(redirect.headers.get("location"), "/en/");
+  assert.equal(redirect.headers.get("cache-control"), "no-store");
+  assert.match(redirect.headers.get("vary"), /Cookie/i);
+  for (const headers of [{ cookie: "lang=zh" }, { "sec-fetch-site": "same-origin" }]) {
+    const response = await home({ ...english, ...headers });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("set-cookie"), /^lang=zh;/);
+    assert.equal(await response.text(), "page");
+  }
+});
+
 test("English pages emit English social and structured metadata", async () => {
   for (const page of ["en/index.html", "en/guide/variants/index.html"]) {
     const html = await readPage(page);
-    assert.equal(metaContent(html, "property", "og:locale"), "en");
+    assert.equal(attrs(tags(html, "html")[0]).lang, "en");
+    assert.equal(metaContent(html, "property", "og:locale"), "en_US");
     assert.equal(metaContent(html, "property", "og:image:alt"), "Kiln documentation preview");
     assert.equal(metaContent(html, "name", "twitter:image:alt"), "Kiln documentation preview");
     assert.ok(jsonLd(html).length > 0);
@@ -69,7 +88,8 @@ test("English pages emit English social and structured metadata", async () => {
 
 test("Chinese pages retain Chinese social and structured metadata", async () => {
   const html = await readPage("index.html");
-  assert.equal(metaContent(html, "property", "og:locale"), "zh-CN");
+  assert.equal(attrs(tags(html, "html")[0]).lang, "zh-CN");
+  assert.equal(metaContent(html, "property", "og:locale"), "zh_CN");
   assert.equal(metaContent(html, "property", "og:image:alt"), "Kiln 文档预览");
   assert.equal(metaContent(html, "name", "twitter:image:alt"), "Kiln 文档预览");
   assert.ok(jsonLd(html).length > 0);
@@ -94,6 +114,8 @@ test("search combobox exposes a name, focus indicator, and live status", async (
 test("404 is noindex without canonical or language alternates", async () => {
   const html = await readPage("404.html");
   assert.equal(metaContent(html, "name", "robots"), "noindex");
+  assert.equal(metaContent(html, "property", "og:url"), undefined);
+  assert.equal(jsonLd(html).length, 0);
   assert.equal(links(html, "canonical").length, 0);
   assert.equal(links(html, "alternate").filter((link) => "hreflang" in link).length, 0);
 });
@@ -102,4 +124,38 @@ test("published documentation does not pin a concrete commit", async () => {
   for (const [path, source] of await sourceDocuments()) {
     assert.doesNotMatch(source, /`(?=[0-9a-f]{7,40}`)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}`/i, path);
   }
+});
+
+test("each published page has matching Markdown, source and social image URLs", async () => {
+  const corpus = await readPage("llms-full.txt");
+  for (const [path] of await sourceDocuments()) {
+    const slug = path.replace(/(?:^|\/)index\.mdx$|\.mdx$/, "");
+    const html = await readPage(`${slug}/index.html`);
+    const alternate = links(html, "alternate").find((link) => link.type === "text/markdown");
+    const markdownUrl = new URL(alternate.href);
+    const imageUrl = new URL(metaContent(html, "property", "og:image"));
+    assert.equal(markdownUrl.pathname, `/${slug}/index.md`);
+    assert.equal(imageUrl.pathname, `/og/${slug}.png`);
+    assert.ok(corpus.includes(markdownUrl.href), path);
+    const markdown = await readPage(`${slug}/index.md`);
+    assert.ok(markdown.includes(new URL("index.mdx", markdownUrl).href), path);
+    assert.ok((await readPage(`${slug}/index.mdx`)).startsWith("---\n"), path);
+    const image = await readFile(new URL(`.${imageUrl.pathname}`, distUrl));
+    assert.equal(image.subarray(1, 4).toString(), "PNG", path);
+  }
+});
+
+test("agent discovery points to the published index and overview", async () => {
+  const index = await readPage("llms.txt");
+  for (const section of ["guide", "start", "reference", "en"]) {
+    assert.ok(index.includes(`/${section}/llms.txt`));
+    assert.match(await readPage(`${section}/llms.txt`), /\/index\.md\)/);
+  }
+  for (const doc of ["ard", "ai-catalog"]) {
+    const { entries } = JSON.parse(await readPage(`.well-known/${doc}.json`));
+    const urls = entries.map((entry) => new URL(entry.url).pathname);
+    assert.ok(urls.includes("/llms.txt"));
+    assert.ok(urls.includes("/index.md"));
+  }
+  assert.equal(await readPage("index.md"), index);
 });

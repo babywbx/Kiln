@@ -1,7 +1,7 @@
 ---
 import { isEnglishPath } from "@/lib/i18n";
 /** Button that opens the search dialog. Cmd+K on macOS, Ctrl+K elsewhere. */
-import { Icon } from "astro-icon/components";
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
 
 const isEnglish = isEnglishPath(Astro.url.pathname);
 const searchLabel = isEnglish ? "Search" : "搜索";

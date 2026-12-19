@@ -1,18 +1,18 @@
 import type { APIRoute, GetStaticPaths } from "astro";
-import { getCollection } from "astro:content";
+import { getOgImagePages } from "@cloudflare/nimbus-docs/runtime";
 import { assertOgCovered, eyebrowFor, renderOgCard, type OgCard } from "./_og-card";
 
 export const getStaticPaths: GetStaticPaths = async () => {
-  const entries = await getCollection("docs", (entry) => !entry.data.draft);
-  return entries.map((entry) => ({
-    params: { slug: `${entry.id}.png` },
+  const pages = await getOgImagePages();
+  return Object.entries(pages).map(([slug, page]) => ({
+    params: { slug },
     props: {
       card: {
-        eyebrow: eyebrowFor(entry.id),
-        title: entry.data.title,
-        description: entry.data.description ?? "",
+        eyebrow: eyebrowFor(page.entry.id),
+        title: page.title,
+        description: page.description ?? "",
       },
-      context: entry.id,
+      context: page.entry.id,
     },
   }));
 };

@@ -5,5 +5,11 @@
     "nimbus/internal-link": "error"
   },
   "collections": {},
-  "site": "https://kiln.wbxdocs.com"
+  "site": "https://kiln.wbxdocs.com",
+  "markdownFeatures": {
+    "gfm": true,
+    "smartPunctuation": true
+  },
+  "base": "",
+  "configHash": "21b116f1e351b246decbe55fd287e79937dad63fef6d010bd50593eaff5c4d46"
 }

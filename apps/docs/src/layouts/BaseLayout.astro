@@ -103,19 +103,21 @@ const hreflangs =
       })();
     </script>
 
-    <NimbusHead
-      title={title}
-      description={description}
-      locale={lang}
-      socialImageAlt={socialImageAlt}
-      noindex={noindex}
-      markdownUrl={markdownUrl}
-      socialImage={socialImage}
-      lastUpdated={lastUpdated}
-      head={pageHead}
-      collection={collection}
-      entryId={entryId}
-    />
+    <slot name="metadata">
+      <NimbusHead
+        title={title}
+        description={description}
+        locale={lang}
+        socialImageAlt={socialImageAlt}
+        noindex={noindex}
+        markdownUrl={markdownUrl}
+        socialImage={socialImage}
+        lastUpdated={lastUpdated}
+        head={pageHead}
+        collection={collection}
+        entryId={entryId}
+      />
+    </slot>
     {hreflangs.map((alt) => (
       <link rel="alternate" hreflang={alt.hreflang} href={alt.href} />
     ))}
