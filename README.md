@@ -59,7 +59,7 @@
                             └─ 分发：M3U 播放列表、EPG、管理控制台
 ```
 
-DASH 的解密与重封装由 Go 原生实现，默认不需要 FFmpeg。整套服务是单个二进制，最小的镜像只有 3.8 MB，在 64 MiB 容器里也能正常播放。
+DASH 的解密与重封装由 Go 原生实现，默认不需要 FFmpeg。服务以单个二进制运行，Lite 镜像在 64 MiB 容器中通过了播放测试。
 
 <div align="right">
 
@@ -95,7 +95,7 @@ DASH 的解密与重封装由 Go 原生实现，默认不需要 FFmpeg。整套�
 
 下面是最短路径，逐项配置、部署方案和 API 细节见[在线文档][docs-link]。
 
-需要 Go 1.26+。原生 DASH 不需要 ffmpeg，只有兼容回退才需要。
+需要 Go 1.27.5+。原生 DASH 不需要 ffmpeg，只有兼容回退才需要。
 
 ```bash
 git clone https://github.com/babywbx/Kiln.git
@@ -193,15 +193,15 @@ Windows 从 [Releases][github-release-link] 下载 zip 包，参阅 [Windows 服
 
 | 镜像 | 能力 | 默认 packager | FFmpeg | 定位 |
 | --- | --- | --- | --- | --- |
-| `kiln:lite` | 配置、登录、M3U、播放 | `native` | 不包含 | scratch 极简运行时，3.8 MB，无数据库 |
+| `kiln:lite` | 配置、登录、M3U、播放 | `native` | 不包含 | scratch 极简运行时，无数据库 |
 | `kiln:core` | 完整 | `native` | 不包含 | 完整管理与观测，纯原生 |
-| `kiln:full` | 完整 | `auto` | 内置 9.0 | 优先原生，必要时回退 |
-| `kiln:latest` | 完整 | `auto` | 内置 9.0 | `full` 的别名 |
+| `kiln:full` | 完整 | `auto` | 内置 9.1 | 优先原生，必要时回退 |
+| `kiln:latest` | 完整 | `auto` | 内置 9.1 | `full` 的别名 |
 
 ```bash
 docker build --target full -f deploy/docker/Dockerfile -t kiln:full .
 
-docker run --rm -p 8080:8080 \
+docker run --rm --init -p 8080:8080 \
   -v "$PWD/deploy/docker/kiln.docker.toml.example:/etc/kiln/kiln.toml:ro" \
   -v "$PWD/configs/examples/kiln.keys:/etc/kiln/kiln.keys:ro" \
   -v kiln-data:/var/lib/kiln/data \

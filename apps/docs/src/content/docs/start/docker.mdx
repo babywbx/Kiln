@@ -11,13 +11,15 @@ Kiln 提供三个 Docker 镜像版本，它们使用相同的配置模型和原�
 
 | 镜像 | 能力 | 默认 packager | FFmpeg | 定位 |
 | --- | --- | --- | --- | --- |
-| <Badge text="lite" variant="success" /> | 配置、登录、M3U、播放 | `native` | 不包含 | 基于 scratch 的极简运行时，3.8 MB，无数据库 |
+| <Badge text="lite" variant="success" /> | 配置、登录、M3U、播放 | `native` | 不包含 | 基于 scratch 的极简运行时，无数据库 |
 | <Badge text="core" variant="info" /> | 完整 | `native` | 不包含 | 完整管理与观测，纯原生媒体路径 |
 | <Badge text="full" variant="warning" /> | 完整 | `auto` | 内置 | 优先原生，必要时回退到 FFmpeg |
 
 `latest` 是 `full` 的别名。三个变体都以非 root 的 uid/gid `999` 运行，默认监听 `8080`，入口命令固定为 `-config /etc/kiln/kiln.toml`，所以只要把配置挂到这个路径就不需要再传任何参数。
 
 lite 不创建 SQLite，公开接口只有 `/healthz`、`/readyz`、`/v1/auth/login`、`/v1/playlist.m3u` 和 `/v1/play/*`。配置里出现 `auto` 或 `ffmpeg` packager、EPG、OTLP、pprof 或 TLS 时，进程会在启动时直接拒绝而不是静默忽略。变体之间的能力差异见 [镜像变体对比](/guide/variants/)。
+
+本地执行 `make docker-lite` 可使用与 CI 相同的 Zstd 压缩参数。再运行 `make docker-verify-lite`，检查二进制是否在 10 MiB 以内、`docker image inspect` 报告的镜像是否在 13 MiB 以内。直连 HTTPS 上游时，双方支持即可协商 HTTP/2。
 
 <Aside type="note" title="镜像默认值不会覆盖显式配置">
   `KILN_DEFAULT_PACKAGER_ENGINE` 只在配置没有填写 `[packager].engine` 时生效。显式写 `auto`、`native` 或 `ffmpeg` 始终优先，同一份配置不会因为换了镜像标签而改变行为。

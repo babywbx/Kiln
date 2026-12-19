@@ -59,7 +59,7 @@ Self-hosted origins (HLS / DASH)  →  Kiln  →  Players / IPTV clients
                                        └─ Serve: M3U playlist, EPG, admin console
 ```
 
-DASH decryption and repackaging are implemented natively in Go, so FFmpeg is not required. The whole service is a single binary; the smallest image is 3.8 MB and plays fine inside a 64 MiB container.
+DASH decryption and repackaging are implemented natively in Go, so FFmpeg is not required. The service runs as a single binary. The Lite image passes playback tests in a 64 MiB container.
 
 <div align="right">
 
@@ -95,7 +95,7 @@ DASH decryption and repackaging are implemented natively in Go, so FFmpeg is not
 
 This is the shortest path; see the [documentation site][docs-link] for full configuration, deployment options and API details.
 
-Requires Go 1.26+. Native DASH needs no ffmpeg; only the compatibility fallback does.
+Requires Go 1.27.5+. Native DASH needs no ffmpeg; only the compatibility fallback does.
 
 ```bash
 git clone https://github.com/babywbx/Kiln.git
@@ -193,15 +193,15 @@ Three images with explicit boundaries, sharing one configuration model and the s
 
 | Image | Capabilities | Default packager | FFmpeg | Purpose |
 | --- | --- | --- | --- | --- |
-| `kiln:lite` | Config, login, M3U, playback | `native` | Not included | Minimal scratch runtime, 3.8 MB, no database |
+| `kiln:lite` | Config, login, M3U, playback | `native` | Not included | Minimal scratch runtime, no database |
 | `kiln:core` | Full | `native` | Not included | Complete management and observability, natively only |
-| `kiln:full` | Full | `auto` | Bundled, 9.0 | Native first, falls back when needed |
-| `kiln:latest` | Full | `auto` | Bundled, 9.0 | Alias for `full` |
+| `kiln:full` | Full | `auto` | Bundled, 9.1 | Native first, falls back when needed |
+| `kiln:latest` | Full | `auto` | Bundled, 9.1 | Alias for `full` |
 
 ```bash
 docker build --target full -f deploy/docker/Dockerfile -t kiln:full .
 
-docker run --rm -p 8080:8080 \
+docker run --rm --init -p 8080:8080 \
   -v "$PWD/deploy/docker/kiln.docker.toml.example:/etc/kiln/kiln.toml:ro" \
   -v "$PWD/configs/examples/kiln.keys:/etc/kiln/kiln.keys:ro" \
   -v kiln-data:/var/lib/kiln/data \
