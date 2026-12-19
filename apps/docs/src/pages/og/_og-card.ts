@@ -1,6 +1,15 @@
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import type { CanvasKit, FontMgr, Image, TextStyle } from "canvaskit-wasm/full";
+import type {
+  CanvasKit,
+  FontMgr,
+  Image,
+  Paint,
+  Paragraph,
+  ParagraphBuilder,
+  Shader,
+  TextStyle,
+} from "canvaskit-wasm/full";
 import charsetText from "../../fonts/og-charset.txt?raw";
 
 const nodeRequire = createRequire(import.meta.url);
@@ -65,7 +74,7 @@ function load(): Promise<Renderer> {
   renderer ??= (async (): Promise<Renderer> => {
     const { default: init } = await import("canvaskit-wasm/full");
     const ck = await init({
-      locateFile: (file: string) => nodeRequire.resolve(`canvaskit-wasm/bin/full/${file}`),
+      locateFile: (file: string): string => nodeRequire.resolve(`canvaskit-wasm/bin/full/${file}`),
     });
     const files = await Promise.all(
       FONT_FILES.map(async (file): Promise<ArrayBuffer> => {
@@ -109,66 +118,84 @@ export async function renderOgCard({
 
   const surface = ck.MakeSurface(WIDTH, HEIGHT);
   if (!surface) throw new Error("OG card surface unavailable");
-  const canvas = surface.getCanvas();
 
-  const background = new ck.Paint();
-  background.setShader(
-    ck.Shader.MakeLinearGradient(
+  let gradient: Shader | null = null;
+  let background: Paint | null = null;
+  let edge: Paint | null = null;
+  let builder: ParagraphBuilder | null = null;
+  let paragraph: Paragraph | null = null;
+  let snapshot: Image | null = null;
+
+  try {
+    const canvas = surface.getCanvas();
+
+    gradient = ck.Shader.MakeLinearGradient(
       [0, 0],
       [WIDTH, HEIGHT],
       [ck.Color(11, 11, 12), ck.Color(26, 26, 28)],
       null,
       ck.TileMode.Clamp,
-    ),
-  );
-  canvas.drawRect(ck.XYWHRect(0, 0, WIDTH, HEIGHT), background);
+    );
+    background = new ck.Paint();
+    background.setShader(gradient);
+    canvas.drawRect(ck.XYWHRect(0, 0, WIDTH, HEIGHT), background);
 
-  const edge = new ck.Paint();
-  edge.setStyle(ck.PaintStyle.Stroke);
-  edge.setColor(ck.Color(39, 39, 42));
-  edge.setStrokeWidth(4);
-  canvas.drawLine(0, 0, 0, HEIGHT, edge);
+    edge = new ck.Paint();
+    edge.setStyle(ck.PaintStyle.Stroke);
+    edge.setColor(ck.Color(39, 39, 42));
+    edge.setStrokeWidth(4);
+    canvas.drawLine(0, 0, 0, HEIGHT, edge);
 
-  canvas.drawImageRectOptions(
-    logo,
-    ck.XYWHRect(0, 0, logo.width(), logo.height()),
-    ck.XYWHRect(PADDING, PADDING, LOGO_SIZE, LOGO_SIZE),
-    ck.FilterMode.Linear,
-    ck.MipmapMode.Linear,
-  );
+    canvas.drawImageRectOptions(
+      logo,
+      ck.XYWHRect(0, 0, logo.width(), logo.height()),
+      ck.XYWHRect(PADDING, PADDING, LOGO_SIZE, LOGO_SIZE),
+      ck.FilterMode.Linear,
+      ck.MipmapMode.Linear,
+    );
 
-  const builder = ck.ParagraphBuilder.Make(
-    new ck.ParagraphStyle({
-      textAlign: ck.TextAlign.Left,
-      textStyle: textStyle([250, 250, 250], 68, 1.2),
-    }),
-    fonts,
-  );
-  const spacer = (size: number): void => {
-    builder.pushStyle(new ck.TextStyle({ fontSize: size, heightMultiplier: 1 }));
-    builder.addText("\n\n");
-  };
+    builder = ck.ParagraphBuilder.Make(
+      new ck.ParagraphStyle({
+        textAlign: ck.TextAlign.Left,
+        textStyle: textStyle([250, 250, 250], 68, 1.2),
+      }),
+      fonts,
+    );
+    const activeBuilder = builder;
+    const spacer = (size: number): void => {
+      activeBuilder.pushStyle(new ck.TextStyle({ fontSize: size, heightMultiplier: 1 }));
+      activeBuilder.addText("\n\n");
+    };
 
-  if (eyebrow) {
-    builder.pushStyle(new ck.TextStyle(textStyle([132, 132, 141], 28, 1.2)));
-    builder.addText(eyebrow);
-    spacer(20);
+    if (eyebrow) {
+      activeBuilder.pushStyle(new ck.TextStyle(textStyle([132, 132, 141], 28, 1.2)));
+      activeBuilder.addText(eyebrow);
+      spacer(20);
+    }
+    activeBuilder.pushStyle(new ck.TextStyle(textStyle([250, 250, 250], 68, 1.2)));
+    activeBuilder.addText(title);
+    if (description) {
+      spacer(13);
+      activeBuilder.pushStyle(new ck.TextStyle(textStyle([161, 161, 170], 31, 1.55)));
+      activeBuilder.addText(description);
+    }
+
+    paragraph = activeBuilder.build();
+    paragraph.layout(MEASURE);
+    const top = Math.max(PADDING + LOGO_SIZE + 28, HEIGHT - PADDING - paragraph.getHeight());
+    canvas.drawParagraph(paragraph, PADDING, top);
+
+    snapshot = surface.makeImageSnapshot();
+    const bytes = snapshot.encodeToBytes(ck.ImageFormat.PNG, 100);
+    if (!bytes) throw new Error("OG card encoding failed");
+    return new Uint8Array(bytes);
+  } finally {
+    snapshot?.delete();
+    paragraph?.delete();
+    builder?.delete();
+    edge?.delete();
+    background?.delete();
+    gradient?.delete();
+    surface.dispose();
   }
-  builder.pushStyle(new ck.TextStyle(textStyle([250, 250, 250], 68, 1.2)));
-  builder.addText(title);
-  if (description) {
-    spacer(13);
-    builder.pushStyle(new ck.TextStyle(textStyle([161, 161, 170], 31, 1.55)));
-    builder.addText(description);
-  }
-
-  const paragraph = builder.build();
-  paragraph.layout(MEASURE);
-  const top = Math.max(PADDING + LOGO_SIZE + 28, HEIGHT - PADDING - paragraph.getHeight());
-  canvas.drawParagraph(paragraph, PADDING, top);
-
-  const bytes = surface.makeImageSnapshot().encodeToBytes(ck.ImageFormat.PNG, 100);
-  surface.dispose();
-  if (!bytes) throw new Error("OG card encoding failed");
-  return new Uint8Array(bytes);
 }

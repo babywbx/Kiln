@@ -11,6 +11,11 @@ export interface ZhSearchDocument {
 
 export function normalizeSearch(value: unknown): string;
 export function buildSearchIndex(items: ZhSearchItem[]): Promise<ZhSearchDocument[]>;
+export function searchIndexSync(
+  index: ZhSearchDocument[],
+  rawQuery: string,
+  limit?: number,
+): ZhSearchItem[];
 export function searchIndex(
   index: ZhSearchDocument[],
   rawQuery: string,

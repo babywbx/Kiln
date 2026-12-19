@@ -1,42 +1,62 @@
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const DIGITS = new Map([...BASE64].map((character, index) => [character, index]));
+const DIGITS = new Int8Array(128).fill(-1);
+for (let i = 0; i < BASE64.length; i += 1) DIGITS[BASE64.charCodeAt(i)] = i;
+
 const CJK_FIRST = 0x4e00;
 const VARIANT_LIMIT = 16;
+const ASCII_RE = /^[\x00-\x7f]*$/;
+const ASCII_ALNUM_RE = /^[A-Za-z0-9]+$/;
+const titleCollator = new Intl.Collator("zh-Hans");
 
 let tablesPromise;
+let loadedTables = null;
+let dpCap = 64;
+let dpRow0 = new Uint16Array(dpCap);
+let dpRow1 = new Uint16Array(dpCap);
+let dpRow2 = new Uint16Array(dpCap);
 
-function decode(encoded) {
-  const values = [];
+function ensureDpCapacity(needed) {
+  if (needed <= dpCap) return;
+  while (dpCap < needed) dpCap *= 2;
+  dpRow0 = new Uint16Array(dpCap);
+  dpRow1 = new Uint16Array(dpCap);
+  dpRow2 = new Uint16Array(dpCap);
+}
+
+function forEachDecoded(encoded, accumulate, visit) {
+  let running = 0;
   let value = 0;
   let shift = 0;
-  for (const character of encoded) {
-    const digit = DIGITS.get(character);
-    if (digit === undefined) continue;
+  for (let i = 0; i < encoded.length; i += 1) {
+    const code = encoded.charCodeAt(i);
+    const digit = code < 128 ? DIGITS[code] : -1;
+    if (digit < 0) continue;
     value |= (digit & 31) << shift;
     if (digit & 32) {
       shift += 5;
       continue;
     }
-    values.push(value);
+    running = accumulate ? running + value : value;
+    visit(running);
     value = 0;
     shift = 0;
   }
-  return values;
 }
 
-function decodeRunning(encoded) {
-  let running = 0;
-  return decode(encoded).map((delta) => (running += delta));
+function decodeValues(encoded, accumulate) {
+  const values = [];
+  forEachDecoded(encoded, accumulate, (v) => values.push(v));
+  return values;
 }
 
 function invert(source) {
   const table = new Map();
   for (const [reading, encoded] of Object.entries(source)) {
-    for (const code of decodeRunning(encoded)) {
+    forEachDecoded(encoded, true, (code) => {
       const existing = table.get(code);
       if (existing) existing.push(reading);
       else table.set(code, [reading]);
-    }
+    });
   }
   return table;
 }
@@ -44,18 +64,21 @@ function invert(source) {
 function tables() {
   if (!tablesPromise) {
     tablesPromise = import("./romanize-data.js").then(({ PINYIN, JYUTPING, SIMPLIFY }) => {
-      const codes = decodeRunning(SIMPLIFY[0]);
-      const targets = decode(SIMPLIFY[1]);
+      const codes = decodeValues(SIMPLIFY[0], true);
+      const targets = decodeValues(SIMPLIFY[1], false);
       const simplify = new Map();
-      codes.forEach((code, index) => simplify.set(code, targets[index] + CJK_FIRST));
-      return { pinyin: invert(PINYIN), jyutping: invert(JYUTPING), simplify };
+      for (let i = 0; i < codes.length; i += 1) simplify.set(codes[i], targets[i] + CJK_FIRST);
+      loadedTables = { pinyin: invert(PINYIN), jyutping: invert(JYUTPING), simplify };
+      return loadedTables;
     });
   }
   return tablesPromise;
 }
 
 export function normalizeSearch(value) {
-  return String(value ?? "")
+  const str = String(value ?? "");
+  if (ASCII_RE.test(str)) return str.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return str
     .normalize("NFKC")
     .toLocaleLowerCase("zh-Hans")
     .replace(/[̀-ͯ]/g, "")
@@ -63,13 +86,36 @@ export function normalizeSearch(value) {
     .trim();
 }
 
-function compact(value) {
-  return normalizeSearch(value).replaceAll(" ", "");
+function countNonAscii(value) {
+  let count = 0;
+  for (let i = 0; i < value.length; i += 1) if (value.charCodeAt(i) >= 128) count += 1;
+  return count;
 }
 
-function readingsOf(character, table, simplify) {
-  const code = character.codePointAt(0);
-  return table.get(code) ?? table.get(simplify.get(code) ?? -1) ?? null;
+function uniqueInitials(readings) {
+  if (readings.length <= 1) return readings[0]?.[0] ? [readings[0][0]] : [];
+  const out = [];
+  for (let i = 0; i < readings.length; i += 1) {
+    const ch = readings[i][0];
+    if (ch && !out.includes(ch)) out.push(ch);
+  }
+  return out;
+}
+
+function uniqueStrings(...lists) {
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < lists.length; i += 1) {
+    const list = lists[i];
+    for (let j = 0; j < list.length; j += 1) {
+      const value = list[j];
+      if (value && !seen.has(value)) {
+        seen.add(value);
+        out.push(value);
+      }
+    }
+  }
+  return out;
 }
 
 function romanize(text, table, simplify) {
@@ -77,17 +123,25 @@ function romanize(text, table, simplify) {
   let latin = "";
   const flush = () => {
     if (!latin) return;
-    groups.push({ readings: [latin], han: false });
+    const raw = latin;
     latin = "";
+    const clean = ASCII_ALNUM_RE.test(raw) ? raw.toLowerCase() : normalizeSearch(raw);
+    if (!clean) return;
+    const joined = clean.includes(" ") ? clean.replaceAll(" ", "") : clean;
+    groups.push({ spaced: [clean], joined: [joined], initials: [joined[0]], han: false });
   };
   for (const character of text) {
-    const readings = readingsOf(character, table, simplify);
-    if (readings) {
-      flush();
-      groups.push({ readings, han: true });
-      continue;
+    const code = character.charCodeAt(0);
+    if (code >= 128) {
+      const cp = character.codePointAt(0);
+      const readings = table.get(cp) ?? table.get(simplify.get(cp) ?? -1) ?? null;
+      if (readings) {
+        flush();
+        groups.push({ spaced: readings, joined: readings, initials: uniqueInitials(readings), han: true });
+        continue;
+      }
     }
-    if (/\s/u.test(character)) {
+    if (code <= 32 ? (code === 32 || (code >= 9 && code <= 13)) : /\s/u.test(character)) {
       flush();
       continue;
     }
@@ -97,140 +151,167 @@ function romanize(text, table, simplify) {
   return groups;
 }
 
-function expand(groups, pick) {
-  let variants = [[]];
-  for (const { readings } of groups) {
+function expand(groups, key, separator) {
+  if (groups.length === 0) return [];
+  let variants = [""];
+  for (let g = 0; g < groups.length; g += 1) {
+    const choices = groups[g][key];
     const next = [];
-    for (const prefix of variants) {
-      for (const reading of readings) {
-        next.push([...prefix, pick(reading)]);
-        if (next.length >= VARIANT_LIMIT) break;
+    for (let i = 0; i < variants.length && next.length < VARIANT_LIMIT; i += 1) {
+      const prefix = variants[i];
+      for (let j = 0; j < choices.length && next.length < VARIANT_LIMIT; j += 1) {
+        next.push(prefix && separator ? `${prefix}${separator}${choices[j]}` : `${prefix}${choices[j]}`);
       }
-      if (next.length >= VARIANT_LIMIT) break;
     }
     variants = next;
   }
   return variants;
 }
 
-function whole(reading) {
-  return reading;
-}
-
-function initial(reading) {
-  return reading[0] ?? "";
-}
-
 function simplifyText(text, simplify) {
+  if (ASCII_RE.test(text)) return text;
   let out = "";
+  let changed = false;
   for (const character of text) {
     const mapped = simplify.get(character.codePointAt(0));
-    out += mapped === undefined ? character : String.fromCodePoint(mapped);
+    if (mapped === undefined) out += character;
+    else {
+      out += String.fromCodePoint(mapped);
+      changed = true;
+    }
   }
-  return out;
+  return changed ? out : text;
 }
 
 function romanizedForms(text, table, simplify) {
   const groups = romanize(text, table, simplify);
+  if (groups.length === 0) return { spaced: [], joined: [], initials: [] };
   const han = groups.filter((group) => group.han);
-  const spaced = expand(groups, whole).map((parts) => normalizeSearch(parts.join(" ")));
-  const joined = expand(groups, whole).map((parts) => parts.join("").toLowerCase());
-  const hanJoined = han.length > 0 && han.length < groups.length
-    ? expand(han, whole).map((parts) => parts.join("").toLowerCase())
-    : [];
-  const initials = [
-    ...expand(groups, initial).map((parts) => parts.join("").toLowerCase()),
-    ...(han.length > 0 ? expand(han, initial).map((parts) => parts.join("").toLowerCase()) : []),
-  ];
-  return { spaced, joined: [...joined, ...hanJoined], initials };
+  const partialHan = han.length > 0 && han.length < groups.length;
+  return {
+    spaced: expand(groups, "spaced", " "),
+    joined: partialHan ? uniqueStrings(expand(groups, "joined", ""), expand(han, "joined", "")) : expand(groups, "joined", ""),
+    initials: partialHan ? uniqueStrings(expand(groups, "initials", ""), expand(han, "initials", "")) : expand(groups, "initials", ""),
+  };
 }
 
 export async function buildSearchIndex(items) {
   const { pinyin, jyutping, simplify } = await tables();
   return items.map((item) => {
-    const source = [item.title, item.id, item.group, ...(item.search_aliases ?? [])]
-      .filter(Boolean)
-      .join(" ");
+    const source = [item.title, item.id, item.group, ...(item.search_aliases ?? [])].filter(Boolean).join(" ");
     const text = normalizeSearch(source);
-    const py = romanizedForms(source, pinyin, simplify);
-    const jy = romanizedForms(source, jyutping, simplify);
-    return {
-      item,
-      text,
-      simplified: normalizeSearch(simplifyText(source, simplify)),
-      compact: compact(source),
-      simplifiedCompact: compact(simplifyText(source, simplify)),
-      spaced: [...py.spaced, ...jy.spaced],
-      joined: [...py.joined, ...jy.joined],
-      initials: [...py.initials, ...jy.initials],
-    };
+    const simplifiedSource = simplifyText(source, simplify);
+    const simplified = simplifiedSource === source ? text : normalizeSearch(simplifiedSource);
+    const compact = text.includes(" ") ? text.replaceAll(" ", "") : text;
+    const simplifiedCompact = simplified === text ? compact : simplified.replaceAll(" ", "");
+    const hasNonAscii = !ASCII_RE.test(source);
+    const py = hasNonAscii ? romanizedForms(source, pinyin, simplify) : { spaced: text ? [text] : [], joined: compact ? [compact] : [], initials: [] };
+    const jy = hasNonAscii ? romanizedForms(source, jyutping, simplify) : { spaced: [], joined: [], initials: [] };
+    const initials = hasNonAscii ? uniqueStrings(py.initials, jy.initials) : romanizedForms(source, pinyin, simplify).initials;
+    const spaced = uniqueStrings(py.spaced, jy.spaced);
+    const joined = uniqueStrings(py.joined, jy.joined);
+    const fields = uniqueStrings([text, simplified], spaced);
+    const compactFields = uniqueStrings([compact, simplifiedCompact], joined);
+    const tokens = uniqueStrings(...fields.map((field) => field.split(" ")));
+    const fuzzyTokens = uniqueStrings(tokens, compactFields);
+    const fuzzyNonAscii = Uint16Array.from(fuzzyTokens, countNonAscii);
+    return { item, text, simplified, compact, simplifiedCompact, spaced, joined, initials, fields, compactFields, tokens, fuzzyTokens, fuzzyNonAscii };
   });
 }
 
-// Transposition reads row i-2, so this keeps three rows, not two.
+// Transposition reads row i-2; keep three rows.
 export function distanceWithinTwo(a, b) {
-  if (!a || !b || Math.abs(a.length - b.length) > 2) return 3;
-  let older = null;
-  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
-  for (let i = 1; i <= a.length; i += 1) {
-    const current = new Array(b.length + 1);
+  if (!a || !b) return 3;
+  const aLen = a.length;
+  const bLen = b.length;
+  if (Math.abs(aLen - bLen) > 2) return 3;
+  if (a === b) return 0;
+  ensureDpCapacity(bLen + 1);
+  let older = dpRow0;
+  let previous = dpRow1;
+  let current = dpRow2;
+  for (let j = 0; j <= bLen; j += 1) previous[j] = j;
+  for (let i = 1; i <= aLen; i += 1) {
     current[0] = i;
-    let rowMin = current[0];
-    for (let j = 1; j <= b.length; j += 1) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      let next = Math.min(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + cost);
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        next = Math.min(next, older[j - 2] + 1);
+    let rowMin = i;
+    const aCode = a.charCodeAt(i - 1);
+    const aPrev = i > 1 ? a.charCodeAt(i - 2) : -1;
+    for (let j = 1; j <= bLen; j += 1) {
+      const bCode = b.charCodeAt(j - 1);
+      let next = previous[j - 1] + (aCode === bCode ? 0 : 1);
+      if (current[j - 1] + 1 < next) next = current[j - 1] + 1;
+      if (previous[j] + 1 < next) next = previous[j] + 1;
+      if (i > 1 && j > 1 && aCode === b.charCodeAt(j - 2) && aPrev === bCode && older[j - 2] + 1 < next) {
+        next = older[j - 2] + 1;
       }
       current[j] = next;
       if (next < rowMin) rowMin = next;
     }
     if (rowMin > 2) return 3;
+    const swap = older;
     older = previous;
     previous = current;
+    current = swap;
   }
-  return Math.min(previous[b.length], 3);
+  return previous[bLen] <= 2 ? previous[bLen] : 3;
 }
 
-function scoreDocument(document, query, queryCompact, queryRomanized) {
+function scoreDocument(doc, query, queryCompact, queryNonAscii, queryRomanized) {
   if (!query) return 1;
-  const fields = [document.text, document.simplified, ...document.spaced];
-  const compactFields = [
-    document.compact,
-    document.simplifiedCompact,
-    ...document.joined,
-  ];
-  if (fields.some((field) => field === query) || compactFields.some((field) => field === queryCompact)) return 100;
-  if (fields.some((field) => field.startsWith(query)) || compactFields.some((field) => field.startsWith(queryCompact))) return 82;
-  if (fields.some((field) => field.split(" ").some((token) => token.startsWith(query)))) return 72;
-  if (compactFields.some((field) => field.includes(queryCompact))) return 60;
-  if (document.initials.some((field) => field.startsWith(queryCompact))) return 56;
-  if (queryRomanized.length > 0 && compactFields.some((field) => queryRomanized.some((form) => field.includes(form)))) return 54;
-  if (queryCompact.length >= 4) {
-    const tokens = [...fields.flatMap((field) => field.split(" ")), ...compactFields];
-    const best = Math.min(...tokens.map((token) => distanceWithinTwo(queryCompact, token)));
+  const { fields, compactFields, tokens, initials, fuzzyTokens, fuzzyNonAscii } = doc;
+  if (fields.includes(query) || compactFields.includes(queryCompact)) return 100;
+  if (fields.some((f) => f.startsWith(query)) || compactFields.some((f) => f.startsWith(queryCompact))) return 82;
+  if (tokens.some((t) => t.startsWith(query))) return 72;
+  if (compactFields.some((f) => f.includes(queryCompact))) return 60;
+  if (initials.some((f) => f.startsWith(queryCompact))) return 56;
+  if (queryRomanized.length > 0 && compactFields.some((f) => queryRomanized.some((r) => f.includes(r)))) return 54;
+  const qLen = queryCompact.length;
+  if (qLen >= 4) {
+    let best = 3;
+    for (let i = 0; i < fuzzyTokens.length; i += 1) {
+      const token = fuzzyTokens[i];
+      if (best === 1) {
+        if (token === queryCompact) { best = 0; break; }
+        continue;
+      }
+      if (Math.abs(qLen - token.length) >= best || Math.abs(queryNonAscii - fuzzyNonAscii[i]) >= best) continue;
+      const dist = distanceWithinTwo(queryCompact, token);
+      if (dist < best) {
+        best = dist;
+        if (best === 0) break;
+      }
+    }
     if (best <= 2) return 42 - best * 8;
   }
   return 0;
 }
 
+function runSearch(index, rawQuery, limit, activeTables) {
+  const query = normalizeSearch(rawQuery);
+  if (!query) return index.slice(0, limit).map(({ item }) => item);
+  const queryCompact = query.includes(" ") ? query.replaceAll(" ", "") : query;
+  const queryNonAscii = countNonAscii(queryCompact);
+  const queryRomanized = queryNonAscii > 0 && activeTables
+    ? uniqueStrings(
+        romanizedForms(rawQuery, activeTables.pinyin, activeTables.simplify).joined,
+        romanizedForms(rawQuery, activeTables.jyutping, activeTables.simplify).joined,
+      ).filter((form) => form !== queryCompact)
+    : [];
+  const matches = [];
+  for (let i = 0; i < index.length; i += 1) {
+    const score = scoreDocument(index[i], query, queryCompact, queryNonAscii, queryRomanized);
+    if (score > 0) matches.push({ item: index[i].item, score });
+  }
+  matches.sort((a, b) => b.score - a.score || titleCollator.compare(String(a.item.title), String(b.item.title)));
+  return matches.slice(0, limit).map(({ item }) => item);
+}
+
+export function searchIndexSync(index, rawQuery, limit = 50) {
+  return runSearch(index, rawQuery, limit, loadedTables);
+}
+
 export async function searchIndex(index, rawQuery, limit = 50) {
   const query = normalizeSearch(rawQuery);
   if (!query) return index.slice(0, limit).map(({ item }) => item);
-  const { pinyin, jyutping, simplify } = await tables();
-  const queryCompact = compact(rawQuery);
-  const queryRomanized = [
-    ...romanizedForms(rawQuery, pinyin, simplify).joined,
-    ...romanizedForms(rawQuery, jyutping, simplify).joined,
-  ].filter((form) => form && form !== queryCompact);
-
-  return index
-    .map((document) => ({
-      item: document.item,
-      score: scoreDocument(document, query, queryCompact, queryRomanized),
-    }))
-    .filter(({ score }) => score > 0)
-    .sort((a, b) => b.score - a.score || String(a.item.title).localeCompare(String(b.item.title), "zh-Hans"))
-    .slice(0, limit)
-    .map(({ item }) => item);
+  return runSearch(index, rawQuery, limit, loadedTables || await tables());
 }

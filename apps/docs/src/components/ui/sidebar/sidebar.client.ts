@@ -1,5 +1,3 @@
-/** Sidebar runtime: filter, persistence, "/" shortcut. */
-
 import { mount } from "@cloudflare/nimbus-docs/client";
 
 const STORAGE_KEY = "sidebar-state";
@@ -8,6 +6,24 @@ interface SidebarState {
   hash: string;
   open: boolean[];
   scroll: number;
+}
+
+interface CachedGroup {
+  el: HTMLElement;
+  labelText: string;
+  trigger: HTMLElement | null;
+  descendants: HTMLElement[];
+}
+
+interface CachedLink {
+  el: HTMLElement;
+  text: string;
+  ancestorGroups: CachedGroup[];
+}
+
+interface FilterCache {
+  links: CachedLink[];
+  groups: CachedGroup[];
 }
 
 function initSidebar(root: HTMLElement): () => void {
@@ -22,154 +38,165 @@ function initSidebar(root: HTMLElement): () => void {
     if (persistTeardown) teardowns.push(persistTeardown);
   }
 
-  return () => teardowns.forEach((t) => t());
-}
-
-// ---------------------------------------------------------------------------
-// Filter
-// ---------------------------------------------------------------------------
-
-function initFilter(root: HTMLElement): (() => void) | null {
-  const input = root.querySelector<HTMLInputElement>("[data-nb-sidebar-filter-input]");
-  // SidebarFilter is rendered *next to* Sidebar (sibling), so also look in
-  // the parent — preserves the existing layout where filter sits above.
-  const inputElement =
-    input ?? root.parentElement?.querySelector<HTMLInputElement>("[data-nb-sidebar-filter-input]") ?? null;
-  if (!inputElement) return null;
-
-  function handleInput() {
-    const query = inputElement!.value.trim().toLowerCase();
-    if (!query) {
-      resetFilter(root);
-      return;
-    }
-    applyFilter(root, query);
-  }
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      inputElement!.value = "";
-      handleInput();
-      inputElement!.blur();
-    }
-  }
-
-  inputElement.addEventListener("input", handleInput);
-  inputElement.addEventListener("keydown", handleKeydown);
-
-  return () => {
-    inputElement.removeEventListener("input", handleInput);
-    inputElement.removeEventListener("keydown", handleKeydown);
-    resetFilter(root);
+  return (): void => {
+    for (const teardown of teardowns) teardown();
   };
 }
 
-function resetFilter(root: HTMLElement): void {
-  root.querySelectorAll<HTMLElement>("[data-nb-sidebar-hidden]").forEach((el) => {
-    el.removeAttribute("data-nb-sidebar-hidden");
-  });
-  // Reset groups opened by the filter back to their saved state.
-  root
-    .querySelectorAll<HTMLElement>("[data-nb-sidebar-group][data-nb-opened-by-filter]")
-    .forEach((group) => {
-      const trigger = group.querySelector<HTMLElement>("[data-nb-collapsible-trigger]");
-      trigger?.click();
-      group.removeAttribute("data-nb-opened-by-filter");
-    });
-}
-
-function applyFilter(root: HTMLElement, query: string): void {
-  const links = root.querySelectorAll<HTMLElement>("[data-nb-sidebar-link]");
-  const groups = root.querySelectorAll<HTMLElement>("[data-nb-sidebar-group]");
-
-  links.forEach((link) => link.setAttribute("data-nb-sidebar-hidden", ""));
-  groups.forEach((group) => group.setAttribute("data-nb-sidebar-hidden", ""));
-
-  links.forEach((link) => {
-    const text = link.textContent?.toLowerCase() ?? "";
-    if (!text.includes(query)) return;
-    link.removeAttribute("data-nb-sidebar-hidden");
-    revealAncestors(link, root);
-  });
-
-  groups.forEach((group) => {
+function buildFilterCache(root: HTMLElement): FilterCache {
+  const groupByEl = new Map<HTMLElement, CachedGroup>();
+  const groups = Array.from(root.querySelectorAll<HTMLElement>("[data-nb-sidebar-group]"), (group): CachedGroup => {
     const label = group.querySelector("[data-nb-sidebar-group-label]");
-    const text = label?.textContent?.toLowerCase() ?? "";
-    if (!text.includes(query)) return;
-    group.removeAttribute("data-nb-sidebar-hidden");
-    openGroup(group);
-    group.querySelectorAll<HTMLElement>("[data-nb-sidebar-link], [data-nb-sidebar-group]")
-      .forEach((child) => child.removeAttribute("data-nb-sidebar-hidden"));
+    const cached: CachedGroup = {
+      el: group,
+      labelText: label?.textContent?.toLowerCase() ?? "",
+      trigger: group.querySelector<HTMLElement>("[data-nb-collapsible-trigger]"),
+      descendants: Array.from(group.querySelectorAll<HTMLElement>("[data-nb-sidebar-link], [data-nb-sidebar-group]")),
+    };
+    groupByEl.set(group, cached);
+    return cached;
   });
+
+  const links = Array.from(root.querySelectorAll<HTMLElement>("[data-nb-sidebar-link]"), (link): CachedLink => {
+    const ancestorGroups: CachedGroup[] = [];
+    let parent: HTMLElement | null = link.parentElement;
+    while (parent && parent !== root) {
+      const group = groupByEl.get(parent);
+      if (group) ancestorGroups.push(group);
+      parent = parent.parentElement;
+    }
+    return {
+      el: link,
+      text: link.textContent?.toLowerCase() ?? "",
+      ancestorGroups,
+    };
+  });
+
+  return { links, groups };
 }
 
-function revealAncestors(el: HTMLElement, scope: Element): void {
-  let parent: HTMLElement | null = el.parentElement;
-  while (parent && parent !== scope) {
-    if (parent.hasAttribute("data-nb-sidebar-group")) {
-      parent.removeAttribute("data-nb-sidebar-hidden");
-      openGroup(parent);
+function initFilter(root: HTMLElement): (() => void) | null {
+  const inputElement =
+    root.querySelector<HTMLInputElement>("[data-nb-sidebar-filter-input]") ??
+    root.parentElement?.querySelector<HTMLInputElement>("[data-nb-sidebar-filter-input]") ??
+    null;
+  if (!inputElement) return null;
+
+  const filterInput = inputElement;
+  const cache = buildFilterCache(root);
+
+  function handleInput(): void {
+    const query = filterInput.value.trim().toLowerCase();
+    if (!query) {
+      resetFilter(cache);
+      return;
     }
-    parent = parent.parentElement;
+    applyFilter(cache, query);
+  }
+
+  function handleKeydown(event: KeyboardEvent): void {
+    if (event.key === "Escape") {
+      filterInput.value = "";
+      handleInput();
+      filterInput.blur();
+    }
+  }
+
+  filterInput.addEventListener("input", handleInput);
+  filterInput.addEventListener("keydown", handleKeydown);
+
+  return (): void => {
+    filterInput.removeEventListener("input", handleInput);
+    filterInput.removeEventListener("keydown", handleKeydown);
+    resetFilter(cache);
+  };
+}
+
+function resetFilter(cache: FilterCache): void {
+  for (const link of cache.links) {
+    link.el.removeAttribute("data-nb-sidebar-hidden");
+  }
+  for (const group of cache.groups) {
+    group.el.removeAttribute("data-nb-sidebar-hidden");
+    if (group.el.hasAttribute("data-nb-opened-by-filter")) {
+      group.trigger?.click();
+      group.el.removeAttribute("data-nb-opened-by-filter");
+    }
   }
 }
 
-function openGroup(group: HTMLElement): void {
-  const trigger = group.querySelector<HTMLElement>("[data-nb-collapsible-trigger]");
-  if (!trigger) return;
-  if (trigger.getAttribute("data-nb-state") === "open") return;
-  group.setAttribute("data-nb-opened-by-filter", "");
-  trigger.click();
+function applyFilter(cache: FilterCache, query: string): void {
+  for (const link of cache.links) link.el.setAttribute("data-nb-sidebar-hidden", "");
+  for (const group of cache.groups) group.el.setAttribute("data-nb-sidebar-hidden", "");
+
+  for (const link of cache.links) {
+    if (!link.text.includes(query)) continue;
+    link.el.removeAttribute("data-nb-sidebar-hidden");
+    for (const group of link.ancestorGroups) {
+      group.el.removeAttribute("data-nb-sidebar-hidden");
+      openGroup(group);
+    }
+  }
+
+  for (const group of cache.groups) {
+    if (!group.labelText.includes(query)) continue;
+    group.el.removeAttribute("data-nb-sidebar-hidden");
+    openGroup(group);
+    for (const child of group.descendants) {
+      child.removeAttribute("data-nb-sidebar-hidden");
+    }
+  }
 }
 
-// ---------------------------------------------------------------------------
-// Persistence (open state + scroll)
-// ---------------------------------------------------------------------------
+function openGroup(group: CachedGroup): void {
+  if (!group.trigger) return;
+  if (group.trigger.getAttribute("data-nb-state") === "open") return;
+  group.el.setAttribute("data-nb-opened-by-filter", "");
+  group.trigger.click();
+}
 
 function initPersistence(root: HTMLElement): (() => void) | null {
-  // The scrollable container is the closest <aside> or the root itself.
   const scrollHost: HTMLElement = root.closest("aside") ?? root;
   const hash = root.dataset.nbSidebarHash ?? "";
+  const triggers = Array.from(
+    root.querySelectorAll<HTMLElement>("[data-nb-sidebar-group]"),
+    (group): HTMLElement | null => group.querySelector<HTMLElement>("[data-nb-collapsible-trigger]"),
+  );
 
   function readState(): SidebarState {
-    const groups = root.querySelectorAll<HTMLElement>("[data-nb-sidebar-group]");
-    const open: boolean[] = [];
-    groups.forEach((group) => {
-      const trigger = group.querySelector<HTMLElement>("[data-nb-collapsible-trigger]");
-      open.push(trigger?.getAttribute("data-nb-state") === "open");
-    });
+    const open = triggers.map((trigger): boolean => trigger?.getAttribute("data-nb-state") === "open");
     return { hash, open, scroll: scrollHost.scrollTop };
   }
 
-  function save() {
+  function save(): void {
     try {
       sessionStorage.setItem(STORAGE_KEY, JSON.stringify(readState()));
     } catch {}
   }
 
-  // Observe state changes on each group's trigger.
   const observer = new MutationObserver(save);
-  root.querySelectorAll<HTMLElement>("[data-nb-collapsible-trigger]").forEach((trigger) => {
+  for (const trigger of triggers) {
+    if (!trigger) continue;
     observer.observe(trigger, {
       attributes: true,
       attributeFilter: ["data-nb-state"],
     });
-  });
+  }
 
-  function handleVisibility() {
+  function handleVisibility(): void {
     if (document.visibilityState === "hidden") save();
   }
   document.addEventListener("visibilitychange", handleVisibility);
   window.addEventListener("pagehide", save);
 
   let raf = 0;
-  function handleScroll() {
+  function handleScroll(): void {
     cancelAnimationFrame(raf);
     raf = requestAnimationFrame(save);
   }
   scrollHost.addEventListener("scroll", handleScroll);
 
-  return () => {
+  return (): void => {
     observer.disconnect();
     document.removeEventListener("visibilitychange", handleVisibility);
     window.removeEventListener("pagehide", save);
@@ -178,19 +205,17 @@ function initPersistence(root: HTMLElement): (() => void) | null {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Global `/` shortcut — bound once at module load
-// ---------------------------------------------------------------------------
+let shortcutBound = false;
 
-(function bindFilterShortcut() {
-  if (document.documentElement.hasAttribute("data-nb-sidebar-shortcut-bound")) return;
-  document.documentElement.setAttribute("data-nb-sidebar-shortcut-bound", "");
+function bindFilterShortcut(): void {
+  if (shortcutBound) return;
+  shortcutBound = true;
 
-  document.addEventListener("keydown", (e) => {
-    if (e.key !== "/") return;
-    const active = document.activeElement as HTMLElement | null;
+  document.addEventListener("keydown", (event: KeyboardEvent): void => {
+    if (event.key !== "/") return;
+    const active = document.activeElement;
     if (
-      active &&
+      active instanceof HTMLElement &&
       (active.tagName === "INPUT" ||
         active.tagName === "TEXTAREA" ||
         active.isContentEditable)
@@ -201,9 +226,11 @@ function initPersistence(root: HTMLElement): (() => void) | null {
       "[data-nb-sidebar-persist] ~ * [data-nb-sidebar-filter-input], [data-nb-desktop-sidebar] [data-nb-sidebar-filter-input]",
     );
     if (!desktopInput) return;
-    e.preventDefault();
+    event.preventDefault();
     desktopInput.focus();
   });
-})();
+}
+
+bindFilterShortcut();
 
 mount("[data-nb-sidebar]", initSidebar);

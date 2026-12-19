@@ -1,133 +1,128 @@
-/**
- * Scroll-spy + animated rail indicator. Active heading tracked via a single
- * IntersectionObserver; the dash slides by arc-length so it weaves through the
- * rail's curves instead of cutting across.
- */
-
 import { mount } from "@cloudflare/nimbus-docs/client";
 
 const READING_BAND = 0.25;
 const BOTTOM_EPSILON = 2;
 const REVEAL_PADDING = 12;
 
+interface ObservedHeading {
+  el: HTMLElement;
+  index: number;
+}
+
+interface RailSegment {
+  start: number;
+  length: number;
+}
+
 function initToc(root: HTMLElement): () => void {
   const nav = root.querySelector<HTMLElement>("nav");
   const activePath = root.querySelector<SVGPathElement>("[data-nb-toc-rail-active]");
   const links = root.querySelectorAll<HTMLElement>("[data-nb-toc-link]");
-  if (!nav || !activePath || links.length === 0) return () => {};
+  if (!nav || !activePath || links.length === 0) return (): void => {};
 
+  const navEl = nav;
+  const railPath = activePath;
   const scrollHost = root.closest<HTMLElement>("[data-nb-toc-scroll-host]") ?? root;
-  const slugs = Array.from(links).map((l) => l.dataset.nbSlug!);
-  // Observe only resolvable headings, each carrying its original index, so
-  // scroll-spy stays aligned with the full-length links/segments even when a
-  // heading slugs to "" (e.g. emoji-only `## 🎉`) and has no DOM target.
+  const slugs = Array.from(links, (link): string => link.dataset.nbSlug ?? "");
   const observed = slugs
-    .map((slug, index) => ({ el: document.getElementById(slug), index }))
-    .filter((o): o is { el: HTMLElement; index: number } => o.el !== null);
-  if (observed.length === 0) return () => {};
-  const indexOfEl = new Map<HTMLElement, number>(
-    observed.map((o) => [o.el, o.index]),
+    .map((slug, index) => ({ el: slug ? document.getElementById(slug) : null, index }))
+    .filter((item): item is ObservedHeading => item.el !== null);
+  if (observed.length === 0) return (): void => {};
+
+  const indexOfEl = new Map<Element, number>(
+    observed.map((item): [Element, number] => [item.el, item.index]),
   );
 
-  let segments: { start: number; length: number }[] = [];
+  let segments: RailSegment[] = [];
   let totalLength = 0;
   let currentIndex = -1;
   let currentLink: HTMLElement | null = null;
   let hasApplied = false;
+  let lastNavWidth = -1;
+  let lastNavHeight = -1;
 
-  // Measure the rail from the DOM so the path stays pixel-perfect over the
-  // static gray rail, capturing each link's arc-length range as we go.
-  function buildRail() {
-    const navRect = nav!.getBoundingClientRect();
+  function measureCurve(subPath: string): number {
+    railPath.setAttribute("d", subPath);
+    return railPath.getTotalLength();
+  }
 
-    const m = Array.from(links).map((link) => {
-      const r = link.getBoundingClientRect();
+  function buildRail(): void {
+    const navRect = navEl.getBoundingClientRect();
+    lastNavWidth = navRect.width;
+    lastNavHeight = navRect.height;
+
+    const metrics = Array.from(links, (link) => {
+      const rect = link.getBoundingClientRect();
       return {
-        x: r.left - navRect.left + 1,
-        yTop: r.top - navRect.top,
-        yBot: r.top - navRect.top + r.height,
+        x: rect.left - navRect.left + 1,
+        yTop: rect.top - navRect.top,
+        yBot: rect.top - navRect.top + rect.height,
       };
     });
 
     let d = "";
-    const newSegments: { start: number; length: number }[] = [];
-
-    // Measure each command in isolation (O(1)) and accumulate, rather than
-    // re-measuring the whole cumulatively-growing path with getTotalLength()
-    // on every iteration — the latter is O(n^2) and blocks the main thread on
-    // pages with hundreds of headings. Arc length is additive across
-    // contiguous commands, so summing isolated sub-paths matches the total.
-    // activePath doubles as the scratch measurer here; the full `d` is written
-    // back once at the end.
-    const measure = (subPath: string) => {
-      activePath!.setAttribute("d", subPath);
-      return activePath!.getTotalLength();
-    };
-
+    const newSegments: RailSegment[] = [];
     let cumulative = 0;
     let prevX = 0;
     let prevYBot = 0;
 
-    for (let i = 0; i < m.length; i++) {
-      const cur = m[i];
+    for (let i = 0; i < metrics.length; i += 1) {
+      const cur = metrics[i];
+      if (!cur) continue;
 
       if (i === 0) {
         d += `M ${cur.x} ${cur.yTop} `;
       } else {
-        const prev = m[i - 1];
-        let connector: string;
-        if (Math.abs(cur.x - prev.x) < 0.5) {
-          connector = `L ${cur.x} ${cur.yTop} `;
-        } else {
-          // Indent change → S-curve matching the static gap SVG.
+        const prev = metrics[i - 1];
+        if (prev && Math.abs(cur.x - prev.x) < 0.5) {
+          d += `L ${cur.x} ${cur.yTop} `;
+          cumulative += Math.hypot(cur.x - prevX, cur.yTop - prevYBot);
+        } else if (prev) {
           const midY = (prev.yBot + cur.yTop) / 2;
-          connector = `C ${prev.x} ${midY}, ${cur.x} ${midY}, ${cur.x} ${cur.yTop} `;
+          const curve = `C ${prev.x} ${midY}, ${cur.x} ${midY}, ${cur.x} ${cur.yTop} `;
+          d += curve;
+          cumulative += measureCurve(`M ${prevX} ${prevYBot} ${curve}`);
         }
-        d += connector;
-        cumulative += measure(`M ${prevX} ${prevYBot} ${connector}`);
       }
 
       const start = cumulative;
-
-      const seg = `L ${cur.x} ${cur.yBot} `;
-      d += seg;
-      cumulative += measure(`M ${cur.x} ${cur.yTop} ${seg}`);
-
-      newSegments.push({ start, length: cumulative - start });
+      const segLength = Math.abs(cur.yBot - cur.yTop);
+      d += `L ${cur.x} ${cur.yBot} `;
+      cumulative += segLength;
+      newSegments.push({ start, length: segLength });
 
       prevX = cur.x;
       prevYBot = cur.yBot;
     }
 
-    activePath!.setAttribute("d", d);
+    railPath.setAttribute("d", d);
     segments = newSegments;
     totalLength = cumulative;
   }
 
-  function applyActive(index: number, instant: boolean) {
+  function applyActive(index: number, instant: boolean): void {
     const seg = segments[index];
     if (!seg) return;
 
     if (instant) {
-      activePath!.setAttribute("data-initial", "true");
-      // Force recalc so only opacity transitions on first paint (no dash sweep).
-      void activePath!.getBoundingClientRect();
+      railPath.setAttribute("data-initial", "true");
+      void railPath.getBoundingClientRect();
     }
 
-    activePath!.style.strokeDasharray = `${seg.length} ${totalLength + 1}`;
-    activePath!.style.strokeDashoffset = `${-seg.start}`;
+    railPath.style.strokeDasharray = `${seg.length} ${totalLength + 1}`;
+    railPath.style.strokeDashoffset = `${-seg.start}`;
 
     if (instant) {
-      requestAnimationFrame(() => {
-        activePath!.setAttribute("data-ready", "true");
-        requestAnimationFrame(() => {
-          activePath!.removeAttribute("data-initial");
+      requestAnimationFrame((): void => {
+        railPath.setAttribute("data-ready", "true");
+        requestAnimationFrame((): void => {
+          railPath.removeAttribute("data-initial");
         });
       });
     }
   }
 
-  function revealActiveLink(link: HTMLElement) {
+  function revealActiveLink(link: HTMLElement): void {
     const hostRect = scrollHost.getBoundingClientRect();
     const linkRect = link.getBoundingClientRect();
 
@@ -141,7 +136,7 @@ function initToc(root: HTMLElement): () => void {
     }
   }
 
-  function setActive(index: number) {
+  function setActive(index: number): void {
     if (index === currentIndex) return;
     currentIndex = index;
 
@@ -161,7 +156,7 @@ function initToc(root: HTMLElement): () => void {
   let pinnedIndex: number | null = null;
   let pinnedEnteredViewport = false;
 
-  function resolve() {
+  function resolve(): void {
     if (pinnedIndex !== null) {
       setActive(pinnedIndex);
       return;
@@ -169,11 +164,10 @@ function initToc(root: HTMLElement): () => void {
     setActive(atBottom ? links.length - 1 : observedIndex);
   }
 
-  // rootMargin collapses the root to the top band; deepest in-band heading wins.
   const spy = new IntersectionObserver(
-    (entries) => {
+    (entries): void => {
       for (const entry of entries) {
-        const i = indexOfEl.get(entry.target as HTMLElement);
+        const i = indexOfEl.get(entry.target);
         if (i === undefined) continue;
         if (entry.isIntersecting) inBand.add(i);
         else inBand.delete(i);
@@ -183,9 +177,9 @@ function initToc(root: HTMLElement): () => void {
     },
     { rootMargin: `0px 0px -${(1 - READING_BAND) * 100}% 0px`, threshold: 0 },
   );
-  observed.forEach((o) => spy.observe(o.el));
+  observed.forEach((item): void => spy.observe(item.el));
 
-  function updateBottom() {
+  function updateBottom(): void {
     const scrollEl = document.scrollingElement ?? document.documentElement;
     const maxScroll = scrollEl.scrollHeight - window.innerHeight;
     const next =
@@ -197,19 +191,20 @@ function initToc(root: HTMLElement): () => void {
     }
   }
 
-  function updateObservedIndex() {
+  function updateObservedIndex(): void {
     const bandBottom = window.innerHeight * READING_BAND;
     let nextIndex = 0;
-    for (const o of observed) {
-      if (o.el.getBoundingClientRect().top <= bandBottom) nextIndex = o.index;
+    for (const item of observed) {
+      if (item.el.getBoundingClientRect().top <= bandBottom) nextIndex = item.index;
       else break;
     }
     observedIndex = nextIndex;
   }
 
-  function releaseStalePin() {
+  function releaseStalePin(): void {
     if (pinnedIndex === null) return;
-    const heading = document.getElementById(slugs[pinnedIndex]);
+    const slug = slugs[pinnedIndex];
+    const heading = slug ? document.getElementById(slug) : null;
     if (!heading) {
       pinnedIndex = null;
       pinnedEnteredViewport = false;
@@ -230,10 +225,10 @@ function initToc(root: HTMLElement): () => void {
   }
 
   let ticking = false;
-  function onScroll() {
+  function onScroll(): void {
     if (ticking) return;
     ticking = true;
-    requestAnimationFrame(() => {
+    requestAnimationFrame((): void => {
       updateObservedIndex();
       updateBottom();
       releaseStalePin();
@@ -242,8 +237,15 @@ function initToc(root: HTMLElement): () => void {
     });
   }
 
-  function onLayoutChange() {
-    buildRail();
+  let layoutRaf = 0;
+  let railDirty = false;
+
+  function flushLayoutChange(): void {
+    layoutRaf = 0;
+    if (railDirty) {
+      railDirty = false;
+      buildRail();
+    }
     updateObservedIndex();
     updateBottom();
     releaseStalePin();
@@ -255,32 +257,39 @@ function initToc(root: HTMLElement): () => void {
     }
   }
 
+  function scheduleLayoutChange(rebuildRail: boolean): void {
+    if (rebuildRail) railDirty = true;
+    if (layoutRaf !== 0) return;
+    layoutRaf = requestAnimationFrame(flushLayoutChange);
+  }
+
   const controller = new AbortController();
 
-  nav.addEventListener(
+  navEl.addEventListener(
     "click",
-    (e) => {
-      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-      const link = (e.target as Element).closest<HTMLElement>("[data-nb-toc-link]");
+    (event: MouseEvent): void => {
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const link = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-nb-toc-link]") : null;
       if (!link) return;
-      const i = slugs.indexOf(link.dataset.nbSlug!);
+      const slug = link.dataset.nbSlug ?? "";
+      const i = slugs.indexOf(slug);
       if (i === -1) return;
       pinnedIndex = i;
-      const heading = document.getElementById(slugs[i]);
+      const heading = slug ? document.getElementById(slug) : null;
       const rect = heading?.getBoundingClientRect();
-      pinnedEnteredViewport = !!rect && rect.bottom >= 0 && rect.top <= window.innerHeight;
+      pinnedEnteredViewport = Boolean(rect && rect.bottom >= 0 && rect.top <= window.innerHeight);
       resolve();
     },
     { signal: controller.signal },
   );
 
-  // Hand-driven scrolling releases the pin and resumes auto-tracking.
-  function releasePin() {
+  function releasePin(): void {
     if (pinnedIndex === null) return;
     pinnedIndex = null;
     pinnedEnteredViewport = false;
     resolve();
   }
+
   const NAV_KEYS = new Set([
     "ArrowUp",
     "ArrowDown",
@@ -301,8 +310,8 @@ function initToc(root: HTMLElement): () => void {
   });
   window.addEventListener(
     "keydown",
-    (e) => {
-      if (NAV_KEYS.has(e.key)) releasePin();
+    (event: KeyboardEvent): void => {
+      if (NAV_KEYS.has(event.key)) releasePin();
     },
     { signal: controller.signal },
   );
@@ -311,20 +320,33 @@ function initToc(root: HTMLElement): () => void {
     passive: true,
     signal: controller.signal,
   });
-  window.addEventListener("resize", onLayoutChange, {
-    passive: true,
-    signal: controller.signal,
-  });
-
-  const ro = new ResizeObserver(onLayoutChange);
-  ro.observe(nav);
+  window.addEventListener(
+    "resize",
+    (): void => {
+      scheduleLayoutChange(false);
+    },
+    {
+      passive: true,
+      signal: controller.signal,
+    },
+  );
 
   buildRail();
   updateObservedIndex();
   updateBottom();
   resolve();
 
-  return () => {
+  const ro = new ResizeObserver((entries): void => {
+    const box = entries[0]?.contentRect;
+    if (box && Math.abs(box.width - lastNavWidth) < 0.5 && Math.abs(box.height - lastNavHeight) < 0.5) {
+      return;
+    }
+    scheduleLayoutChange(true);
+  });
+  ro.observe(navEl);
+
+  return (): void => {
+    if (layoutRaf !== 0) cancelAnimationFrame(layoutRaf);
     controller.abort();
     ro.disconnect();
     spy.disconnect();

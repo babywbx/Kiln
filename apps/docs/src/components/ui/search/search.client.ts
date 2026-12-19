@@ -1,5 +1,6 @@
 import { mount } from "@cloudflare/nimbus-docs/client";
 import type { SearchProvider, SearchResult } from "@cloudflare/nimbus-docs/types";
+import type { ZhSearchItem } from "../../../lib/zh-search/romanized-search.js";
 import { provider } from "./providers/pagefind";
 
 const isEnglishPage =
@@ -37,13 +38,14 @@ let zhStatePromise: Promise<ZhState> | null = null;
 
 function loadZhState(): Promise<ZhState> {
   if (!zhStatePromise) {
-    zhStatePromise = (async () => {
+    zhStatePromise = (async (): Promise<ZhState> => {
       const [module, response] = await Promise.all([
         import("../../../lib/zh-search/romanized-search.js"),
         fetch("/search-zh.json"),
       ]);
+      if (!response.ok) throw new Error(`Failed to load zh search index: ${response.status}`);
       const pages: ZhPageEntry[] = await response.json();
-      const items = [];
+      const items: ZhSearchItem[] = [];
       const pageTitles = new Map<string, string>();
       for (const page of pages) {
         pageTitles.set(page.u, page.t);
@@ -54,7 +56,10 @@ function loadZhState(): Promise<ZhState> {
       }
       const index = await module.buildSearchIndex(items);
       return { module, index, pageTitles };
-    })();
+    })().catch((error: unknown) => {
+      zhStatePromise = null;
+      throw error;
+    });
   }
   return zhStatePromise;
 }
@@ -63,7 +68,7 @@ async function zhSearch(query: string): Promise<SearchResult[]> {
   if (isEnglishPage || !query.trim()) return [];
   try {
     const { module, index, pageTitles } = await loadZhState();
-    const matches = await module.searchIndex(index, query, 16);
+    const matches = module.searchIndexSync(index, query, 16);
     const byUrl = new Map<string, SearchResult>();
     const entryFor = (baseUrl: string, fallbackTitle: string): SearchResult => {
       let entry = byUrl.get(baseUrl);
@@ -82,7 +87,7 @@ async function zhSearch(query: string): Promise<SearchResult[]> {
     }
     for (const match of matches) {
       if (!match.id.includes("#")) continue;
-      const [baseUrl] = match.id.split("#");
+      const [baseUrl = ""] = match.id.split("#");
       entryFor(baseUrl, match.title).subResults?.push({ title: match.title, url: match.id });
     }
     return [...byUrl.values()].slice(0, 6);
@@ -125,7 +130,7 @@ export function initSearch(config: SearchConfig): SearchInstance {
       return;
     }
     activeIndex = Math.max(-1, Math.min(newIndex, options.length - 1));
-    options.forEach((option, index) => {
+    options.forEach((option, index): void => {
       if (index === activeIndex) {
         option.setAttribute("data-highlighted", "");
         option.scrollIntoView({ block: "nearest" });
@@ -138,7 +143,7 @@ export function initSearch(config: SearchConfig): SearchInstance {
   }
 
   function clearResults(): void {
-    for (const result of resultsContainer.querySelectorAll("[role='option']")) result.remove();
+    resultsContainer.replaceChildren();
     input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
   }
@@ -148,7 +153,9 @@ export function initSearch(config: SearchConfig): SearchInstance {
     link.href = href;
     link.className = className;
     link.textContent = title;
-    link.addEventListener("click", () => onNavigate?.());
+    link.addEventListener("click", (): void => {
+      onNavigate?.();
+    });
     return link;
   }
 
@@ -177,8 +184,8 @@ export function initSearch(config: SearchConfig): SearchInstance {
       option.appendChild(subList);
     }
 
-    option.addEventListener("click", (event) => {
-      if ((event.target as Element | null)?.closest("a")) return;
+    option.addEventListener("click", (event: MouseEvent): void => {
+      if (event.target instanceof Element && event.target.closest("a")) return;
       link.click();
     });
 
@@ -215,10 +222,10 @@ export function initSearch(config: SearchConfig): SearchInstance {
       ]);
       if (signal.aborted) return;
 
-      const seen = new Set(zhResults.map((result) => result.url));
+      const seen = new Set(zhResults.map((result): string => result.url));
       const results = [
         ...zhResults,
-        ...providerResults.filter((result) => !seen.has(result.url.split("#")[0])),
+        ...providerResults.filter((result): boolean => !seen.has(result.url.split("#")[0] ?? "")),
       ];
 
       clearResults();
@@ -232,7 +239,9 @@ export function initSearch(config: SearchConfig): SearchInstance {
 
       emptyState.style.display = "none";
       input.setAttribute("aria-expanded", "true");
-      for (const result of results) resultsContainer.appendChild(buildResult(result));
+      const fragment = document.createDocumentFragment();
+      for (const result of results) fragment.appendChild(buildResult(result));
+      resultsContainer.appendChild(fragment);
     } catch {
       if (signal.aborted) return;
       clearResults();
@@ -243,7 +252,7 @@ export function initSearch(config: SearchConfig): SearchInstance {
 
   function handleInput(): void {
     if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
+    debounceTimer = setTimeout((): void => {
       const query = input.value.trim();
       if (!query) {
         activeController?.abort();
@@ -280,7 +289,7 @@ export function initSearch(config: SearchConfig): SearchInstance {
   input.closest("dialog")?.addEventListener("keydown", handleKeydown);
 
   return {
-    async reset() {
+    async reset(): Promise<void> {
       activeController?.abort();
       if (debounceTimer) clearTimeout(debounceTimer);
       input.value = "";
@@ -291,7 +300,7 @@ export function initSearch(config: SearchConfig): SearchInstance {
       emptyState.textContent = messages.hint;
       await ensureInitialized();
     },
-    destroy() {
+    destroy(): void {
       activeController?.abort();
       if (debounceTimer) clearTimeout(debounceTimer);
       input.removeEventListener("input", handleInput);
@@ -300,74 +309,63 @@ export function initSearch(config: SearchConfig): SearchInstance {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Bootstrap — imported for its side effects by SearchDialog.astro
-// (`import "./search.client"`). Wires each dialog through mount() and binds the
-// global open shortcut once.
-// ---------------------------------------------------------------------------
+const dialogOpeners = new WeakMap<HTMLDialogElement, () => void>();
 
-type SearchDialogElement = HTMLDialogElement & {
-  __openSearchDialog?: () => void;
-};
-
-function primaryDialog(): SearchDialogElement | null {
-  return document.querySelector<SearchDialogElement>("[data-search-dialog][data-search-ready]");
+function primaryDialog(): HTMLDialogElement | null {
+  return document.querySelector<HTMLDialogElement>("[data-search-dialog][data-search-ready]");
 }
 
-// The open shortcut and trigger delegation live on `document`, which survives
-// view transitions, so they are bound once for the page's lifetime — never
-// through mount()'s per-element setup/teardown. A module-scoped boolean (not an
-// <html> attribute) is the guard: ClientRouter resets <html> on every swap but
-// keeps document listeners, so an attribute guard would stack a duplicate
-// keydown handler each navigation (Cmd+K then toggles twice).
+// Module flag survives ClientRouter <html> swaps without duplicate listeners.
 let globalsBound = false;
 
-function bindGlobals() {
+function bindGlobals(): void {
   if (globalsBound) return;
   globalsBound = true;
 
-  document.addEventListener("click", (event) => {
-    const trigger = (event.target as Element | null)?.closest("[data-search-trigger]");
+  document.addEventListener("click", (event: MouseEvent): void => {
+    const trigger = event.target instanceof Element ? event.target.closest("[data-search-trigger]") : null;
     if (!trigger) return;
-    primaryDialog()?.__openSearchDialog?.();
+    const dialog = primaryDialog();
+    if (dialog) dialogOpeners.get(dialog)?.();
   });
 
-  document.addEventListener("keydown", (event) => {
+  document.addEventListener("keydown", (event: KeyboardEvent): void => {
     if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return;
     const dialog = primaryDialog();
     if (!dialog) return;
     event.preventDefault();
     if (dialog.open) dialog.close();
-    else dialog.__openSearchDialog?.();
+    else dialogOpeners.get(dialog)?.();
   });
 }
 
-// Per-element wiring: idempotent discovery now and on astro:page-load, teardown
-// on astro:before-swap. Replaces the hand-rolled data-search-ready init loop;
-// data-search-ready is now just the "wired" marker primaryDialog() selects on.
-mount("[data-search-dialog]", (root) => {
-  const dialog = root as SearchDialogElement;
+mount("[data-search-dialog]", (root: HTMLElement): (() => void) => {
+  if (!(root instanceof HTMLDialogElement)) return (): void => {};
+  const dialog = root;
   dialog.setAttribute("data-search-ready", "true");
 
   const input = dialog.querySelector<HTMLInputElement>("[data-search-input]");
   const resultsContainer = dialog.querySelector<HTMLElement>("[data-search-results]");
   const emptyState = dialog.querySelector<HTMLElement>("[data-search-empty]");
-  if (!input || !resultsContainer || !emptyState) return () => {};
+  if (!input || !resultsContainer || !emptyState) return (): void => {};
 
   const search = initSearch({
     input,
     resultsContainer,
     emptyState,
     provider,
-    onNavigate: () => dialog.close(),
+    onNavigate: (): void => dialog.close(),
   });
 
-  dialog.__openSearchDialog = () => {
+  dialogOpeners.set(dialog, (): void => {
     if (!dialog.open) dialog.showModal();
     void search.reset();
-  };
+  });
 
-  return () => search.destroy();
+  return (): void => {
+    dialogOpeners.delete(dialog);
+    search.destroy();
+  };
 });
 
 bindGlobals();
