@@ -302,24 +302,27 @@ function proxyChoices(proxies) {
   ];
 }
 
-let timezoneCache = { locale: "", choices: [] };
+let timezoneCache = { locale: "", choices: [], template: null };
 
-function zoneLabelPart(locale, timeZone, timeZoneName) {
+function zoneLabelPart(locale, timeZone, timeZoneName, now) {
   return new Intl.DateTimeFormat(locale, { timeZone, timeZoneName })
-    .formatToParts(new Date())
+    .formatToParts(now)
     .find((part) => part.type === "timeZoneName")?.value || "";
 }
 
-function timezoneChoices() {
-  if (timezoneCache.locale === i18n.locale) return timezoneCache.choices;
-  const zones = Intl.supportedValuesOf ? Intl.supportedValuesOf("timeZone") : [];
-  const choices = zones.map((zone) => {
-    const name = zoneLabelPart(i18n.locale, zone, "longGeneric");
-    const offset = zoneLabelPart(i18n.locale, zone, "shortOffset");
-    return [zone, [name, offset].filter(Boolean).join(" · ")];
-  });
-  timezoneCache = { locale: i18n.locale, choices };
-  return choices;
+function timezoneOptionsFragment() {
+  if (timezoneCache.locale !== i18n.locale || !timezoneCache.template) {
+    const now = new Date();
+    const zones = Intl.supportedValuesOf ? Intl.supportedValuesOf("timeZone") : [];
+    const choices = zones.map((zone) => {
+      const name = zoneLabelPart(i18n.locale, zone, "longGeneric", now);
+      const offset = zoneLabelPart(i18n.locale, zone, "shortOffset", now);
+      return [zone, [name, offset].filter(Boolean).join(" · ")];
+    });
+    const template = frag(...choices.map(([value, label]) => h("option", { value, label })));
+    timezoneCache = { locale: i18n.locale, choices, template };
+  }
+  return timezoneCache.template.cloneNode(true);
 }
 
 function openSourceModal({ presets, proxies, configured = null, existing = [], after }) {
@@ -384,6 +387,16 @@ function openSourceModal({ presets, proxies, configured = null, existing = [], a
     },
   });
 
+  const timezoneList = h("datalist", { id: "epg-timezones" });
+  let timezonePopulated = false;
+  const populateTimezones = () => {
+    if (timezonePopulated || !timezoneList.isConnected) return;
+    timezonePopulated = true;
+    timezoneList.append(timezoneOptionsFragment());
+  };
+  timezoneInput.addEventListener("focus", populateTimezones, { once: true });
+  const timezoneTimer = setTimeout(populateTimezones, 0);
+
   openModal({
     title: isNew ? i18n.t("epg.form.addTitle") : i18n.t("epg.form.editTitle", { source: copy.name }),
     description: i18n.t(preset ? "epg.form.presetDescription" : "epg.form.customDescription"),
@@ -394,7 +407,7 @@ function openSourceModal({ presets, proxies, configured = null, existing = [], a
       field(i18n.t("epg.form.name"), nameInput),
       h("div", { class: "span-all" }, field(i18n.t("epg.form.url"), urlInput, preset ? i18n.t("epg.form.presetDefault", { url: preset.url }) : "")),
       field(i18n.t("epg.form.timezone"), timezoneInput, i18n.t("epg.form.timezoneHint")),
-      h("datalist", { id: "epg-timezones" }, timezoneChoices().map(([value, label]) => h("option", { value, label }))),
+      timezoneList,
       field(i18n.t("epg.form.egress"), proxySelect, i18n.t("epg.form.egressHint")),
       h(
         "div",
@@ -403,5 +416,6 @@ function openSourceModal({ presets, proxies, configured = null, existing = [], a
       ),
     ),
     actions: [button(i18n.t("shared.cancel"), { onClick: closeModal }), submit],
+    onClose: () => clearTimeout(timezoneTimer),
   });
 }

@@ -601,6 +601,7 @@ function openImportModal(kind, apply) {
 
 function mergeProxies(draft, items) {
   const summary = { added: 0, replaced: 0, skipped: 0 };
+  const indexByID = new Map(draft.proxies.map((proxy, index) => [proxy.id, index]));
   for (const item of items) {
     const id = String(item?.id || "").trim();
     const url = String(item?.url || "").trim();
@@ -609,11 +610,12 @@ function mergeProxies(draft, items) {
       continue;
     }
     const entry = { id, name: String(item.name || ""), url, disabled: Boolean(item.disabled) };
-    const at = draft.proxies.findIndex((proxy) => proxy.id === id);
-    if (at >= 0) {
+    const at = indexByID.get(id);
+    if (at !== undefined) {
       draft.proxies[at] = { ...draft.proxies[at], ...entry };
       summary.replaced += 1;
     } else {
+      indexByID.set(id, draft.proxies.length);
       draft.proxies.push(entry);
       summary.added += 1;
     }
@@ -624,6 +626,7 @@ function mergeProxies(draft, items) {
 function mergeRules(draft, items) {
   const summary = { added: 0, replaced: 0, skipped: 0 };
   const known = new Set(["direct", "", ...draft.proxies.map((proxy) => proxy.id)]);
+  const indexByID = new Map(draft.rules.map((rule, index) => [rule.id, index]));
   for (const item of items) {
     const id = String(item?.id || "").trim();
     const pattern = String(item?.pattern || "").trim();
@@ -633,11 +636,12 @@ function mergeRules(draft, items) {
       continue;
     }
     const entry = { id, kind: item.kind, pattern, proxy, priority: Number(item.priority) || 100, disabled: Boolean(item.disabled) };
-    const at = draft.rules.findIndex((rule) => rule.id === id);
-    if (at >= 0) {
+    const at = indexByID.get(id);
+    if (at !== undefined) {
       draft.rules[at] = { ...draft.rules[at], ...entry };
       summary.replaced += 1;
     } else {
+      indexByID.set(id, draft.rules.length);
       draft.rules.push(entry);
       summary.added += 1;
     }

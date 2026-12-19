@@ -87,7 +87,7 @@ export async function renderOverview(ctx) {
   const metricValues = new Map();
   const metricCards = metrics.map(({ key, label, meta, read }) => {
     const value = numberRoll();
-    metricValues.set(key, { roll: value, read });
+    metricValues.set(key, { roll: value, read, last: null });
     return h(
       "article",
       { class: "metric" },
@@ -113,6 +113,10 @@ export async function renderOverview(ctx) {
     h("div", { class: "health-item" }, h("span", {}, h("strong", { text: i18n.t("overview.health.lastSync") }), h("small", { text: i18n.t("overview.health.autoRefresh") })), syncedAt),
   );
   let lastOnline = null;
+  let lastGoroutines = null;
+  let lastSynced = null;
+  let lastSessionCount = -1;
+  let lastSessionKey = null;
 
   const stop = async (channelID) => {
     const accepted = await confirmDialog({
@@ -134,9 +138,23 @@ export async function renderOverview(ctx) {
   const paint = () => {
     if (!ctx.alive()) return;
     const status = store.status;
-    for (const { roll, read } of metricValues.values()) roll.set(read(status));
-    goroutinesRoll.set(formatNumber(status?.goroutines));
-    syncedRoll.set(store.lastSyncAt ? formatClock(new Date(store.lastSyncAt)) : "—");
+    for (const metric of metricValues.values()) {
+      const next = metric.read(status);
+      if (next !== metric.last) {
+        metric.last = next;
+        metric.roll.set(next);
+      }
+    }
+    const nextGoroutines = formatNumber(status?.goroutines);
+    if (nextGoroutines !== lastGoroutines) {
+      lastGoroutines = nextGoroutines;
+      goroutinesRoll.set(nextGoroutines);
+    }
+    const nextSynced = store.lastSyncAt ? formatClock(new Date(store.lastSyncAt)) : "—";
+    if (nextSynced !== lastSynced) {
+      lastSynced = nextSynced;
+      syncedRoll.set(nextSynced);
+    }
 
     if (store.online !== lastOnline) {
       lastOnline = store.online;
@@ -145,7 +163,18 @@ export async function renderOverview(ctx) {
     }
 
     const sessions = status?.sessions || [];
-    sessionCount.textContent = i18n.t(sessions.length ? "overview.session.count" : "overview.session.none", { count: sessions.length });
+    if (sessions.length !== lastSessionCount) {
+      lastSessionCount = sessions.length;
+      sessionCount.textContent = i18n.t(sessions.length ? "overview.session.count" : "overview.session.none", { count: sessions.length });
+    }
+
+    const nextSessionKey = sessions.length
+      ? sessions
+          .map((item) => `${item.channel_id}\0${item.state || ""}\0${item.mode || ""}\0${item.engine || ""}\0${item.fallback_reason || ""}\0${item.pack_mode || ""}\0${(item.last_error || "").trim()}`)
+          .join("\n")
+      : "";
+    if (nextSessionKey === lastSessionKey) return;
+    lastSessionKey = nextSessionKey;
 
     if (!sessions.length) {
       sessionBody.replaceChildren(
@@ -154,8 +183,12 @@ export async function renderOverview(ctx) {
       return;
     }
 
-    const rows = sessions.map((session) =>
-      h(
+    const activeEl = sessionBody.contains(document.activeElement) ? document.activeElement : null;
+    const focusID = activeEl?.id || "";
+    const rows = sessions.map((session) => {
+      const stopButton = button(i18n.t("overview.stop.action"), { kind: "danger", size: "small", onClick: () => stop(session.channel_id) });
+      stopButton.id = `session-stop-${encodeURIComponent(session.channel_id)}`;
+      return h(
         "tr",
         {},
         h("td", {}, h("a", { class: "cell-link mono truncate", href: `/admin/channels/${encodeURIComponent(session.channel_id)}`, "data-route": true, text: session.channel_id })),
@@ -164,9 +197,9 @@ export async function renderOverview(ctx) {
         h("td", { class: "muted truncate", text: engineLabel(session) }),
         h("td", { class: "mono muted truncate", text: session.pack_mode || "—" }),
         errorCell(session),
-        h("td", {}, h("div", { class: "row-actions" }, button(i18n.t("overview.stop.action"), { kind: "danger", size: "small", onClick: () => stop(session.channel_id) }))),
-      ),
-    );
+        h("td", {}, h("div", { class: "row-actions" }, stopButton)),
+      );
+    });
     const offset = sessionBody.querySelector(".table-wrap")?.scrollLeft || 0;
     sessionBody.replaceChildren(table([
       i18n.t("overview.table.channel"),
@@ -178,6 +211,7 @@ export async function renderOverview(ctx) {
       "",
     ], rows));
     if (offset) sessionBody.querySelector(".table-wrap").scrollLeft = offset;
+    if (focusID) document.getElementById(focusID)?.focus();
   };
 
   paint();

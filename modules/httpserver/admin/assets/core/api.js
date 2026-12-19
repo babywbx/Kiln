@@ -18,23 +18,6 @@ export class ApiError extends Error {
   }
 }
 
-const session = { token: "", expiresAt: "", issuedAt: 0, authenticated: false, remember: false };
-let onUnauthorized = () => {};
-let onSessionAvailable = () => {};
-let onExternalLogout = () => {};
-let sessionGeneration = 0;
-let lastSignOutAt = 0;
-const sessionWaiters = new Map();
-const sessionChannel = typeof window !== "undefined" && "BroadcastChannel" in window ? new BroadcastChannel("kiln.admin.session") : null;
-
-function browserStorage(name) {
-  try {
-    return window[name];
-  } catch {
-    return null;
-  }
-}
-
 function readStorage(storage, key) {
   try {
     return storage?.getItem(key) || "";
@@ -59,216 +42,6 @@ function removeStorage(storage, key) {
   }
 }
 
-export function setUnauthorizedHandler(fn) {
-  onUnauthorized = fn;
-}
-
-export function setSessionAvailableHandler(fn) {
-  onSessionAvailable = fn;
-}
-
-export function setExternalLogoutHandler(fn) {
-  onExternalLogout = fn;
-}
-
-function resetSession() {
-  session.token = "";
-  session.expiresAt = "";
-  session.issuedAt = 0;
-  session.authenticated = false;
-  session.remember = false;
-  for (const storage of [browserStorage("localStorage"), browserStorage("sessionStorage")]) {
-    removeStorage(storage, TOKEN_KEY);
-    removeStorage(storage, EXPIRES_KEY);
-    removeStorage(storage, ISSUED_KEY);
-  }
-}
-
-function cancelSessionWaiters() {
-  for (const waiter of sessionWaiters.values()) {
-    clearTimeout(waiter.initialTimer);
-    clearTimeout(waiter.lateTimer);
-    clearTimeout(waiter.cleanupTimer);
-    if (!waiter.settled) {
-      waiter.settled = true;
-      waiter.resolve(false);
-    }
-  }
-  sessionWaiters.clear();
-}
-
-function adoptSharedSession(message) {
-  if (!message.token) return false;
-  const issuedAt = Number(message.issuedAt || 0);
-  if (!Number.isFinite(issuedAt) || issuedAt <= Math.max(lastSignOutAt, session.issuedAt)) return false;
-  const expiresAt = Date.parse(message.expiresAt || "");
-  if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return false;
-  resetSession();
-  const storage = browserStorage(message.remember ? "localStorage" : "sessionStorage");
-  writeStorage(storage, TOKEN_KEY, message.token);
-  writeStorage(storage, EXPIRES_KEY, message.expiresAt || "");
-  writeStorage(storage, ISSUED_KEY, String(issuedAt));
-  session.token = message.token;
-  session.expiresAt = message.expiresAt || "";
-  session.issuedAt = issuedAt;
-  session.authenticated = true;
-  session.remember = Boolean(message.remember);
-  return true;
-}
-
-sessionChannel?.addEventListener("message", (event) => {
-  const message = event.data || {};
-  if (message.type === "request" && session.token) {
-    sessionChannel.postMessage({
-      type: "session",
-      requestId: message.requestId,
-      token: session.token,
-      expiresAt: session.expiresAt,
-      issuedAt: session.issuedAt,
-      remember: session.remember,
-    });
-    return;
-  }
-  if (message.type === "session" && sessionWaiters.has(message.requestId)) {
-    const waiter = sessionWaiters.get(message.requestId);
-    waiter.candidates.push(message);
-    if (waiter.completed && !waiter.lateTimer) {
-      waiter.lateTimer = setTimeout(async () => {
-        clearTimeout(waiter.cleanupTimer);
-        sessionWaiters.delete(message.requestId);
-        if (!session.authenticated && await adoptNewestSession(waiter.candidates, waiter.generation)) onSessionAvailable();
-      }, 75);
-    }
-    return;
-  }
-  if (message.type === "signed-in") {
-    const generation = sessionGeneration;
-    validateAndAdoptSharedSession(message, generation).then((adopted) => {
-      if (adopted) onSessionAvailable();
-    });
-  }
-  if (message.type === "signed-out") {
-    const signedOutAt = Number(message.issuedAt || Date.now());
-    if (Number.isFinite(signedOutAt) && signedOutAt < session.issuedAt) return;
-    lastSignOutAt = Math.max(lastSignOutAt, signedOutAt);
-    sessionGeneration += 1;
-    cancelSessionWaiters();
-    resetSession();
-    onExternalLogout();
-  }
-});
-
-function activeStorage() {
-  const tab = browserStorage("sessionStorage");
-  return readStorage(tab, TOKEN_KEY) ? tab : browserStorage("localStorage");
-}
-
-export function loadSession() {
-  const storage = activeStorage();
-  const persistentStorage = browserStorage("localStorage");
-  const token = readStorage(storage, TOKEN_KEY);
-  const expiresAt = Date.parse(readStorage(storage, EXPIRES_KEY));
-  const storedIssuedAt = Number(readStorage(storage, ISSUED_KEY));
-  if (token && Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
-    clearSession({ broadcast: false });
-    return "";
-  }
-  session.token = token;
-  session.expiresAt = Number.isFinite(expiresAt) ? new Date(expiresAt).toISOString() : "";
-  session.issuedAt = Number.isFinite(storedIssuedAt) && storedIssuedAt > 0 ? storedIssuedAt : tokenIssuedAt(token) * 1000;
-  session.authenticated = Boolean(token);
-  session.remember = Boolean(token && storage === persistentStorage);
-  return token;
-}
-
-export function saveSession(token, expiresAt, remember) {
-  const issuedAt = nextEventTime();
-  sessionGeneration += 1;
-  cancelSessionWaiters();
-  resetSession();
-  const storage = browserStorage(remember ? "localStorage" : "sessionStorage");
-  writeStorage(storage, TOKEN_KEY, token);
-  writeStorage(storage, EXPIRES_KEY, expiresAt || "");
-  writeStorage(storage, ISSUED_KEY, String(issuedAt));
-  session.token = token;
-  session.expiresAt = expiresAt || "";
-  session.issuedAt = issuedAt;
-  session.authenticated = true;
-  session.remember = remember;
-  sessionChannel?.postMessage({ type: "signed-in", token, expiresAt: expiresAt || "", issuedAt, remember });
-}
-
-export function clearSession({ broadcast = true } = {}) {
-  const issuedAt = nextEventTime();
-  lastSignOutAt = issuedAt;
-  sessionGeneration += 1;
-  cancelSessionWaiters();
-  resetSession();
-  if (broadcast) sessionChannel?.postMessage({ type: "signed-out", issuedAt });
-}
-
-export function hasSession() {
-  return session.authenticated;
-}
-
-export function remembersSession() {
-  return Boolean(readStorage(browserStorage("localStorage"), TOKEN_KEY));
-}
-
-export function requestSharedSession(timeoutMs = 200) {
-  if (session.authenticated || !sessionChannel) return Promise.resolve(session.authenticated);
-  const requestId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
-  return new Promise((resolve) => {
-    const waiter = {
-      candidates: [], completed: false, settled: false, resolve,
-      generation: sessionGeneration,
-      initialTimer: null, lateTimer: null, cleanupTimer: null,
-    };
-    waiter.initialTimer = setTimeout(async () => {
-      if (waiter.candidates.length) {
-        sessionWaiters.delete(requestId);
-        waiter.settled = true;
-        resolve(await adoptNewestSession(waiter.candidates, waiter.generation));
-        return;
-      }
-      waiter.completed = true;
-      waiter.cleanupTimer = setTimeout(() => sessionWaiters.delete(requestId), 10_000);
-      waiter.settled = true;
-      resolve(false);
-    }, timeoutMs);
-    sessionWaiters.set(requestId, waiter);
-    sessionChannel.postMessage({ type: "request", requestId });
-  });
-}
-
-async function adoptNewestSession(candidates, expectedGeneration) {
-  candidates.sort((left, right) => Number(right.issuedAt || 0) - Number(left.issuedAt || 0));
-  for (const candidate of candidates) {
-    if (await validateAndAdoptSharedSession(candidate, expectedGeneration)) return true;
-  }
-  return false;
-}
-
-async function validateAndAdoptSharedSession(candidate, expectedGeneration) {
-  if (expectedGeneration !== sessionGeneration) return false;
-  if (!candidate.token) return false;
-  const expiresAt = Date.parse(candidate.expiresAt || "");
-  if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return false;
-  try {
-    const response = await fetch("/v1/me", {
-      headers: { Authorization: `Bearer ${candidate.token}` },
-      cache: "no-store",
-    });
-    if (!response.ok) return false;
-    const account = await response.json();
-    if (account?.role !== "admin") return false;
-    if (expectedGeneration !== sessionGeneration) return false;
-    return adoptSharedSession(candidate);
-  } catch {
-    return false;
-  }
-}
-
 function tokenIssuedAt(token) {
   try {
     const payload = token.split(".")[1].replaceAll("-", "+").replaceAll("_", "/");
@@ -277,10 +50,6 @@ function tokenIssuedAt(token) {
   } catch {
     return 0;
   }
-}
-
-function nextEventTime() {
-  return Math.max(Date.now(), session.issuedAt + 1, lastSignOutAt + 1);
 }
 
 const RETRY_DELAYS_MS = [200, 600];
@@ -292,6 +61,25 @@ function retryable(method, signal) {
   return verb === "GET" || verb === "HEAD";
 }
 
+function abortError(signal) {
+  return signal?.reason ?? new DOMException("Aborted", "AbortError");
+}
+
+function waitRetryDelay(delayMs, signal) {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 async function fetchWithRetry(path, init, signal) {
   for (let attempt = 0; ; attempt += 1) {
     try {
@@ -301,41 +89,298 @@ async function fetchWithRetry(path, init, signal) {
     } catch (error) {
       if (error?.name === "AbortError" || attempt >= RETRY_DELAYS_MS.length) throw error;
     }
-    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAYS_MS[attempt]));
-    if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+    await waitRetryDelay(RETRY_DELAYS_MS[attempt], signal);
   }
 }
 
-export async function api(path, options = {}) {
-  const { suppressUnauthorized = false, rawText = false, ...fetchOptions } = options;
-  const headers = new Headers(fetchOptions.headers || {});
-  if (fetchOptions.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  if (session.token) headers.set("Authorization", `Bearer ${session.token}`);
+export function createSessionClient(options = {}) {
+  const session = { token: "", expiresAt: "", issuedAt: 0, authenticated: false, remember: false };
+  let onUnauthorized = () => {};
+  let onSessionAvailable = () => {};
+  let onExternalLogout = () => {};
+  let sessionGeneration = 0;
+  let lastSignOutAt = 0;
+  const sessionWaiters = new Map();
 
-  const init = { ...fetchOptions, headers, cache: "no-store" };
-  const response = retryable(fetchOptions.method, fetchOptions.signal)
-    ? await fetchWithRetry(path, init, fetchOptions.signal)
-    : await fetch(path, init);
-  const requestId = response.headers.get("X-Request-ID") || "";
-  const text = await response.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = null;
+  function hostWindow() {
+    if ("window" in options) return options.window;
+    return typeof window !== "undefined" ? window : null;
   }
 
-  if (!response.ok) {
-    if (response.status === 401 && !suppressUnauthorized) onUnauthorized();
-    throw new ApiError(data?.error?.message || response.statusText || i18n.t("error.requestFailed"), {
-      code: data?.error?.code,
-      status: response.status,
-      requestId,
-    });
+  function browserStorage(name) {
+    try {
+      return hostWindow()?.[name] || null;
+    } catch {
+      return null;
+    }
   }
-  session.authenticated = true;
-  return rawText ? text : data;
+
+  const win = hostWindow();
+  const ChannelCtor = win && "BroadcastChannel" in win ? win.BroadcastChannel : null;
+  const sessionChannel = "channel" in options
+    ? options.channel
+    : ChannelCtor ? new ChannelCtor("kiln.admin.session") : null;
+
+  function nextEventTime() {
+    return Math.max(Date.now(), session.issuedAt + 1, lastSignOutAt + 1);
+  }
+
+  function resetSession() {
+    session.token = "";
+    session.expiresAt = "";
+    session.issuedAt = 0;
+    session.authenticated = false;
+    session.remember = false;
+    for (const storage of [browserStorage("localStorage"), browserStorage("sessionStorage")]) {
+      removeStorage(storage, TOKEN_KEY);
+      removeStorage(storage, EXPIRES_KEY);
+      removeStorage(storage, ISSUED_KEY);
+    }
+  }
+
+  function cancelSessionWaiters() {
+    for (const waiter of sessionWaiters.values()) {
+      clearTimeout(waiter.initialTimer);
+      clearTimeout(waiter.lateTimer);
+      clearTimeout(waiter.cleanupTimer);
+      if (!waiter.settled) {
+        waiter.settled = true;
+        waiter.resolve(false);
+      }
+    }
+    sessionWaiters.clear();
+  }
+
+  function adoptSharedSession(message) {
+    if (!message.token) return false;
+    const issuedAt = Number(message.issuedAt || 0);
+    if (!Number.isFinite(issuedAt) || issuedAt <= Math.max(lastSignOutAt, session.issuedAt)) return false;
+    const expiresAt = Date.parse(message.expiresAt || "");
+    if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return false;
+    resetSession();
+    const storage = browserStorage(message.remember ? "localStorage" : "sessionStorage");
+    writeStorage(storage, TOKEN_KEY, message.token);
+    writeStorage(storage, EXPIRES_KEY, message.expiresAt || "");
+    writeStorage(storage, ISSUED_KEY, String(issuedAt));
+    session.token = message.token;
+    session.expiresAt = message.expiresAt || "";
+    session.issuedAt = issuedAt;
+    session.authenticated = true;
+    session.remember = Boolean(message.remember);
+    return true;
+  }
+
+  async function validateAndAdoptSharedSession(candidate, expectedGeneration) {
+    if (expectedGeneration !== sessionGeneration) return false;
+    if (!candidate.token) return false;
+    const expiresAt = Date.parse(candidate.expiresAt || "");
+    if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) return false;
+    try {
+      const response = await fetch("/v1/me", {
+        headers: { Authorization: `Bearer ${candidate.token}` },
+        cache: "no-store",
+      });
+      if (!response.ok) return false;
+      const account = await response.json();
+      if (account?.role !== "admin") return false;
+      if (expectedGeneration !== sessionGeneration) return false;
+      return adoptSharedSession(candidate);
+    } catch {
+      return false;
+    }
+  }
+
+  async function adoptNewestSession(candidates, expectedGeneration) {
+    candidates.sort((left, right) => Number(right.issuedAt || 0) - Number(left.issuedAt || 0));
+    for (const candidate of candidates) {
+      if (await validateAndAdoptSharedSession(candidate, expectedGeneration)) return true;
+    }
+    return false;
+  }
+
+  const onChannelMessage = (event) => {
+    const message = event.data || {};
+    if (message.type === "request" && session.token) {
+      sessionChannel.postMessage({
+        type: "session",
+        requestId: message.requestId,
+        token: session.token,
+        expiresAt: session.expiresAt,
+        issuedAt: session.issuedAt,
+        remember: session.remember,
+      });
+      return;
+    }
+    if (message.type === "session" && sessionWaiters.has(message.requestId)) {
+      const waiter = sessionWaiters.get(message.requestId);
+      waiter.candidates.push(message);
+      if (waiter.completed && !waiter.lateTimer) {
+        waiter.lateTimer = setTimeout(async () => {
+          clearTimeout(waiter.cleanupTimer);
+          sessionWaiters.delete(message.requestId);
+          if (!session.authenticated && await adoptNewestSession(waiter.candidates, waiter.generation)) onSessionAvailable();
+        }, 75);
+      }
+      return;
+    }
+    if (message.type === "signed-in") {
+      const generation = sessionGeneration;
+      validateAndAdoptSharedSession(message, generation).then((adopted) => {
+        if (adopted) onSessionAvailable();
+      });
+    }
+    if (message.type === "signed-out") {
+      const signedOutAt = Number(message.issuedAt || Date.now());
+      if (Number.isFinite(signedOutAt) && signedOutAt < session.issuedAt) return;
+      lastSignOutAt = Math.max(lastSignOutAt, signedOutAt);
+      sessionGeneration += 1;
+      cancelSessionWaiters();
+      resetSession();
+      onExternalLogout();
+    }
+  };
+
+  sessionChannel?.addEventListener("message", onChannelMessage);
+
+  function activeStorage() {
+    const tab = browserStorage("sessionStorage");
+    return readStorage(tab, TOKEN_KEY) ? tab : browserStorage("localStorage");
+  }
+
+  function clearClientSession({ broadcast = true } = {}) {
+    const issuedAt = nextEventTime();
+    lastSignOutAt = issuedAt;
+    sessionGeneration += 1;
+    cancelSessionWaiters();
+    resetSession();
+    if (broadcast) sessionChannel?.postMessage({ type: "signed-out", issuedAt });
+  }
+
+  return {
+    setUnauthorizedHandler(fn) {
+      onUnauthorized = fn;
+    },
+    setSessionAvailableHandler(fn) {
+      onSessionAvailable = fn;
+    },
+    setExternalLogoutHandler(fn) {
+      onExternalLogout = fn;
+    },
+    loadSession() {
+      const storage = activeStorage();
+      const persistentStorage = browserStorage("localStorage");
+      const token = readStorage(storage, TOKEN_KEY);
+      const expiresAt = Date.parse(readStorage(storage, EXPIRES_KEY));
+      const storedIssuedAt = Number(readStorage(storage, ISSUED_KEY));
+      if (token && Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+        clearClientSession({ broadcast: false });
+        return "";
+      }
+      session.token = token;
+      session.expiresAt = Number.isFinite(expiresAt) ? new Date(expiresAt).toISOString() : "";
+      session.issuedAt = Number.isFinite(storedIssuedAt) && storedIssuedAt > 0 ? storedIssuedAt : tokenIssuedAt(token) * 1000;
+      session.authenticated = Boolean(token);
+      session.remember = Boolean(token && storage === persistentStorage);
+      return token;
+    },
+    saveSession(token, expiresAt, remember) {
+      const issuedAt = nextEventTime();
+      sessionGeneration += 1;
+      cancelSessionWaiters();
+      resetSession();
+      const storage = browserStorage(remember ? "localStorage" : "sessionStorage");
+      writeStorage(storage, TOKEN_KEY, token);
+      writeStorage(storage, EXPIRES_KEY, expiresAt || "");
+      writeStorage(storage, ISSUED_KEY, String(issuedAt));
+      session.token = token;
+      session.expiresAt = expiresAt || "";
+      session.issuedAt = issuedAt;
+      session.authenticated = true;
+      session.remember = remember;
+      sessionChannel?.postMessage({ type: "signed-in", token, expiresAt: expiresAt || "", issuedAt, remember });
+    },
+    clearSession: clearClientSession,
+    hasSession() {
+      return session.authenticated;
+    },
+    remembersSession() {
+      return Boolean(readStorage(browserStorage("localStorage"), TOKEN_KEY));
+    },
+    requestSharedSession(timeoutMs = 200) {
+      if (session.authenticated || !sessionChannel) return Promise.resolve(session.authenticated);
+      const requestId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+      return new Promise((resolve) => {
+        const waiter = {
+          candidates: [], completed: false, settled: false, resolve,
+          generation: sessionGeneration,
+          initialTimer: null, lateTimer: null, cleanupTimer: null,
+        };
+        waiter.initialTimer = setTimeout(async () => {
+          if (waiter.candidates.length) {
+            sessionWaiters.delete(requestId);
+            waiter.settled = true;
+            resolve(await adoptNewestSession(waiter.candidates, waiter.generation));
+            return;
+          }
+          waiter.completed = true;
+          waiter.cleanupTimer = setTimeout(() => sessionWaiters.delete(requestId), 10_000);
+          waiter.settled = true;
+          resolve(false);
+        }, timeoutMs);
+        sessionWaiters.set(requestId, waiter);
+        sessionChannel.postMessage({ type: "request", requestId });
+      });
+    },
+    async api(path, apiOptions = {}) {
+      const { suppressUnauthorized = false, rawText = false, ...fetchOptions } = apiOptions;
+      const headers = new Headers(fetchOptions.headers || {});
+      if (fetchOptions.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+      if (session.token) headers.set("Authorization", `Bearer ${session.token}`);
+
+      const init = { ...fetchOptions, headers, cache: "no-store" };
+      const response = retryable(fetchOptions.method, fetchOptions.signal)
+        ? await fetchWithRetry(path, init, fetchOptions.signal)
+        : await fetch(path, init);
+      const requestId = response.headers.get("X-Request-ID") || "";
+      const text = await response.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+
+      if (!response.ok) {
+        if (response.status === 401 && !suppressUnauthorized) onUnauthorized();
+        throw new ApiError(data?.error?.message || response.statusText || i18n.t("error.requestFailed"), {
+          code: data?.error?.code,
+          status: response.status,
+          requestId,
+        });
+      }
+      session.authenticated = true;
+      return rawText ? text : data;
+    },
+    dispose() {
+      cancelSessionWaiters();
+      sessionChannel?.removeEventListener?.("message", onChannelMessage);
+      sessionChannel?.close?.();
+    },
+  };
 }
+
+const defaultClient = createSessionClient();
+
+export const setUnauthorizedHandler = (fn) => defaultClient.setUnauthorizedHandler(fn);
+export const setSessionAvailableHandler = (fn) => defaultClient.setSessionAvailableHandler(fn);
+export const setExternalLogoutHandler = (fn) => defaultClient.setExternalLogoutHandler(fn);
+export const loadSession = () => defaultClient.loadSession();
+export const saveSession = (token, expiresAt, remember) => defaultClient.saveSession(token, expiresAt, remember);
+export const clearSession = (options) => defaultClient.clearSession(options);
+export const hasSession = () => defaultClient.hasSession();
+export const remembersSession = () => defaultClient.remembersSession();
+export const requestSharedSession = (timeoutMs) => defaultClient.requestSharedSession(timeoutMs);
+export const api = (path, options) => defaultClient.api(path, options);
 
 export function isAbort(error) {
   return error?.name === "AbortError";

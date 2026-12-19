@@ -584,8 +584,9 @@ export function createI18n(options = {}) {
       }
       return locale;
     },
-    t(key, values = {}) {
+    t(key, values) {
       const template = messages[locale]?.[key] || messages[DEFAULT_LOCALE]?.[key] || key;
+      if (!values || !template.includes("{")) return template;
       return template.replace(/\{([A-Za-z0-9_]+)\}/g, (match, name) => (name in values ? String(values[name]) : match));
     },
   };

@@ -1,5 +1,5 @@
-import { subscribe } from "/admin/assets/core/store.js";
-import { resolveAdminRoute } from "/admin/assets/core/route-model.js";
+import { subscribe } from "./store.js";
+import { resolveAdminRoute } from "./route-model.js";
 
 export const SECTIONS = {
   overview: { icon: "layout-dashboard" },
@@ -14,6 +14,7 @@ const routes = new Map();
 let outlet = null;
 let onBeforeLeave = async () => true;
 let onAfterRender = () => {};
+let onTeardown = () => {};
 let onLoading = () => {};
 let onError = () => {};
 let onUnauthenticated = () => {};
@@ -21,7 +22,7 @@ let isAuthenticated = () => true;
 
 let epoch = 0;
 let disposers = [];
-let currentURL = location.pathname + location.search;
+let currentURL = typeof location !== "undefined" ? location.pathname + location.search : "";
 let dirty = false;
 
 export function registerRoute(section, render) {
@@ -32,6 +33,7 @@ export function configureRouter(options) {
   outlet = options.outlet;
   onBeforeLeave = options.onBeforeLeave || onBeforeLeave;
   onAfterRender = options.onAfterRender || onAfterRender;
+  onTeardown = options.onTeardown || onTeardown;
   onLoading = options.onLoading || onLoading;
   onError = options.onError || onError;
   onUnauthenticated = options.onUnauthenticated || onUnauthenticated;
@@ -68,6 +70,9 @@ export async function navigate(path, { replace = false } = {}) {
 }
 
 function teardown() {
+  try {
+    onTeardown();
+  } catch {}
   for (const dispose of disposers) {
     try {
       dispose();

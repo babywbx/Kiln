@@ -6,7 +6,7 @@ import { badge, button, card, channelCell, emptyState, field, iconButton, input,
 import { closeModal, confirmDialog, openModal, toast, toastError } from "/admin/assets/ui/overlay.js";
 import { matchBadge, matchMap } from "/admin/assets/views/epg.js";
 import { previewChannel } from "/admin/assets/views/preview.js";
-import { buildSearchIndex, searchIndex } from "/admin/assets/core/search.js";
+import { buildSearchIndex, searchIndex, searchIndexSync } from "/admin/assets/core/search.js";
 
 export function matchesQuery(channel, query) {
   if (!query) return true;
@@ -29,6 +29,7 @@ export async function renderChannels(ctx) {
   let query = "";
   let matched = null;
   let searchable = null;
+  let searchDocs = null;
   let romanizeToken = 0;
   const filter = input("filter", "", { placeholder: vt("channels.filter"), type: "search" });
   filter.setAttribute("aria-label", vt("channels.filterAria"));
@@ -227,19 +228,23 @@ export async function renderChannels(ctx) {
       : emptyState(vt("channels.empty"), vt("channels.emptyHint"), linkButton(vt("channels.add"), "/admin/channels?new=1", { kind: "primary", iconName: "plus" }));
 
   const buildTable = () => {
+    const batch = frag();
     for (const entry of entries) {
       buildRow(entry);
-      tbody.append(entry.tr);
+      batch.append(entry.tr);
     }
-    tbody.append(emptyRow);
+    batch.append(emptyRow);
+    tbody.append(batch);
   };
 
   const buildCards = () => {
+    const batch = frag();
     for (const entry of entries) {
       buildCard(entry);
-      cards.append(entry.card);
+      batch.append(entry.card);
     }
-    cards.append(emptyCard);
+    batch.append(emptyCard);
+    cards.append(batch);
   };
 
   const applyFilter = () => {
@@ -291,7 +296,10 @@ export async function renderChannels(ctx) {
     const token = (romanizeToken += 1);
     if (!raw.trim()) return;
     try {
-      searchable ??= buildSearchIndex(entries.map((entry) => entry.channel));
+      searchable ??= buildSearchIndex(entries.map((entry) => entry.channel)).then((docs) => {
+        searchDocs = docs;
+        return docs;
+      });
       const results = await searchIndex(await searchable, raw, entries.length);
       if (token !== romanizeToken) return;
       matched = new Set(results.map((item) => item.id));
@@ -303,8 +311,19 @@ export async function renderChannels(ctx) {
 
   filter.addEventListener("input", () => {
     query = filter.value;
-    matched = null;
     romanizeToken += 1;
+    if (!query.trim()) {
+      matched = null;
+      applyFilter();
+      return;
+    }
+    if (searchDocs) {
+      const results = searchIndexSync(searchDocs, query, entries.length);
+      matched = new Set(results.map((item) => item.id));
+      applyFilter();
+      return;
+    }
+    matched = null;
     applyFilter();
     romanizeFilter();
   });

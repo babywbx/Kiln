@@ -1,5 +1,5 @@
-import { endpoints, hasSession, isAbort } from "/admin/assets/core/api.js";
-import { vt } from "/admin/assets/core/view-i18n.js";
+import { endpoints, hasSession, isAbort } from "./api.js";
+import { vt } from "./view-i18n.js";
 
 const POLL_INTERVAL_MS = 1000;
 
@@ -14,10 +14,42 @@ export const store = {
 };
 
 const listeners = new Set();
+const sessionsByChannel = new Map();
+const upstreamsByID = new Map();
+let indexedSessionsRef = null;
+let indexedUpstreamsRef = null;
 let timer = null;
 let inFlight = null;
 let catalogPromise = null;
 let catalogLoaded = false;
+
+function syncSessionIndex() {
+  const sessions = store.status?.sessions || null;
+  if (sessions === indexedSessionsRef) return;
+  indexedSessionsRef = sessions;
+  sessionsByChannel.clear();
+  if (!sessions) return;
+  for (let i = 0; i < sessions.length; i += 1) {
+    const item = sessions[i];
+    if (item && !sessionsByChannel.has(item.channel_id)) {
+      sessionsByChannel.set(item.channel_id, item);
+    }
+  }
+}
+
+function syncUpstreamIndex() {
+  const upstreams = store.upstreams;
+  if (upstreams === indexedUpstreamsRef) return;
+  indexedUpstreamsRef = upstreams;
+  upstreamsByID.clear();
+  if (!upstreams) return;
+  for (let i = 0; i < upstreams.length; i += 1) {
+    const item = upstreams[i];
+    if (item && !upstreamsByID.has(item.id)) {
+      upstreamsByID.set(item.id, item.base_url || "");
+    }
+  }
+}
 
 export function subscribe(listener) {
   listeners.add(listener);
@@ -29,11 +61,13 @@ function emit() {
 }
 
 export function sessionFor(channelID) {
-  return (store.status?.sessions || []).find((item) => item.channel_id === channelID) || null;
+  syncSessionIndex();
+  return sessionsByChannel.get(channelID) || null;
 }
 
 export function upstreamBase(id) {
-  return store.upstreams.find((item) => item.id === id)?.base_url || "";
+  syncUpstreamIndex();
+  return upstreamsByID.get(id) || "";
 }
 
 export function sourceURL(upstreamID, path, directURL = "") {
@@ -48,6 +82,7 @@ export async function refreshStatus() {
   inFlight = endpoints.status();
   try {
     store.status = await inFlight;
+    syncSessionIndex();
     store.online = true;
     store.lastSyncAt = Date.now();
   } catch (error) {
@@ -61,7 +96,7 @@ export async function refreshStatus() {
 
 function schedule() {
   clearTimeout(timer);
-  if (!hasSession() || document.hidden) return;
+  if (!hasSession() || (typeof document !== "undefined" && document.hidden)) return;
   timer = setTimeout(async () => {
     await refreshStatus();
     schedule();
@@ -78,10 +113,12 @@ export function stopPolling() {
   timer = null;
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) stopPolling();
-  else if (hasSession()) startPolling();
-});
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopPolling();
+    else if (hasSession()) startPolling();
+  });
+}
 
 export async function loadCatalog({ force = false, signal } = {}) {
   if (!force && catalogLoaded) return store;
@@ -91,6 +128,7 @@ export async function loadCatalog({ force = false, signal } = {}) {
     const [channels, upstreams] = await Promise.all([endpoints.channels(signal), endpoints.upstreams(signal)]);
     store.channels = [...(channels.channels || [])].sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
     store.upstreams = upstreams.upstreams || [];
+    syncUpstreamIndex();
     catalogLoaded = true;
     emit();
     return store;
@@ -107,6 +145,7 @@ export function invalidateCatalog() {
   catalogLoaded = false;
   store.channels = [];
   store.upstreams = [];
+  syncUpstreamIndex();
 }
 
 export function resetStore() {
@@ -116,6 +155,8 @@ export function resetStore() {
   store.online = false;
   store.channels = [];
   store.upstreams = [];
+  syncSessionIndex();
+  syncUpstreamIndex();
   catalogLoaded = false;
   emit();
 }

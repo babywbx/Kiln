@@ -263,6 +263,7 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress) {
 
   let inspectedTracks = new Map();
   let probeController = null;
+  ctx.onDispose(() => probeController?.abort());
   let probeReady = false;
   let probeInvalidated = false;
   let inspectedNativeSupported = null;

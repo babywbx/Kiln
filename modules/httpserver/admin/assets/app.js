@@ -260,6 +260,7 @@ async function showApp() {
     outlet: shell.main,
     onBeforeLeave,
     onAfterRender,
+    onTeardown: closeModal,
     onLoading: setLoading,
     onError: showRouteError,
     onUnauthenticated: showLogin,
@@ -338,12 +339,12 @@ async function bootstrap() {
     if (event.key === LOGOUT_EVENT_KEY) finishLogout(false, true, false);
   });
 
-  try {
-    const root = await fetch("/", { headers: { Accept: "application/json" }, cache: "no-store" }).then((response) => response.json());
-    store.version = root.version || "";
-  } catch {
-    /* the version string is decorative */
-  }
+  fetch("/", { headers: { Accept: "application/json" }, cache: "no-store" })
+    .then((response) => (response.ok ? response.json() : null))
+    .then((data) => {
+      if (data?.version) store.version = data.version;
+    })
+    .catch(() => {});
 
   if (!hasSession()) {
     await requestSharedSession();

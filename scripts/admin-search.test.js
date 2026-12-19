@@ -3,26 +3,47 @@ import test from "node:test";
 
 import {
   buildSearchIndex,
-  searchIndex,
-  normalizeSearch,
   distanceWithinTwo,
+  normalizeSearch,
+  searchIndex,
+  searchIndexSync,
 } from "../modules/httpserver/admin/assets/core/search.js";
 
+const refBuf = new Uint16Array(32 * 32);
+
 function referenceDistance(a, b) {
-  const d = Array.from({ length: a.length + 1 }, (_, i) =>
-    Array.from({ length: b.length + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)),
-  );
-  for (let i = 1; i <= a.length; i += 1) {
-    for (let j = 1; j <= b.length; j += 1) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      let value = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        value = Math.min(value, d[i - 2][j - 2] + 1);
+  const aLen = a.length;
+  const bLen = b.length;
+  const stride = bLen + 1;
+  for (let i = 0; i <= aLen; i += 1) refBuf[i * stride] = i;
+  for (let j = 0; j <= bLen; j += 1) refBuf[j] = j;
+  for (let i = 1; i <= aLen; i += 1) {
+    const aCode = a.charCodeAt(i - 1);
+    const aPrev = i > 1 ? a.charCodeAt(i - 2) : -1;
+    const row = i * stride;
+    const prevRow = (i - 1) * stride;
+    const oldRow = (i - 2) * stride;
+    for (let j = 1; j <= bLen; j += 1) {
+      const bCode = b.charCodeAt(j - 1);
+      const cost = aCode === bCode ? 0 : 1;
+      let value = Math.min(refBuf[prevRow + j] + 1, refBuf[row + j - 1] + 1, refBuf[prevRow + j - 1] + cost);
+      if (i > 1 && j > 1 && aCode === b.charCodeAt(j - 2) && aPrev === bCode) {
+        value = Math.min(value, refBuf[oldRow + j - 2] + 1);
       }
-      d[i][j] = value;
+      refBuf[row + j] = value;
     }
   }
-  return d[a.length][b.length];
+  return refBuf[aLen * stride + bLen];
+}
+
+function createSeededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let z = Math.imul(state ^ (state >>> 15), 1 | state);
+    z = (z + Math.imul(z ^ (z >>> 7), 61 | z)) ^ z;
+    return ((z ^ (z >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 const channels = [
@@ -94,12 +115,39 @@ test("counts an adjacent transposition as one edit", () => {
 });
 
 test("agrees with a full-matrix Damerau-Levenshtein and never exceeds the sentinel", () => {
-  const alphabet = "abcde";
-  const pick = (length) =>
-    Array.from({ length }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
-  for (let round = 0; round < 20000; round += 1) {
-    const a = pick(1 + Math.floor(Math.random() * 8));
-    const b = pick(1 + Math.floor(Math.random() * 8));
+  const edgePairs = [
+    ["", ""],
+    ["", "a"],
+    ["a", ""],
+    ["a", "a"],
+    ["a", "b"],
+    ["ab", "ba"],
+    ["abcd", "badc"],
+    ["abcd", "abcdefg"],
+    ["翡翠台", "翡翠臺"],
+    ["翡翠台4k", "翡翠4k台"],
+  ];
+  for (const [a, b] of edgePairs) {
+    const got = distanceWithinTwo(a, b);
+    if (!a || !b) {
+      assert.equal(got, 3);
+      continue;
+    }
+    const want = referenceDistance(a, b);
+    assert.ok(got <= 3);
+    assert.equal(got, want <= 2 ? want : 3, `${a} vs ${b}`);
+  }
+
+  const rand = createSeededRandom(0x4b696c6e);
+  const alphabets = ["abcde", "ab翡翠台"];
+  for (let round = 0; round < 4000; round += 1) {
+    const alphabet = alphabets[round & 1];
+    const aLen = 1 + Math.floor(rand() * 10);
+    const bLen = 1 + Math.floor(rand() * 10);
+    let a = "";
+    let b = "";
+    for (let i = 0; i < aLen; i += 1) a += alphabet[Math.floor(rand() * alphabet.length)];
+    for (let j = 0; j < bLen; j += 1) b += alphabet[Math.floor(rand() * alphabet.length)];
     const got = distanceWithinTwo(a, b);
     const want = referenceDistance(a, b);
     assert.ok(got <= 3, `${a} vs ${b} returned ${got}, breaking the sentinel contract`);
@@ -110,4 +158,11 @@ test("agrees with a full-matrix Damerau-Levenshtein and never exceeds the sentin
 test("normalizes punctuation and width to a single form", () => {
   assert.equal(normalizeSearch("  Fei'Cui  Tai! "), "fei cui tai");
   assert.equal(normalizeSearch("ＴＶ－４Ｋ"), "tv 4k");
+});
+
+test("synchronous search matches async search once index tables are loaded", async () => {
+  for (const query of ["feicuitai", "fct", "重庆", "新聞台", "feicuitia", ""]) {
+    const syncIDs = searchIndexSync(index, query).map((item) => item.id);
+    assert.deepEqual(syncIDs, await ids(query), `sync parity failed for ${query}`);
+  }
 });

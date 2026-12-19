@@ -46,7 +46,7 @@ test-extended:
 	go test -race -tags=extended ./...
 
 test-admin-ui:
-	node --test scripts/*.test.js
+	node --test --test-isolation=none scripts/*.test.js
 
 test-docker-targets:
 	sh deploy/docker/go-target-env.test.sh

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
-import { startPreview } from "../modules/httpserver/admin/assets/core/preview-player.js";
 import { modalLifecycle } from "../modules/httpserver/admin/assets/core/modal-lifecycle.js";
+import { startPreview } from "../modules/httpserver/admin/assets/core/preview-player.js";
+import { readAsset, withBrowserGlobals } from "./helpers/admin-test-harness.mjs";
 
 const source = "/v1/play/news/index.m3u8";
 
@@ -40,8 +40,7 @@ test("a queued close event cannot destroy a newly opened preview", () => {
 
 test("the bundled player exposes the live reload and append limits", async () => {
   const browser = {};
-  const bundle = new URL("../modules/httpserver/admin/assets/third_party/hls.min.js", import.meta.url);
-  runInNewContext(await readFile(bundle, "utf8"), browser);
+  runInNewContext(await readAsset("third_party/hls.min.js"), browser);
   assert.ok("liveMaxUnchangedPlaylistRefresh" in browser.Hls.DefaultConfig);
   assert.ok("appendTimeout" in browser.Hls.DefaultConfig);
 });
@@ -50,13 +49,14 @@ function fixture(t) {
   const scripts = [];
   const players = [];
   const failures = [];
-  const previous = { document: globalThis.document, window: globalThis.window };
-  t.after(() => Object.assign(globalThis, previous));
-  globalThis.document = {
-    createElement: () => ({ remove() { this.removed = true; } }),
-    head: { append: (script) => scripts.push(script) },
-  };
-  globalThis.window = {};
+  withBrowserGlobals(t, {
+    document: {
+      createElement: () => ({ remove() { this.removed = true; } }),
+      head: { append: (script) => scripts.push(script) },
+    },
+    window: {},
+  });
+
   class Hls {
     static isSupported = () => true;
     static Events = { ERROR: "error" };
@@ -137,7 +137,7 @@ test("fatal playback errors cannot restart loading indefinitely", async (t) => {
   assert.ok(Number.isFinite(player.options.appendTimeout));
   player.error("error", { type: "network", fatal: false });
   assert.equal(failures.length, 0);
-  for (let i = 0; i < 3; i++) player.error("error", { type: "network", fatal: true });
+  for (let i = 0; i < 3; i += 1) player.error("error", { type: "network", fatal: true });
   assert.equal(player.startLoad.mock.callCount(), 1);
   preview.close();
   assert.equal(player.destroy.mock.callCount(), 1);

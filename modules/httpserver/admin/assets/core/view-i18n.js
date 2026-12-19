@@ -522,8 +522,9 @@ Object.assign(en, {
 
 const messages = { "zh-Hans": zhHans, "zh-Hant": zhHant, en };
 
-export function vt(key, values = {}) {
+export function vt(key, values) {
   const template = messages[i18n.locale]?.[key] ?? zhHans[key] ?? key;
+  if (!values || !template.includes("{")) return template;
   return template.replace(/\{([A-Za-z0-9_]+)\}/g, (match, name) => (name in values ? String(values[name]) : match));
 }
 
