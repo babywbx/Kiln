@@ -1,4 +1,5 @@
 import { h, icon } from "/admin/assets/core/dom.js";
+import { modalLifecycle } from "/admin/assets/core/modal-lifecycle.js";
 import { apiErrorMessage, vt } from "/admin/assets/core/view-i18n.js";
 import { button } from "/admin/assets/ui/kit.js";
 
@@ -30,12 +31,15 @@ export function toastError(error, fallback = "") {
 
 const dialog = () => document.getElementById("modal");
 
-let modalGeneration = 0;
+const modal = modalLifecycle();
 
 export function openModal({ title, description, body, actions = [], onClose, compact = false }) {
   const el = dialog();
   const content = document.getElementById("modal-content");
-  const generation = ++modalGeneration;
+  modal.replace(el, () => {
+    content.replaceChildren();
+    onClose?.();
+  });
   el.classList.toggle("modal-compact", compact);
   content.replaceChildren(
     ...[
@@ -58,16 +62,12 @@ export function openModal({ title, description, body, actions = [], onClose, com
   if (description) el.setAttribute("aria-describedby", "modal-desc");
   else el.removeAttribute("aria-describedby");
   el.returnValue = "";
-  el.addEventListener("close", () => { if (generation === modalGeneration) content.replaceChildren(); }, { once: true });
-  if (onClose) el.addEventListener("close", onClose, { once: true });
   if (!el.open) el.showModal();
   return el;
 }
 
 export function closeModal() {
-  const el = dialog();
-  if (el.open) el.close();
-  document.getElementById("modal-content").replaceChildren();
+  modal.close();
 }
 
 export function confirmDialog({ title, description, confirmLabel, tone = "danger", expect = "", warning = "" }) {
