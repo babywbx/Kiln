@@ -162,10 +162,11 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.guard.outputs.sha }}
 
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: true
 
       - name: Build Release Binaries
         env:
@@ -183,36 +184,59 @@ jobs:
             name="$1" goos="$2" goarch="$3" goarm="$4" tags="$5" label="$6"
             binary="$name"
             [ "$goos" = windows ] && binary="${name}.exe"
-            rm -rf stage && mkdir -p stage
+            archive="${name}_${VERSION}_${goos}_${label}"
+            work="stage/${archive}"
+            rm -rf "$work" && mkdir -p "$work"
             if [ "$tags" = lite ]; then
               GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
-                make build-lite COMMIT="$commit" LITE_BINARY="stage/${binary}"
+                make build-lite COMMIT="$commit" LITE_BINARY="${work}/${binary}"
             else
               CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
-                go build -tags="$tags" -trimpath -ldflags="$ldflags" -o "stage/${binary}" ./apps/server
+                go build -tags="$tags" -trimpath -ldflags="$ldflags" -o "${work}/${binary}" ./apps/server
             fi
-            cp LICENSE NOTICE README.md README.en.md stage/
-            archive="${name}_${VERSION}_${goos}_${label}"
+            cp LICENSE NOTICE README.md README.en.md "$work/"
             if [ "$goos" = windows ]; then
-              (cd stage && zip -qr "../dist/${archive}.zip" .)
+              (cd "$work" && zip -qr "../../dist/${archive}.zip" .)
             else
-              tar -czf "dist/${archive}.tar.gz" -C stage .
+              tar -czf "dist/${archive}.tar.gz" -C "$work" .
             fi
+            rm -rf "$work"
           }
 
-          package kiln linux   amd64 "" ""     amd64
-          package kiln linux   arm64 "" ""     arm64
-          package kiln linux   arm   7  ""     armv7
-          package kiln linux   arm   6  ""     armv6
-          package kiln darwin  amd64 "" ""     amd64
-          package kiln darwin  arm64 "" ""     arm64
-          package kiln windows amd64 "" ""     amd64
-          package kiln windows arm64 "" ""     arm64
+          max_jobs=$(nproc 2>/dev/null || echo 4)
+          pids=()
+          launch() {
+            while [ "${#pids[@]}" -ge "$max_jobs" ]; do
+              wait -n
+              alive=()
+              for p in "${pids[@]}"; do
+                if kill -0 "$p" 2>/dev/null; then
+                  alive+=("$p")
+                fi
+              done
+              pids=("${alive[@]}")
+            done
+            package "$@" &
+            pids+=("$!")
+          }
 
-          package kiln-lite linux amd64 "" lite amd64
-          package kiln-lite linux arm64 "" lite arm64
-          package kiln-lite linux arm   7  lite armv7
-          package kiln-lite linux arm   6  lite armv6
+          launch kiln linux   amd64 "" ""     amd64
+          launch kiln linux   arm64 "" ""     arm64
+          launch kiln linux   arm   7  ""     armv7
+          launch kiln linux   arm   6  ""     armv6
+          launch kiln darwin  amd64 "" ""     amd64
+          launch kiln darwin  arm64 "" ""     arm64
+          launch kiln windows amd64 "" ""     amd64
+          launch kiln windows arm64 "" ""     arm64
+
+          launch kiln-lite linux amd64 "" lite amd64
+          launch kiln-lite linux arm64 "" lite arm64
+          launch kiln-lite linux arm   7  lite armv7
+          launch kiln-lite linux arm   6  lite armv6
+
+          for p in "${pids[@]}"; do
+            wait "$p"
+          done
 
           rm -rf stage
           (cd dist && sha256sum kiln*.tar.gz kiln*.zip > SHA256SUMS)
@@ -358,59 +382,30 @@ jobs:
             docker image tag "${list_ref%%@*}@$digest" "$local_tag"
           }
 
-          pull_platform "$BASE@$CORE_DIGEST" amd64 "" kiln:release-core-amd64
-          pull_platform "$BASE@$CORE_DIGEST" arm64 "" kiln:release-core-arm64
-          pull_platform "$BASE@$CORE_DIGEST" arm v7 kiln:release-core-armv7
-          pull_platform "$BASE@$CORE_DIGEST" arm v6 kiln:release-core-armv6
-          pull_platform "$BASE@$FULL_DIGEST" amd64 "" kiln:release-full-amd64
-          pull_platform "$BASE@$FULL_DIGEST" arm64 "" kiln:release-full-arm64
-          pull_platform "$BASE@$LITE_DIGEST" amd64 "" kiln:release-lite-amd64
-          pull_platform "$BASE@$LITE_DIGEST" arm64 "" kiln:release-lite-arm64
+          pids=()
+          pull_platform "$BASE@$CORE_DIGEST" amd64 "" kiln:release-core-amd64 & pids+=("$!")
+          pull_platform "$BASE@$CORE_DIGEST" arm64 "" kiln:release-core-arm64 & pids+=("$!")
+          pull_platform "$BASE@$CORE_DIGEST" arm v7 kiln:release-core-armv7 & pids+=("$!")
+          pull_platform "$BASE@$CORE_DIGEST" arm v6 kiln:release-core-armv6 & pids+=("$!")
+          pull_platform "$BASE@$FULL_DIGEST" amd64 "" kiln:release-full-amd64 & pids+=("$!")
+          pull_platform "$BASE@$FULL_DIGEST" arm64 "" kiln:release-full-arm64 & pids+=("$!")
+          pull_platform "$BASE@$LITE_DIGEST" amd64 "" kiln:release-lite-amd64 & pids+=("$!")
+          pull_platform "$BASE@$LITE_DIGEST" arm64 "" kiln:release-lite-arm64 & pids+=("$!")
+          for p in "${pids[@]}"; do
+            wait "$p"
+          done
 
-      - name: Verify Core and Full Image Contracts
-        run: deploy/docker/verify-images.sh kiln:release-core-amd64 kiln:release-full-amd64
-
-      - name: Verify Lite Image Contract
-        run: deploy/docker/verify-lite.sh kiln:release-lite-amd64
-
-      - name: Verify Arm64 Core and Full Image Contracts
-        run: deploy/docker/verify-images.sh kiln:release-core-arm64 kiln:release-full-arm64
-
-      - name: Verify Arm64 Lite Image Contract
-        run: deploy/docker/verify-lite.sh kiln:release-lite-arm64
-
-      - name: Verify 32-bit Arm Core Image Contracts
+      - name: Verify Candidate Image Contracts and Smoke Paths
         run: |
-          set -euo pipefail
-          verify_core() {
-            image="$1"
-            platform="$2"
-            variant=$(docker image inspect "$image" \
-              --format '{{ index .Config.Labels "io.kiln.variant" }}')
-            if [ "$variant" != core ]; then
-              echo "$image has variant label $variant, want core" >&2
-              return 1
-            fi
-            version_output=$(docker run --rm --platform "$platform" "$image" -version)
-            case "$version_output" in
-              *"variant=full"*) ;;
-              *)
-                echo "$image did not report the shared full binary variant: $version_output" >&2
-                return 1
-                ;;
-            esac
-          }
-          verify_core kiln:release-core-armv7 linux/arm/v7
-          verify_core kiln:release-core-armv6 linux/arm/v6
-
-      - name: Verify Full Image Constrained-Memory Advisory
-        run: deploy/docker/full-resource-smoke.sh kiln:release-full-amd64
-
-      - name: Smoke Test Core Compact Media Path
-        run: deploy/docker/core-media-smoke.sh kiln:release-core-amd64 "$BUSYBOX_IMAGE"
-
-      - name: Smoke Test Lite Native Media Runtime
-        run: deploy/docker/native-media-runtime-smoke.sh kiln:release-lite-amd64 "$BUSYBOX_IMAGE"
+          sh scripts/run-parallel.sh \
+            "verify-amd64::deploy/docker/verify-images.sh kiln:release-core-amd64 kiln:release-full-amd64" \
+            "verify-lite-amd64::deploy/docker/verify-lite.sh kiln:release-lite-amd64" \
+            "verify-arm64::deploy/docker/verify-images.sh kiln:release-core-arm64 kiln:release-full-arm64" \
+            "verify-lite-arm64::deploy/docker/verify-lite.sh kiln:release-lite-arm64" \
+            "verify-arm32-core::set -eu; verify_core() { image=\$1; platform=\$2; variant=\$(docker image inspect \"\$image\" --format '{{ index .Config.Labels \"io.kiln.variant\" }}'); [ \"\$variant\" = core ] || { echo \"\$image has variant label \$variant, want core\" >&2; return 1; }; version_output=\$(docker run --rm --platform \"\$platform\" \"\$image\" -version); case \"\$version_output\" in *'variant=full'*) ;; *) echo \"\$image did not report the shared full binary variant: \$version_output\" >&2; return 1 ;; esac; }; verify_core kiln:release-core-armv7 linux/arm/v7 & p1=\$!; verify_core kiln:release-core-armv6 linux/arm/v6 & p2=\$!; wait \$p1; wait \$p2" \
+            "full-resource-smoke::deploy/docker/full-resource-smoke.sh kiln:release-full-amd64" \
+            "core-media-smoke::deploy/docker/core-media-smoke.sh kiln:release-core-amd64 '$BUSYBOX_IMAGE'" \
+            "lite-media-smoke::deploy/docker/native-media-runtime-smoke.sh kiln:release-lite-amd64 '$BUSYBOX_IMAGE'"
 
       - name: Attest Core Image Provenance
         uses: actions/attest@v4
