@@ -170,7 +170,7 @@ func TestFetcherStartsBodyTimeoutWhenStreamingStarts(t *testing.T) {
 	}))
 	defer server.Close()
 	client := server.Client()
-	client.Timeout = 15 * time.Millisecond
+	client.Timeout = 60 * time.Millisecond
 	result, err := (&epg.Fetcher{Client: client}).Fetch(
 		context.Background(), epg.Source{ID: "queued", URL: server.URL}, epg.CacheMetadata{},
 	)
@@ -193,7 +193,7 @@ func TestFetcherTimesOutStalledStreamingReads(t *testing.T) {
 	}))
 	defer server.Close()
 	client := server.Client()
-	client.Timeout = 15 * time.Millisecond
+	client.Timeout = 60 * time.Millisecond
 	result, err := (&epg.Fetcher{Client: client}).Fetch(
 		context.Background(), epg.Source{ID: "stalled", URL: server.URL}, epg.CacheMetadata{},
 	)

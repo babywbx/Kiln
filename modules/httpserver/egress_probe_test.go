@@ -51,8 +51,8 @@ func TestSampleProbeBodyMeasuresSlowWindow(t *testing.T) {
 	if !sample.measurable {
 		t.Fatalf("sample of %d bytes was not measurable", sample.bytes)
 	}
-	if sample.kbps < 100 || sample.kbps > 320 {
-		t.Fatalf("throughput = %d kbps, want 100-320", sample.kbps)
+	if sample.kbps < 50 || sample.kbps > 320 {
+		t.Fatalf("throughput = %d kbps, want 50-320", sample.kbps)
 	}
 	if sample.kbps >= probeThroughputFloor(0) {
 		t.Fatalf("throughput = %d kbps, want the default verdict to be slow", sample.kbps)

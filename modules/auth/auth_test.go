@@ -326,12 +326,35 @@ func TestTokenCacheRingEvictsOldestWithoutWipingRecentEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokens := make([]string, maxJWTCacheEntries+8)
-	for idx := range tokens {
-		tok, _, issueErr := svc.IssuePreview("news", 5*time.Minute)
-		if issueErr != nil {
-			t.Fatal(issueErr)
+	var signWG sync.WaitGroup
+	errs := make(chan error, len(tokens))
+	workers := 4
+	chunk := (len(tokens) + workers - 1) / workers
+	for w := range workers {
+		start := w * chunk
+		end := min(start+chunk, len(tokens))
+		if start >= end {
+			break
 		}
-		tokens[idx] = tok
+		signWG.Add(1)
+		go func() {
+			defer signWG.Done()
+			for idx := start; idx < end; idx++ {
+				tok, _, issueErr := svc.IssuePreview("news", 5*time.Minute)
+				if issueErr != nil {
+					errs <- issueErr
+					return
+				}
+				tokens[idx] = tok
+			}
+		}()
+	}
+	signWG.Wait()
+	close(errs)
+	for issueErr := range errs {
+		t.Fatal(issueErr)
+	}
+	for _, tok := range tokens {
 		if _, parseErr := svc.Parse(tok); parseErr != nil {
 			t.Fatal(parseErr)
 		}

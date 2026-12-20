@@ -120,11 +120,15 @@ func NewForTest(users []config.User, ttl time.Duration) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	svc, err := New(config.Auth{
+	return NewForTestWithOptions(config.Auth{
 		TokenIssuer:   defaultIssuer,
 		TokenAudience: defaultAudience,
 		Users:         users,
 	}, ttl, Options{Keys: &km})
+}
+
+func NewForTestWithOptions(cfg config.Auth, ttl time.Duration, opts Options) (*Service, error) {
+	svc, err := New(cfg, ttl, opts)
 	if err != nil {
 		return nil, err
 	}

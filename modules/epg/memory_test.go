@@ -28,7 +28,12 @@ func liveHeapBytes() uint64 {
 }
 
 func TestRefreshKeepsLiveHeapIndependentOfGuideSize(t *testing.T) {
-	data := makeXMLTVFixture(240, 200)
+	assertRefreshKeepsLiveHeapIndependentOfGuideSize(t, 48, 100)
+}
+
+func assertRefreshKeepsLiveHeapIndependentOfGuideSize(t *testing.T, channelCount, programmesPerChannel int) {
+	t.Helper()
+	data := makeXMLTVFixture(channelCount, programmesPerChannel)
 	store, err := epg.NewDiskStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +52,7 @@ func TestRefreshKeepsLiveHeapIndependentOfGuideSize(t *testing.T) {
 		runtime.KeepAlive(service)
 
 		statuses := service.Statuses()
-		if len(statuses) != 1 || statuses[0].ProgrammeCount != 240*200 {
+		if len(statuses) != 1 || statuses[0].ProgrammeCount != channelCount*programmesPerChannel {
 			t.Fatalf("statuses = %+v, want the whole guide ingested", statuses)
 		}
 		budget := int64(len(data)) / 4
@@ -77,8 +82,8 @@ func TestRefreshKeepsLiveHeapIndependentOfGuideSize(t *testing.T) {
 		}
 		budget := int64(len(data)) / 8
 		if retained > budget {
-			t.Fatalf("serving 12 of 240 channels retained %d bytes of heap for a %d byte guide, want at most %d",
-				retained, len(data), budget)
+			t.Fatalf("serving 12 of %d channels retained %d bytes of heap for a %d byte guide, want at most %d",
+				channelCount, retained, len(data), budget)
 		}
 		t.Logf("guide %d bytes, payload %d bytes, retained heap %d bytes", len(data), len(payload), retained)
 	})

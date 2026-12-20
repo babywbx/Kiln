@@ -434,7 +434,7 @@ func TestHLSPlayEndToEnd(t *testing.T) {
 	allowedPrivate := cfg.ExplicitAllowedHostSet()
 
 	obs := observe.New()
-	authSvc, err := auth.New(cfg.Auth, time.Hour, auth.Options{DataDir: dir})
+	authSvc, err := auth.NewForTestWithOptions(cfg.Auth, time.Hour, auth.Options{DataDir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
