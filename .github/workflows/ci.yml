@@ -438,6 +438,33 @@ jobs:
       - name: Run Tests
         run: go test ./...
 
+  test-native-windows-arm64:
+    name: Test / Windows arm64
+    needs: changes
+    if: needs.changes.outputs.arm64 == 'true'
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set Up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Server
+        run: go build ./apps/server
+
+      - name: Run Tests
+        run: go test ./...
+
   build-docker-amd64:
     name: Build / Docker Image (amd64)
     needs: changes
