@@ -301,7 +301,7 @@ func (s *Store) retain(sourceIDs []string) error {
 }
 
 const (
-	ingestProgrammeBatchSize = 64
+	ingestProgrammeBatchSize = 256
 	ingestProgrammeCols      = 11
 	insertProgrammesPrefix   = `INSERT INTO epg_programmes(source_id, channel_id, start_at, start_raw, stop_raw, pdc_raw, vps_raw, showview, videoplus, clumpidx, body) VALUES`
 )
