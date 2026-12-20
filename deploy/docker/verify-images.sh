@@ -56,17 +56,17 @@ check_health() (
     --tmpfs /var/lib/kiln/data:uid=999,gid=999,mode=0700 \
     -v "$ROOT/deploy/docker/resource-smoke.toml:/etc/kiln/kiln.toml:ro" "$image")
   attempt=1
-  while [ "$attempt" -le 75 ]; do
+  while [ "$attempt" -le 300 ]; do
     checks=$(docker inspect -f '{{range .State.Health.Log}}{{.ExitCode}} {{end}}' "$id")
     case " $checks" in
       *" 0 0 0 ") break ;;
     esac
-    if [ "$attempt" = 75 ]; then
+    if [ "$attempt" = 300 ]; then
       echo "FATAL: $image did not pass three consecutive health checks" >&2
       exit 1
     fi
     attempt=$((attempt + 1))
-    sleep 0.2
+    sleep 0.05
   done
   test "$(docker exec "$id" cat /proc/1/comm)" = kiln
   states=$(docker exec "$id" ps -o stat)
@@ -163,8 +163,12 @@ for image in "$CORE_IMAGE" "$FULL_IMAGE"; do
     echo "FATAL: $image runs as $user, want kiln" >&2
     exit 1
   fi
-  check_health "$image" "$meta"
 done
+
+check_health "$CORE_IMAGE" "$CORE_META" &
+pid_health_core=$!
+check_health "$FULL_IMAGE" "$FULL_META" &
+pid_health_full=$!
 
 docker run --rm --entrypoint /bin/sh "$CORE_IMAGE" -ec '
   test "$KILN_DEFAULT_PACKAGER_ENGINE" = native
@@ -174,7 +178,8 @@ docker run --rm --entrypoint /bin/sh "$CORE_IMAGE" -ec '
   grep -qx "variant=core" /usr/local/share/kiln/build-verified
   grep -qx "ffmpeg=absent" /usr/local/share/kiln/build-verified
   grep -qx "packager_default=native" /usr/local/share/kiln/build-verified
-'
+' &
+pid_shell_core=$!
 
 docker run --rm --entrypoint /bin/sh "$FULL_IMAGE" -ec '
   test "$KILN_DEFAULT_PACKAGER_ENGINE" = auto
@@ -184,7 +189,16 @@ docker run --rm --entrypoint /bin/sh "$FULL_IMAGE" -ec '
   grep -qx "variant=full" /usr/local/share/kiln/build-verified
   grep -q "^ffmpeg=ffmpeg version " /usr/local/share/kiln/build-verified
   grep -qx "packager_default=auto" /usr/local/share/kiln/build-verified
-'
+' &
+pid_shell_full=$!
+
+failed=0
+for pid in "$pid_health_core" "$pid_health_full" "$pid_shell_core" "$pid_shell_full"; do
+  if ! wait "$pid"; then
+    failed=1
+  fi
+done
+[ "$failed" = 0 ] || exit 1
 
 core_size="$(meta_value "$CORE_META" SIZE)"
 full_size="$(meta_value "$FULL_META" SIZE)"

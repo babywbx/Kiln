@@ -49,24 +49,29 @@ test-admin-ui:
 	node --test --test-isolation=none scripts/*.test.js
 
 test-docker-targets:
-	sh deploy/docker/go-target-env.test.sh
-	sh deploy/docker/resource-profile-smoke.test.sh basic
+	@sh scripts/run-parallel.sh \
+		"go-target-env::sh deploy/docker/go-target-env.test.sh" \
+		"resource-profile-smoke::sh deploy/docker/resource-profile-smoke.test.sh basic"
 
 test-install:
 	@command -v shellcheck >/dev/null 2>&1 || { echo "shellcheck not found: brew install shellcheck"; exit 1; }
-	shellcheck -s sh install.sh scripts/install.test.sh
-	scripts/install.test.sh
+	@sh scripts/run-parallel.sh \
+		"shellcheck::shellcheck -s sh install.sh scripts/install.test.sh" \
+		"install.test.sh::scripts/install.test.sh"
 
 test-lite-contract: build-lite
 	scripts/lite-contract.test.sh "$(LITE_BINARY)"
 
-test-lite: test-lite-contract
-	go test -race -tags=lite ./...
+test-lite:
+	@sh scripts/run-parallel.sh \
+		"lite-contract::$(MAKE) test-lite-contract" \
+		"go test (lite)::go test -race -tags=lite \$$(sh scripts/lite-packages.sh)"
 
 test-local-tools:
-	sh deploy/docker/resource-profile-smoke.test.sh extended
-	sh scripts/live-performance.test.sh
-	sh scripts/test-tiering.test.sh
+	@sh scripts/run-parallel.sh \
+		"resource-profile-smoke (extended)::sh deploy/docker/resource-profile-smoke.test.sh extended" \
+		"live-performance::sh scripts/live-performance.test.sh" \
+		"test-tiering::sh scripts/test-tiering.test.sh"
 
 test-resource-docker-basic:
 	sh deploy/docker/resource-profile-smoke.sh basic "$(CORE_IMAGE)"
@@ -84,10 +89,9 @@ media-oracle:
 	KILN_REQUIRE_MEDIA_ORACLE=1 go test ./modules/packager/... -run 'FFmpeg|NativeOutput'
 
 test-safety:
-	go test -tags=extended ./modules/packager/mpd -run '^FuzzAvailableSegments$$'
-	go test -tags=extended ./modules/packager/cmaf -run '^FuzzCMAF$$'
-	go test -tags=extended ./modules/packager/mpd -run '^$$' -fuzz '^FuzzAvailableSegments$$' -fuzztime=30s
-	go test -tags=extended ./modules/packager/cmaf -run '^$$' -fuzz '^FuzzCMAF$$' -fuzztime=30s
+	@sh scripts/run-parallel.sh \
+		"fuzz mpd::go test -tags=extended ./modules/packager/mpd -run '^FuzzAvailableSegments\$$' && go test -tags=extended ./modules/packager/mpd -run '^\$$' -fuzz '^FuzzAvailableSegments\$$' -fuzztime=30s" \
+		"fuzz cmaf::go test -tags=extended ./modules/packager/cmaf -run '^FuzzCMAF\$$' && go test -tags=extended ./modules/packager/cmaf -run '^\$$' -fuzz '^FuzzCMAF\$$' -fuzztime=30s"
 
 benchmark-performance:
 	go test -tags=extended ./modules/packager/... ./modules/epg ./modules/httpserver -run '^$$' -bench . -benchmem
@@ -122,10 +126,11 @@ vet:
 	go vet ./...
 
 vet-cross:
-	GOOS=windows GOARCH=amd64 go vet ./...
-	GOOS=windows GOARCH=amd64 go vet -tags lite ./...
-	GOOS=darwin GOARCH=arm64 go vet ./...
-	GOOS=darwin GOARCH=arm64 go vet -tags lite ./...
+	@sh scripts/run-parallel.sh \
+		"vet windows/amd64::GOOS=windows GOARCH=amd64 go vet ./..." \
+		"vet windows/amd64 lite::GOOS=windows GOARCH=amd64 go vet -tags lite ./..." \
+		"vet darwin/arm64::GOOS=darwin GOARCH=arm64 go vet ./..." \
+		"vet darwin/arm64 lite::GOOS=darwin GOARCH=arm64 go vet -tags lite ./..."
 
 lint:
 	@command -v golangci-lint >/dev/null 2>&1 || { echo "golangci-lint not found: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest"; exit 1; }
@@ -133,23 +138,39 @@ lint:
 
 vuln:
 	@command -v govulncheck >/dev/null 2>&1 || { echo "govulncheck not found: go install golang.org/x/vuln/cmd/govulncheck@latest"; exit 1; }
-	govulncheck ./...
-	govulncheck -tags=lite ./...
+	@sh scripts/run-parallel.sh \
+		"govulncheck::govulncheck ./..." \
+		"govulncheck lite::govulncheck -tags=lite ./..."
 
-ci: fmt vet vet-cross lint build test test-lite test-admin-ui test-docker-targets test-install media-oracle vuln
+ci:
+	@sh scripts/run-parallel.sh \
+		"fmt::$(MAKE) fmt" \
+		"vet-cross::$(MAKE) vet-cross" \
+		"lint::$(MAKE) lint" \
+		"vuln::$(MAKE) vuln" \
+		"build::$(MAKE) build" \
+		"test::KILN_REQUIRE_MEDIA_ORACLE=1 $(MAKE) test" \
+		"test-lite::$(MAKE) test-lite" \
+		"test-admin-ui::$(MAKE) test-admin-ui" \
+		"test-docker-targets::$(MAKE) test-docker-targets" \
+		"test-install::$(MAKE) test-install"
 
-test-complete: ci test-extended test-local-tools test-safety benchmark-performance
-	$(MAKE) docker-lite
-	$(MAKE) docker-verify-lite
-	$(MAKE) docker-smoke-lite
-	$(MAKE) docker-lite-multiarch
-	$(MAKE) docker-core
-	$(MAKE) test-resource-docker-extended
-	$(MAKE) test-resource-docker-core-media
-	$(MAKE) docker-full
-	$(MAKE) docker-verify-images
-	$(MAKE) test-resource-docker-full
-	$(MAKE) docker-core-multiarch
+test-complete:
+	@sh scripts/run-parallel.sh \
+		"ci::$(MAKE) ci" \
+		"test-extended::$(MAKE) test-extended" \
+		"test-local-tools::$(MAKE) test-local-tools" \
+		"test-safety::$(MAKE) test-safety"
+	$(MAKE) benchmark-performance
+	$(MAKE) docker-images
+	@sh scripts/run-parallel.sh \
+		"docker-verify-images::$(MAKE) docker-verify-images" \
+		"docker-smoke-lite::$(MAKE) docker-smoke-lite" \
+		"test-resource-docker-extended::$(MAKE) test-resource-docker-extended" \
+		"test-resource-docker-core-media::$(MAKE) test-resource-docker-core-media" \
+		"test-resource-docker-full::$(MAKE) test-resource-docker-full" \
+		"docker-lite-multiarch::$(MAKE) docker-lite-multiarch" \
+		"docker-core-multiarch::$(MAKE) docker-core-multiarch"
 
 clean:
 	rm -rf dist coverage.out
@@ -169,7 +190,10 @@ docker-lite:
 	docker buildx build --target lite -f deploy/docker/Dockerfile $(BUILD_ARGS) -t $(LITE_IMAGE) \
 	  --output type=docker,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true .
 
-docker-images: docker-lite docker-core docker-full
+docker-images:
+	VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILT_AT="$(BUILT_AT)" \
+	  IMAGE="$(IMAGE)" CORE_IMAGE="$(CORE_IMAGE)" LITE_IMAGE="$(LITE_IMAGE)" \
+	  docker buildx bake -f deploy/docker/docker-bake.hcl default
 
 docker-multiarch:
 	docker buildx build --target full -f deploy/docker/Dockerfile $(BUILD_ARGS) \
@@ -184,8 +208,9 @@ docker-lite-multiarch:
 	  --platform $(LITE_PLATFORM) -t $(LITE_IMAGE) --output type=cacheonly .
 
 docker-verify-images:
-	deploy/docker/verify-images.sh $(CORE_IMAGE) $(IMAGE)
-	deploy/docker/verify-lite.sh $(LITE_IMAGE)
+	@sh scripts/run-parallel.sh \
+		"verify-images::deploy/docker/verify-images.sh $(CORE_IMAGE) $(IMAGE)" \
+		"verify-lite::deploy/docker/verify-lite.sh $(LITE_IMAGE)"
 
 docker-verify-lite:
 	deploy/docker/verify-lite.sh $(LITE_IMAGE)

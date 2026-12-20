@@ -1,12 +1,22 @@
 #!/bin/sh
 set -eu
 
+REMOTE_ONLY=0
+if [ "${1:-}" = "--remote-only" ]; then
+  REMOTE_ONLY=1
+  shift
+fi
+
 FF="${1:-ffmpeg}"
 FIXTURES="${2:-testdata/cenc}"
 ORIGIN_URL="${ORIGIN_URL:-}"
 
 command -v "$FF" >/dev/null 2>&1 || { echo "FATAL: ffmpeg not found: $FF" >&2; exit 1; }
 [ -d "$FIXTURES" ] || { echo "FATAL: fixtures not found: $FIXTURES" >&2; exit 1; }
+if [ "$REMOTE_ONLY" = 1 ] && [ -z "$ORIGIN_URL" ]; then
+  echo "FATAL: --remote-only requires ORIGIN_URL" >&2
+  exit 2
+fi
 
 KEY=$(cat "$FIXTURES/key.txt")
 WORK=$(mktemp -d)
@@ -108,17 +118,31 @@ check_cbcs() {
   mkdir -p "$out"
 
   cat "$c/init-stream0.m4s" "$c"/chunk-stream0-*.m4s > "$out/clear.mp4"
-  "$FF" -hide_banner -v error -nostdin -i "$out/clear.mp4" -map 0:v -f framecrc - \
-    2>"$out/clear.log" | grep '^0,' > "$out/clear.crc" || true
+  (
+    "$FF" -hide_banner -v error -nostdin -i "$out/clear.mp4" -map 0:v -f framecrc - \
+      2>"$out/clear.log" | grep '^0,' > "$out/clear.crc" || true
+  ) &
+  pid_clear=$!
+  (
+    "$FF" -hide_banner -v error -nostdin \
+      -protocol_whitelist file,http,https,tcp,tls,crypto \
+      -cenc_decryption_key "$KEY" -i "$(cd "$d" && pwd)/stream.mpd" -map 0:v -f framecrc - \
+      2>"$out/enc.log" | grep '^0,' > "$out/enc.crc" || true
+  ) &
+  pid_enc=$!
+  (
+    "$FF" -hide_banner -v error -nostdin \
+      -protocol_whitelist file,http,https,tcp,tls,crypto \
+      -i "$(cd "$d" && pwd)/stream.mpd" -map 0:v -f framecrc - \
+      2>"$out/nokey.log" | grep '^0,' > "$out/nokey.crc" || true
+  ) &
+  pid_nokey=$!
+  wait "$pid_clear" "$pid_enc" "$pid_nokey"
+
   if [ ! -s "$out/clear.crc" ]; then
     bad "cbcs: the plaintext reference does not decode"
     return
   fi
-
-  "$FF" -hide_banner -v error -nostdin \
-    -protocol_whitelist file,http,https,tcp,tls,crypto \
-    -cenc_decryption_key "$KEY" -i "$(cd "$d" && pwd)/stream.mpd" -map 0:v -f framecrc - \
-    2>"$out/enc.log" | grep '^0,' > "$out/enc.crc" || true
   if [ ! -s "$out/enc.crc" ]; then
     bad "cbcs: ffmpeg produced no frames from the cbcs source"
     sed -n '1,3p' "$out/enc.log" | sed 's/^/        /'
@@ -128,12 +152,6 @@ check_cbcs() {
     bad "cbcs: ffmpeg decrypted the cbcs source to something other than the plaintext"
     return
   fi
-
-  # And the fixture really is encrypted: without the key it must not come out clean.
-  "$FF" -hide_banner -v error -nostdin \
-    -protocol_whitelist file,http,https,tcp,tls,crypto \
-    -i "$(cd "$d" && pwd)/stream.mpd" -map 0:v -f framecrc - \
-    2>"$out/nokey.log" | grep '^0,' > "$out/nokey.crc" || true
   if cmp -s "$out/nokey.crc" "$out/clear.crc"; then
     bad "cbcs: the fixture decodes to the plaintext WITHOUT a key - it is not encrypted"
     return
@@ -141,29 +159,62 @@ check_cbcs() {
   ok "cbcs: ffmpeg decrypts it to exactly the plaintext, and needs the key to do it"
 }
 
+run_task() {
+  task_id="$1"
+  shift
+  (
+    fail=0
+    "$@"
+    exit "$fail"
+  ) >"$WORK/task-${task_id}.out" 2>&1 &
+  printf '%s\n' "$!" >"$WORK/task-${task_id}.pid"
+}
+
+collect_task() {
+  task_id="$1"
+  read -r pid <"$WORK/task-${task_id}.pid"
+  if ! wait "$pid"; then
+    fail=1
+  fi
+  cat "$WORK/task-${task_id}.out"
+}
+
 echo "== DASH + CENC -> HLS/TS smoke =="
 "$FF" -hide_banner -version | head -1
-echo "-- local MPD (file protocol) --"
-for codec in h264 hevc; do
-  check "$codec local" "$codec" "$(cd "$FIXTURES/$codec" && pwd)/stream.mpd" local
-done
 
-echo "-- encryption is real (must fail without the key) --"
-for codec in h264 hevc; do
-  check_negative "$codec" "$(cd "$FIXTURES/$codec" && pwd)/stream.mpd"
-done
+if [ "$REMOTE_ONLY" = 0 ]; then
+  run_task local-h264 check "h264 local" h264 "$(cd "$FIXTURES/h264" && pwd)/stream.mpd" local
+  run_task local-hevc check "hevc local" hevc "$(cd "$FIXTURES/hevc" && pwd)/stream.mpd" local
+  run_task neg-h264 check_negative h264 "$(cd "$FIXTURES/h264" && pwd)/stream.mpd"
+  run_task neg-hevc check_negative hevc "$(cd "$FIXTURES/hevc" && pwd)/stream.mpd"
+  run_task multikid check_multikid
+  run_task cbcs check_cbcs
+fi
+if [ -n "$ORIGIN_URL" ]; then
+  run_task remote-h264 check "h264 remote" h264 "$ORIGIN_URL/h264/stream.mpd" remote
+  run_task remote-hevc check "hevc remote" hevc "$ORIGIN_URL/hevc/stream.mpd" remote
+fi
 
-echo "-- multi-KID is out of ffmpeg's reach --"
-check_multikid
+if [ "$REMOTE_ONLY" = 0 ]; then
+  echo "-- local MPD (file protocol) --"
+  collect_task local-h264
+  collect_task local-hevc
 
-echo "-- cbcs is within it --"
-check_cbcs
+  echo "-- encryption is real (must fail without the key) --"
+  collect_task neg-h264
+  collect_task neg-hevc
+
+  echo "-- multi-KID is out of ffmpeg's reach --"
+  collect_task multikid
+
+  echo "-- cbcs is within it --"
+  collect_task cbcs
+fi
 
 if [ -n "$ORIGIN_URL" ]; then
   echo "-- remote MPD over HTTP ($ORIGIN_URL) --"
-  for codec in h264 hevc; do
-    check "$codec remote" "$codec" "$ORIGIN_URL/$codec/stream.mpd" remote
-  done
+  collect_task remote-h264
+  collect_task remote-hevc
 else
   echo "-- remote MPD over HTTP: skipped (set ORIGIN_URL to enable) --"
 fi

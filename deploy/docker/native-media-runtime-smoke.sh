@@ -16,6 +16,7 @@ EXPECTED_MEMORY_LIMIT_MB=${KILN_SMOKE_EXPECTED_MEMORY_LIMIT_MB:-24}
 EXPECTED_INFLIGHT_MB=${KILN_SMOKE_EXPECTED_INFLIGHT_MB:-24}
 EXPECTED_MAX_SEGMENT_MB=${KILN_SMOKE_EXPECTED_MAX_SEGMENT_MB:-20}
 EXPECTED_GC_PERCENT=${KILN_SMOKE_EXPECTED_GC_PERCENT:-50}
+EXPECTED_POST_LOG=${KILN_SMOKE_EXPECTED_POST_LOG:-}
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 RUN_ID=${KILN_SMOKE_RUN_ID:-$$}
 NETWORK=kiln-$SMOKE_VARIANT-smoke-$RUN_ID
@@ -55,22 +56,47 @@ check_health() {
 
 wait_endpoint() {
   target_container=$1
-  attempt=1
-  while [ "$attempt" -le 75 ]; do
-    if check_health "$target_container" readyz >/dev/null 2>&1; then
-      return 0
-    fi
-    if [ "$attempt" -eq 75 ]; then
-      docker logs "$target_container"
-      return 1
-    fi
-    attempt=$((attempt + 1))
-    sleep 0.2
-  done
+  case "$HEALTHCHECK_MODE" in
+    binary)
+      attempt=1
+      while [ "$attempt" -le 300 ]; do
+        if check_health "$target_container" readyz >/dev/null 2>&1; then
+          return 0
+        fi
+        if [ "$attempt" -eq 300 ]; then
+          docker logs "$target_container"
+          return 1
+        fi
+        attempt=$((attempt + 1))
+        sleep 0.05
+      done
+      ;;
+    external)
+      if ! docker run --rm --network "container:$target_container" "$BUSYBOX_IMAGE" sh -ec '
+        attempt=1
+        while [ "$attempt" -le 300 ]; do
+          if wget -q -O /dev/null http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
+            exit 0
+          fi
+          attempt=$((attempt + 1))
+          sleep 0.05
+        done
+        exit 1
+      '; then
+        docker logs "$target_container"
+        return 1
+      fi
+      ;;
+    *)
+      echo "unknown healthcheck mode: $HEALTHCHECK_MODE" >&2
+      return 2
+      ;;
+  esac
 }
 
 docker network create "$NETWORK" >/dev/null
 docker volume create "$DATA_VOLUME" >/dev/null
+docker volume create "$PERF_DATA_VOLUME" >/dev/null
 docker volume create "$PROBE_VOLUME" >/dev/null
 docker run --rm --mount "type=volume,src=$PROBE_VOLUME,dst=/probe" "$BUSYBOX_IMAGE" \
   sh -c 'mkdir -p /probe/lib && cp /bin/busybox /probe/busybox &&
@@ -84,6 +110,13 @@ docker run -d --name "$SERVER" --network "$NETWORK" \
   --mount "type=volume,src=$PROBE_VOLUME,dst=/probe,readonly" \
   --cap-drop=ALL --security-opt=no-new-privileges \
   -e KILN_PLAY_OPEN=1 \
+  -v "$ROOT/deploy/docker/core-smoke.toml:/etc/kiln/kiln.toml:ro" \
+  -v "$ROOT/deploy/docker/core-smoke.keys:/etc/kiln/kiln.keys:ro" \
+  "$IMAGE" >/dev/null
+docker run -d --name "$PERF_SERVER" --network "$NETWORK" --read-only \
+  --mount "type=volume,src=$PERF_DATA_VOLUME,dst=/var/lib/kiln" \
+  --cap-drop=ALL --security-opt=no-new-privileges \
+  -e KILN_PLAY_OPEN=1 -e KILN_RESOURCE_MODE=performance \
   -v "$ROOT/deploy/docker/core-smoke.toml:/etc/kiln/kiln.toml:ro" \
   -v "$ROOT/deploy/docker/core-smoke.keys:/etc/kiln/kiln.keys:ro" \
   "$IMAGE" >/dev/null
@@ -122,6 +155,18 @@ docker run --rm --network "$NETWORK" -v "$ROOT:/src:ro" \
       iteration=$((iteration + 1))
     done
   '
+
+if [ -n "$EXPECTED_POST_LOG" ]; then
+  post_logs=$(docker logs "$SERVER" 2>&1)
+  case "$post_logs" in
+    *"$EXPECTED_POST_LOG"*) ;;
+    *)
+      echo "FATAL: $SERVER missing expected post-smoke log: $EXPECTED_POST_LOG" >&2
+      printf '%s\n' "$post_logs" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 proc_info=$(docker run --rm --pid "container:$SERVER" "$BUSYBOX_IMAGE" \
   sh -c 'tr "\000" " " < /proc/1/cmdline; printf "\n"; awk "/^VmRSS:/ { print \$2; exit }" /proc/1/status')
@@ -177,14 +222,6 @@ else
   echo "${SMOKE_VARIANT}_resources=skipped"
 fi
 
-docker volume create "$PERF_DATA_VOLUME" >/dev/null
-docker run -d --name "$PERF_SERVER" --network "$NETWORK" --read-only \
-  --mount "type=volume,src=$PERF_DATA_VOLUME,dst=/var/lib/kiln" \
-  --cap-drop=ALL --security-opt=no-new-privileges \
-  -e KILN_PLAY_OPEN=1 -e KILN_RESOURCE_MODE=performance \
-  -v "$ROOT/deploy/docker/core-smoke.toml:/etc/kiln/kiln.toml:ro" \
-  -v "$ROOT/deploy/docker/core-smoke.keys:/etc/kiln/kiln.keys:ro" \
-  "$IMAGE" >/dev/null
 wait_endpoint "$PERF_SERVER"
 performance_logs=$(docker logs "$PERF_SERVER" 2>&1)
 for expected in 'resource_mode=performance' 'resource_constrained=false' 'drop_file_cache=false'; do

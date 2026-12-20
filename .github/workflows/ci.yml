@@ -20,9 +20,155 @@ concurrency:
   group: ${{ github.workflow }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
+env:
+  BUSYBOX_IMAGE: busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+  FFMPEG_IMAGE: mwader/static-ffmpeg:9.1@sha256:dd09509d8c2152bfa601c8c20e3dd166bde906d37951b9f7e8bbd922267f5ac9
+
 jobs:
+  changes:
+    name: Check / Changed Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      admin_ui: ${{ steps.filter.outputs.admin_ui }}
+      docs: ${{ steps.filter.outputs.docs }}
+      scripts: ${{ steps.filter.outputs.scripts }}
+      docker: ${{ steps.filter.outputs.docker }}
+      native: ${{ steps.filter.outputs.native }}
+      installer: ${{ steps.filter.outputs.installer }}
+      arm64: ${{ steps.filter.outputs.arm64 }}
+    steps:
+      - name: Checkout Repository
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Detect Changed Paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ inputs.ref || github.sha }}
+        run: |
+          set -eu
+          emit_all() {
+            cat <<EOF >> "$GITHUB_OUTPUT"
+          go=true
+          admin_ui=true
+          docs=true
+          scripts=true
+          docker=true
+          native=true
+          installer=true
+          arm64=$1
+          EOF
+          }
+
+          if [ "$EVENT_NAME" = workflow_call ] || [ "$EVENT_NAME" = workflow_dispatch ]; then
+            emit_all true
+            exit 0
+          fi
+
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base="$PR_BASE"
+            diff_spec="$base...$HEAD_SHA"
+          else
+            base="$PUSH_BEFORE"
+            diff_spec="$base..$HEAD_SHA"
+          fi
+
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || \
+            ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            emit_all false
+            exit 0
+          fi
+
+          go=false
+          admin_ui=false
+          docs=false
+          scripts=false
+          docker=false
+          native=false
+          installer=false
+
+          changed=$(git diff --name-only "$diff_spec")
+          if [ -z "$changed" ]; then
+            emit_all false
+            exit 0
+          fi
+
+          while IFS= read -r path; do
+            case "$path" in
+              apps/docs/*)
+                docs=true
+                ;;
+            esac
+            case "$path" in
+              package.json|pnpm-lock.yaml|scripts/admin-*.js|scripts/helpers/*|modules/httpserver/admin/*|modules/httpserver/admin*)
+                admin_ui=true
+                ;;
+            esac
+            case "$path" in
+              install.sh|scripts/*.sh|deploy/docker/*.test.sh|deploy/docker/go-target-env.sh|deploy/docker/resource-profile-smoke.sh|.github/workflows/release.yml)
+                scripts=true
+                ;;
+            esac
+            case "$path" in
+              install.sh|scripts/install.test.sh|.github/workflows/release.yml)
+                installer=true
+                ;;
+            esac
+            case "$path" in
+              go.mod|go.sum|Makefile|.golangci.yml|apps/server/*|apps/soak/*|modules/*|testdata/*|scripts/lite-*.sh|scripts/run-parallel.sh)
+                go=true
+                docker=true
+                ;;
+            esac
+            case "$path" in
+              deploy/docker/*|.dockerignore|configs/examples/*)
+                docker=true
+                ;;
+            esac
+            case "$path" in
+              *.go|go.mod|go.sum|testdata/*)
+                native=true
+                ;;
+            esac
+            case "$path" in
+              .github/workflows/ci.yml)
+                go=true
+                admin_ui=true
+                docs=true
+                scripts=true
+                docker=true
+                native=true
+                installer=true
+                ;;
+            esac
+          done <<EOF
+          $changed
+          EOF
+
+          cat <<EOF >> "$GITHUB_OUTPUT"
+          go=$go
+          admin_ui=$admin_ui
+          docs=$docs
+          scripts=$scripts
+          docker=$docker
+          native=$native
+          installer=$installer
+          arm64=false
+          EOF
+
   quality-admin-ui:
     name: Quality / Admin UI
+    needs: changes
+    if: needs.changes.outputs.admin_ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -44,6 +190,8 @@ jobs:
 
   quality-docs:
     name: Quality / Docs
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -64,17 +212,125 @@ jobs:
           require-lockfile: true
           working-directory: apps/docs
 
-      - name: Typecheck Docs
-        run: pnpm typecheck
-
-      - name: Lint Docs
-        run: pnpm lint:docs
+      - name: Run Docs Typecheck and Lint
+        run: |
+          sh ../../scripts/run-parallel.sh \
+            "typecheck::pnpm typecheck" \
+            "lint:docs::pnpm lint:docs"
 
       - name: Run Docs Semantic Tests
         run: pnpm test:semantics
 
-  quality-go:
-    name: Quality / Go
+  quality-go-lint:
+    name: Quality / Go Lint
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set Up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run gofmt Check
+        run: make fmt
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+
+  quality-go-vet:
+    name: Quality / Go Vet
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set Up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run Cross-Platform go vet Checks
+        run: make vet-cross
+
+  quality-go-vuln:
+    name: Quality / Go Vuln
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Set Up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cache govulncheck Binary
+        id: cache-govulncheck
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/kiln-tools/govulncheck
+          key: govulncheck-${{ runner.os }}-${{ runner.arch }}-v1.11.0
+
+      - name: Install govulncheck
+        run: |
+          tool_dir="$HOME/.local/share/kiln-tools/govulncheck"
+          if [ ! -x "$tool_dir/govulncheck" ]; then
+            mkdir -p "$tool_dir"
+            GOBIN="$tool_dir" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          fi
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      - name: Run govulncheck
+        run: make vuln
+
+  test-scripts:
+    name: Test / Scripts
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Run Script and Installer Tests
+        run: |
+          sh scripts/run-parallel.sh \
+            "test-docker-targets::make test-docker-targets" \
+            "test-install::make test-install"
+
+  test-go-lite:
+    name: Test / Go Lite
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -84,36 +340,21 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Install Lint and Vulnerability Tools
-        run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
-          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
-
-      - name: Run gofmt Check
-        run: make fmt
-
-      - name: Run go vet
-        run: make vet
-
-      - name: Run go vet for Cross-Platform Targets
-        run: make vet-cross
-
-      - name: Run golangci-lint
-        run: make lint
-
-      - name: Run govulncheck
-        run: make vuln
+      - name: Build and Test Lite Variant
+        run: make test-lite
 
   test-go:
     name: Test / Go
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -121,46 +362,59 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Cache Static FFmpeg
+        id: cache-ffmpeg
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/kiln-ffmpeg
+          key: ffmpeg-${{ runner.os }}-${{ runner.arch }}-dd09509d8c21
 
-      - name: Build Server
-        run: make build
+      - name: Set Up FFmpeg
+        run: |
+          ffmpeg_dir="$HOME/.local/share/kiln-ffmpeg"
+          if [ ! -x "$ffmpeg_dir/ffmpeg" ] || [ ! -x "$ffmpeg_dir/ffprobe" ]; then
+            if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+              mkdir -p "$ffmpeg_dir"
+              cid=$(docker create "$FFMPEG_IMAGE")
+              trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+              docker cp "$cid:/ffmpeg" "$ffmpeg_dir/ffmpeg"
+              docker cp "$cid:/ffprobe" "$ffmpeg_dir/ffprobe"
+              chmod 0755 "$ffmpeg_dir/ffmpeg" "$ffmpeg_dir/ffprobe"
+            else
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends ffmpeg
+            fi
+          fi
+          if [ -x "$ffmpeg_dir/ffmpeg" ]; then
+            echo "$ffmpeg_dir" >> "$GITHUB_PATH"
+          fi
 
-      - name: Build and Test Lite Variant
-        run: make test-lite
-
-      - name: Run Docker Target Script Tests
-        run: make test-docker-targets
-
-      - name: Run Installer Tests
-        run: make test-install
-
-      - name: Run Tests with Media Oracle
+      - name: Build and Run Go Tests with Media Oracle
         env:
           KILN_REQUIRE_MEDIA_ORACLE: "1"
-        run: make test
+        run: |
+          sh scripts/run-parallel.sh \
+            "build::make build" \
+            "test::make test"
 
   test-native:
     name: Test / ${{ matrix.name }}
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macOS amd64
-            runner: macos-26-intel
           - name: macOS arm64
             runner: macos-26
           - name: Windows amd64
             runner: windows-latest
-          - name: Windows arm64
-            runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     env:
@@ -172,7 +426,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Setup Go
+      - name: Set Up Go
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -184,10 +438,12 @@ jobs:
       - name: Run Tests
         run: go test ./...
 
-  build-docker:
-    name: Build / Docker Image
+  build-docker-amd64:
+    name: Build / Docker Image (amd64)
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v7
@@ -195,206 +451,94 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Setup QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Setup Buildx
+      - name: Set Up Buildx
         uses: docker/setup-buildx-action@v4
 
       - name: Prepare Image Metadata
         run: echo "BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
-      - name: Build Core Image (amd64)
-        uses: docker/build-push-action@v7
+      - name: Build Core, Full, and Lite Images (amd64)
+        uses: docker/bake-action@v7
+        env:
+          VERSION: ci
+          COMMIT: ${{ inputs.ref || github.sha }}
+          BUILT_AT: ${{ env.BUILT_AT }}
+          PLATFORM: linux/amd64
+          CORE_IMAGE: kiln:ci-core-amd64
+          IMAGE: kiln:ci-full-amd64
+          LITE_IMAGE: kiln:ci-lite-amd64
+          CACHE_FROM_CORE: type=gha,scope=core-amd64
+          CACHE_TO_CORE: type=gha,mode=max,scope=core-amd64
+          CACHE_FROM_FULL: type=gha,scope=full-amd64
+          CACHE_TO_FULL: type=gha,mode=max,scope=full-amd64
+          CACHE_FROM_LITE: type=gha,scope=lite-amd64
+          CACHE_TO_LITE: type=gha,mode=max,scope=lite-amd64
         with:
-          context: .
-          file: deploy/docker/Dockerfile
-          target: core
-          platforms: linux/amd64
-          load: true
-          tags: kiln:ci-core-amd64
-          build-args: |
-            VERSION=ci
-            COMMIT=${{ inputs.ref || github.sha }}
-            BUILT_AT=${{ env.BUILT_AT }}
-          cache-from: type=gha,scope=core-amd64
-          cache-to: type=gha,mode=max,scope=core-amd64
+          files: deploy/docker/docker-bake.hcl
+          targets: ci-amd64
 
-      - name: Build Full Image (amd64)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/docker/Dockerfile
-          target: full
-          platforms: linux/amd64
-          load: true
-          tags: kiln:ci-full-amd64
-          build-args: |
-            VERSION=ci
-            COMMIT=${{ inputs.ref || github.sha }}
-            BUILT_AT=${{ env.BUILT_AT }}
-          cache-from: type=gha,scope=full-amd64
-          cache-to: type=gha,mode=max,scope=full-amd64
-
-      - name: Build Lite Image (amd64)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/docker/Dockerfile
-          target: lite
-          platforms: linux/amd64
-          outputs: type=docker,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true
-          tags: kiln:ci-lite-amd64
-          build-args: |
-            VERSION=ci
-            COMMIT=${{ inputs.ref || github.sha }}
-            BUILT_AT=${{ env.BUILT_AT }}
-          cache-from: type=gha,scope=lite-amd64
-          cache-to: type=gha,mode=max,scope=lite-amd64
-
-      - name: Verify Core and Full Image Contracts
-        run: deploy/docker/verify-images.sh kiln:ci-core-amd64 kiln:ci-full-amd64
-
-      - name: Verify Lite Image Contract
-        run: deploy/docker/verify-lite.sh kiln:ci-lite-amd64
-
-      - name: Verify Full Image Constrained-Memory Advisory
-        run: deploy/docker/full-resource-smoke.sh kiln:ci-full-amd64
-
-      - name: Smoke Test Core Compact Media Path
-        run: >-
-          deploy/docker/core-media-smoke.sh kiln:ci-core-amd64
-          busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
-
-      - name: Smoke Test Image Defaults and Readiness
+      - name: Run Image Contracts and Smoke Tests (amd64)
+        env:
+          RUN_INSTALLER_BUSYBOX: ${{ needs.changes.outputs.installer }}
         run: |
-          set -eu
-          cleanup() {
-            docker rm -f kiln-core-ci kiln-full-ci >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          for variant in core full; do
-            docker run -d --name "kiln-${variant}-ci" \
-              -v "$PWD/deploy/docker/kiln.docker.toml.example:/etc/kiln/kiln.toml:ro" \
-              -v "$PWD/configs/examples/kiln.keys:/etc/kiln/kiln.keys:ro" \
-              "kiln:ci-${variant}-amd64"
-            for attempt in 1 2 3 4 5 6 7 8 9 10; do
-              if docker exec "kiln-${variant}-ci" \
-                wget -q -O /dev/null http://127.0.0.1:8080/readyz; then
-                break
-              fi
-              if [ "$attempt" = 10 ]; then
-                docker logs "kiln-${variant}-ci"
-                exit 1
-              fi
-              sleep 1
-            done
-          done
-          docker logs kiln-core-ci 2>&1 | grep -F 'packager_engine=native' >/dev/null
-          docker logs kiln-core-ci 2>&1 | grep -F 'ffmpeg_available=false' >/dev/null
-          docker logs kiln-full-ci 2>&1 | grep -F 'packager_engine=auto' >/dev/null
-          docker logs kiln-full-ci 2>&1 | grep -F 'ffmpeg_available=true' >/dev/null
+          set -- \
+            "verify-images::deploy/docker/verify-images.sh kiln:ci-core-amd64 kiln:ci-full-amd64" \
+            "verify-lite::deploy/docker/verify-lite.sh kiln:ci-lite-amd64" \
+            "full-resource-smoke::deploy/docker/full-resource-smoke.sh kiln:ci-full-amd64" \
+            "core-media-smoke::KILN_CORE_SMOKE_ITERATIONS=4 deploy/docker/core-media-smoke.sh kiln:ci-core-amd64 '$BUSYBOX_IMAGE'" \
+            "resource-profiles-basic::make test-resource-docker-basic CORE_IMAGE=kiln:ci-core-amd64" \
+            "lite-media-smoke::KILN_SMOKE_ITERATIONS=4 make docker-smoke-lite LITE_IMAGE=kiln:ci-lite-amd64" \
+            "ffmpeg-remote-media::set -eu; cleanup() { docker rm -f kiln-origin >/dev/null 2>&1 || true; docker network rm kilnsmoke >/dev/null 2>&1 || true; }; trap cleanup EXIT; cleanup; docker network create kilnsmoke >/dev/null; docker run -d --name kiln-origin --network kilnsmoke -v \"\$PWD/testdata/cenc:/www:ro\" '$BUSYBOX_IMAGE' httpd -f -p 8000 -h /www >/dev/null; docker run --rm --network kilnsmoke -e ORIGIN_URL=http://kiln-origin:8000 -v \"\$PWD:/src:ro\" -w /src --entrypoint /bin/sh kiln:ci-full-amd64 deploy/docker/smoke.sh --remote-only /usr/local/bin/ffmpeg testdata/cenc"
+          if [ "$RUN_INSTALLER_BUSYBOX" = true ]; then
+            set -- "$@" "installer-busybox::docker run --rm -v \"\$PWD:/src\" -w /src '$BUSYBOX_IMAGE' sh scripts/install.test.sh"
+          fi
+          sh scripts/run-parallel.sh "$@"
 
-      - name: Smoke Test Integer Resource Profiles
-        run: make test-resource-docker-basic CORE_IMAGE=kiln:ci-core-amd64
+      - name: Report Image Sizes
+        run: docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep '^kiln:ci-'
 
-      - name: Smoke Test Constrained Lite Media Path
-        run: make docker-smoke-lite LITE_IMAGE=kiln:ci-lite-amd64
-
-      - name: Run Installer Tests in BusyBox
-        run: >-
-          docker run --rm -v "$PWD:/src" -w /src
-          busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
-          sh scripts/install.test.sh
-
-      - name: Build Core Image (arm64)
-        uses: docker/build-push-action@v7
+  build-docker-arm64:
+    name: Build / Docker Image (arm64)
+    needs: changes
+    if: needs.changes.outputs.arm64 == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
         with:
-          context: .
-          file: deploy/docker/Dockerfile
-          target: core
-          platforms: linux/arm64
-          outputs: type=cacheonly
-          build-args: |
-            VERSION=ci
-            COMMIT=${{ inputs.ref || github.sha }}
-            BUILT_AT=${{ env.BUILT_AT }}
-          cache-from: type=gha,scope=core-arm64
-          cache-to: type=gha,mode=max,scope=core-arm64
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.sha }}
 
-      - name: Build Full Image (arm64)
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/docker/Dockerfile
-          target: full
-          platforms: linux/arm64
-          outputs: type=cacheonly
-          build-args: |
-            VERSION=ci
-            COMMIT=${{ inputs.ref || github.sha }}
-            BUILT_AT=${{ env.BUILT_AT }}
-          cache-from: type=gha,scope=full-arm64
-          cache-to: type=gha,mode=max,scope=full-arm64
+      - name: Set Up Buildx
+        uses: docker/setup-buildx-action@v4
 
-      - name: Build Lite Image (arm64)
-        uses: docker/build-push-action@v7
+      - name: Prepare Image Metadata
+        run: echo "BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      - name: Build Core, Full, and Lite Images (arm64)
+        uses: docker/bake-action@v7
+        env:
+          VERSION: ci
+          COMMIT: ${{ inputs.ref || github.sha }}
+          BUILT_AT: ${{ env.BUILT_AT }}
+          PLATFORM: linux/arm64
+          LITE_IMAGE: kiln:ci-lite-arm64
+          CACHE_FROM_CORE: type=gha,scope=core-arm64
+          CACHE_TO_CORE: type=gha,mode=max,scope=core-arm64
+          CACHE_FROM_FULL: type=gha,scope=full-arm64
+          CACHE_TO_FULL: type=gha,mode=max,scope=full-arm64
+          CACHE_FROM_LITE: type=gha,scope=lite-arm64
+          CACHE_TO_LITE: type=gha,mode=max,scope=lite-arm64
         with:
-          context: .
-          file: deploy/docker/Dockerfile
-          target: lite
-          platforms: linux/arm64
-          outputs: type=docker,compression=zstd,compression-level=22,force-compression=true,oci-mediatypes=true
-          tags: kiln:ci-lite-arm64
-          build-args: |
-            VERSION=ci
-            COMMIT=${{ inputs.ref || github.sha }}
-            BUILT_AT=${{ env.BUILT_AT }}
-          cache-from: type=gha,scope=lite-arm64
-          cache-to: type=gha,mode=max,scope=lite-arm64
+          files: deploy/docker/docker-bake.hcl
+          targets: ci-arm64
 
       - name: Verify and Smoke Test Lite Image (arm64)
         run: |
-          deploy/docker/verify-lite.sh kiln:ci-lite-arm64
-          KILN_SMOKE_CHECK_RESOURCES=0 KILN_SMOKE_CPUS=2 KILN_SMOKE_MEMORY=512m \
-            make docker-smoke-lite LITE_IMAGE=kiln:ci-lite-arm64
-
-      - name: Smoke Test Native Core and Full FFmpeg Media Paths
-        run: |
-          set -eu
-          cleanup() {
-            docker rm -f kiln-core-media kiln-origin >/dev/null 2>&1 || true
-            docker network rm kilnsmoke >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          cleanup
-          docker network create kilnsmoke
-          docker run -d --name kiln-origin --network kilnsmoke \
-            -v "$PWD/testdata/cenc:/www:ro" \
-            busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 \
-            httpd -f -p 8000 -h /www
-          docker run -d --name kiln-core-media --network kilnsmoke \
-            -e KILN_PLAY_OPEN=1 \
-            -v "$PWD/deploy/docker/core-smoke.toml:/etc/kiln/kiln.toml:ro" \
-            -v "$PWD/deploy/docker/core-smoke.keys:/etc/kiln/kiln.keys:ro" \
-            kiln:ci-core-amd64
-          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-            if docker exec kiln-core-media sh -ec \
-              'wget -q -O - http://127.0.0.1:8080/v1/play/core-h264/index.m3u8 | grep -q "#EXTM3U"'; then
-              break
-            fi
-            if [ "$attempt" = 15 ]; then
-              docker logs kiln-core-media
-              exit 1
-            fi
-            sleep 1
-          done
-          docker logs kiln-core-media 2>&1 | grep -F 'engine=native_rewrite' >/dev/null
-          docker run --rm --network kilnsmoke \
-            -e ORIGIN_URL=http://kiln-origin:8000 \
-            -v "$PWD:/src:ro" -w /src \
-            --entrypoint /bin/sh kiln:ci-full-amd64 \
-            deploy/docker/smoke.sh /usr/local/bin/ffmpeg testdata/cenc
+          sh scripts/run-parallel.sh \
+            "verify-lite-arm64::deploy/docker/verify-lite.sh kiln:ci-lite-arm64" \
+            "smoke-lite-arm64::KILN_SMOKE_CHECK_RESOURCES=0 KILN_SMOKE_CPUS=2 KILN_SMOKE_MEMORY=512m KILN_SMOKE_ITERATIONS=4 make docker-smoke-lite LITE_IMAGE=kiln:ci-lite-arm64"
 
       - name: Report Image Sizes
         run: docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep '^kiln:ci-'

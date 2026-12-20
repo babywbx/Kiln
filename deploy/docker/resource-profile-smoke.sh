@@ -21,31 +21,37 @@ CONFIG=${KILN_RESOURCE_SMOKE_CONFIG:-$ROOT/deploy/docker/resource-smoke.toml}
 RUN_ID=$$
 ACTIVE_CONTAINER=
 CONTAINER_LOGS=
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/kiln-resource-smoke.XXXXXX")
 
 profile_list "$MODE" >/dev/null || { echo "usage: $0 [basic|extended] [core-image]" >&2; exit 2; }
 command -v docker >/dev/null 2>&1 || { echo 'docker is required' >&2; exit 2; }
 test -f "$CONFIG" || { echo "resource smoke config not found: $CONFIG" >&2; exit 2; }
 
+# shellcheck disable=SC2329
 cleanup() {
   if [ -n "$ACTIVE_CONTAINER" ]; then
     docker rm -f "$ACTIVE_CONTAINER" >/dev/null 2>&1 || true
   fi
+  for p in compact balanced standard large fractional-cpu constrained-override performance-override; do
+    docker rm -f "kiln-resource-${p}-${RUN_ID}" >/dev/null 2>&1 || true
+  done
+  rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT HUP INT TERM
 
 wait_ready() {
   container=$1
   attempt=1
-  while [ "$attempt" -le 75 ]; do
+  while [ "$attempt" -le 300 ]; do
     if docker exec "$container" wget -q -O /dev/null http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
       return 0
     fi
-    if [ "$attempt" -eq 75 ]; then
+    if [ "$attempt" -eq 300 ]; then
       docker logs "$container" >&2
       return 1
     fi
     attempt=$((attempt + 1))
-    sleep 0.2
+    sleep 0.05
   done
 }
 
@@ -80,6 +86,8 @@ start_profile() {
   wait_ready "$ACTIVE_CONTAINER"
   CONTAINER_LOGS=$(docker logs "$ACTIVE_CONTAINER" 2>&1)
   assert_log "$ACTIVE_CONTAINER" 'runtime_variant=core'
+  assert_log "$ACTIVE_CONTAINER" 'packager_engine=native'
+  assert_log "$ACTIVE_CONTAINER" 'ffmpeg_available=false'
 }
 
 finish_profile() {
@@ -165,12 +173,32 @@ run_performance_override() {
   finish_profile performance-override
 }
 
-run_compact
-run_balanced
-run_standard
-run_large
+launch_profile() {
+  fn=$1
+  (
+    trap 'if [ -n "$ACTIVE_CONTAINER" ]; then docker rm -f "$ACTIVE_CONTAINER" >/dev/null 2>&1 || true; fi' EXIT HUP INT TERM
+    "$fn"
+  ) >"$WORK_DIR/$fn.out" 2>&1 &
+  printf '%s\n' "$!" >"$WORK_DIR/$fn.pid"
+}
+
+run_profiles() {
+  for fn in "$@"; do
+    launch_profile "$fn"
+  done
+  failed=0
+  for fn in "$@"; do
+    read -r pid <"$WORK_DIR/$fn.pid"
+    if ! wait "$pid"; then
+      failed=1
+    fi
+    cat "$WORK_DIR/$fn.out"
+  done
+  [ "$failed" = 0 ]
+}
+
 if [ "$MODE" = extended ]; then
-  run_fractional_cpu
-  run_constrained_override
-  run_performance_override
+  run_profiles run_compact run_balanced run_standard run_large run_fractional_cpu run_constrained_override run_performance_override
+else
+  run_profiles run_compact run_balanced run_standard run_large
 fi

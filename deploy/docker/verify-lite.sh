@@ -88,10 +88,15 @@ if [ "$healthcheck" != "$expected_healthcheck" ]; then
 fi
 
 container=$(docker create --entrypoint /usr/local/bin/kiln "$IMAGE" -version)
-docker cp "$container:/usr/local/bin/kiln" "$temporary/kiln"
-docker export "$container" | tar -tf - > "$temporary/rootfs"
+docker run --rm "$IMAGE" -version > "$temporary/version" &
+pid_version=$!
+docker export "$container" > "$temporary/rootfs.tar"
 docker rm "$container" >/dev/null
 container=
+tar -tf "$temporary/rootfs.tar" > "$temporary/rootfs"
+tar -xf "$temporary/rootfs.tar" -C "$temporary" usr/local/bin/kiln
+mv "$temporary/usr/local/bin/kiln" "$temporary/kiln"
+rm -f "$temporary/rootfs.tar"
 
 binary_size=$(wc -c < "$temporary/kiln" | tr -d ' ')
 if [ "$binary_size" -gt "$MAX_BINARY_BYTES" ]; then
@@ -125,7 +130,8 @@ if [ "$image_size" -gt "$MAX_IMAGE_BYTES" ]; then
   exit 1
 fi
 
-version_output=$(docker run --rm "$IMAGE" -version)
+wait "$pid_version"
+version_output=$(cat "$temporary/version")
 case "$version_output" in
   *"variant=lite"*) ;;
   *)

@@ -32,17 +32,17 @@ docker run -d --name "$CONTAINER" \
   "$IMAGE" >/dev/null
 
 attempt=1
-while [ "$attempt" -le 75 ]; do
+while [ "$attempt" -le 300 ]; do
   if docker exec "$CONTAINER" wget -q -O /dev/null \
     http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
     break
   fi
-  if [ "$attempt" -eq 75 ]; then
+  if [ "$attempt" -eq 300 ]; then
     docker logs "$CONTAINER" >&2
     exit 1
   fi
   attempt=$((attempt + 1))
-  sleep 0.2
+  sleep 0.05
 done
 
 logs=$(docker logs "$CONTAINER" 2>&1)
