@@ -151,6 +151,15 @@ func (db *DB) migrate() error {
 	if version > currentSchemaVersion {
 		return fmt.Errorf("database schema version %d is newer than supported version %d", version, currentSchemaVersion)
 	}
+	if version == 0 {
+		if _, err := tx.Exec(schemaCurrent); err != nil {
+			return fmt.Errorf("initialize database schema version %d: %w", currentSchemaVersion, err)
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_version(version) VALUES (?)`, currentSchemaVersion); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	for version < currentSchemaVersion {
 		next := version + 1
 		if err := applyMigration(tx, next); err != nil {
@@ -404,6 +413,147 @@ UPDATE channels SET keys_file = '', keys = '';
 
 const schemaV14 = `
 ALTER TABLE channels ADD COLUMN upgrade_insecure_redirects INTEGER NOT NULL DEFAULT 0;
+`
+
+const schemaCurrent = `
+CREATE TABLE channels (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL DEFAULT '',
+  group_name TEXT NOT NULL DEFAULT '',
+  logo_url TEXT NOT NULL DEFAULT '',
+  upstream TEXT NOT NULL,
+  path TEXT NOT NULL,
+  ingress TEXT NOT NULL,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  on_demand INTEGER NOT NULL DEFAULT 1,
+  autostart INTEGER NOT NULL DEFAULT 0,
+  idle_timeout_sec INTEGER NOT NULL DEFAULT 90,
+  max_viewers INTEGER NOT NULL DEFAULT 0,
+  keys_file TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  restart_on_failure INTEGER NOT NULL DEFAULT 0,
+  prefer_height INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
+  packager TEXT NOT NULL DEFAULT '',
+  keys TEXT NOT NULL DEFAULT '',
+  epg_id TEXT NOT NULL DEFAULT '',
+  epg_name TEXT NOT NULL DEFAULT '',
+  epg_source TEXT NOT NULL DEFAULT '',
+  preferred_audio_languages_json TEXT NOT NULL DEFAULT '[]',
+  source_url TEXT NOT NULL DEFAULT '',
+  selection_json TEXT NOT NULL DEFAULT '{}',
+  upgrade_insecure_redirects INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE access_tokens (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL,
+  scope_json TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER NOT NULL DEFAULT 0,
+  revoked_at INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_access_tokens_hash ON access_tokens(token_hash);
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO settings(key, value, revision, updated_at)
+VALUES ('runtime_settings_revision', '1', 1, unixepoch());
+CREATE TABLE access_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_id TEXT NOT NULL DEFAULT '',
+  token_prefix TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  channel_id TEXT NOT NULL DEFAULT '',
+  status INTEGER NOT NULL DEFAULT 0,
+  remote TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_access_logs_created ON access_logs(created_at DESC);
+CREATE INDEX idx_access_logs_token ON access_logs(token_id, created_at DESC);
+CREATE TABLE proxy_profiles (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE proxy_rules (
+  id TEXT PRIMARY KEY,
+  priority INTEGER NOT NULL DEFAULT 100,
+  kind TEXT NOT NULL DEFAULT 'host_suffix',
+  pattern TEXT NOT NULL DEFAULT '',
+  proxy_id TEXT NOT NULL DEFAULT 'direct',
+  disabled INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE epg_sources (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  timezone TEXT NOT NULL DEFAULT '',
+  proxy TEXT NOT NULL DEFAULT 'direct',
+  enabled INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  deleted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE auth_overrides (
+  config_username TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 2,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE admin_api_tokens (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_prefix TEXT NOT NULL,
+  scopes_json TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  note TEXT NOT NULL DEFAULT '',
+  created_by TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  last_used_at INTEGER NOT NULL DEFAULT 0,
+  revoked_at INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_admin_api_tokens_hash ON admin_api_tokens(token_hash);
+CREATE TABLE admin_api_token_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_id TEXT,
+  token_prefix TEXT NOT NULL DEFAULT '',
+  method TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  required_scope TEXT NOT NULL DEFAULT '',
+  decision TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  status INTEGER NOT NULL DEFAULT 0,
+  remote TEXT NOT NULL DEFAULT '',
+  user_agent TEXT NOT NULL DEFAULT '',
+  request_id TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY(token_id) REFERENCES admin_api_tokens(id) ON DELETE SET NULL
+);
+CREATE INDEX idx_admin_api_token_logs_created ON admin_api_token_logs(created_at DESC);
+CREATE INDEX idx_admin_api_token_logs_token ON admin_api_token_logs(token_id, created_at DESC);
 `
 
 func (db *DB) SeedFromConfig(cfg config.File) error {

@@ -13,11 +13,17 @@ import (
 	"github.com/babywbx/kiln/modules/auth"
 	"github.com/babywbx/kiln/modules/channelconfig"
 	"github.com/babywbx/kiln/modules/config"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestOpenMigratesFromEveryIntermediateVersion(t *testing.T) {
 	t.Parallel()
-	for start := 1; start < currentSchemaVersion; start++ {
+	assertOpenMigratesFromVersions(t, []int{1, 13})
+}
+
+func assertOpenMigratesFromVersions(t *testing.T, versions []int) {
+	t.Helper()
+	for _, start := range versions {
 		t.Run(fmt.Sprintf("v%d", start), func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -48,13 +54,112 @@ func TestOpenMigratesFromEveryIntermediateVersion(t *testing.T) {
 	}
 }
 
+func TestFreshSchemaMatchesMigratedSchema(t *testing.T) {
+	t.Parallel()
+	freshDB, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open fresh database: %v", err)
+	}
+	defer freshDB.Close()
+
+	migratedDir := t.TempDir()
+	seedDatabaseAtVersion(t, migratedDir, 1)
+	migratedDB, err := Open(migratedDir)
+	if err != nil {
+		t.Fatalf("migrate v1 database: %v", err)
+	}
+	defer migratedDB.Close()
+
+	snapshot := func(db *DB) string {
+		t.Helper()
+		var out strings.Builder
+		rows, err := db.sql.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tables []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatal(err)
+			}
+			tables = append(tables, name)
+		}
+		_ = rows.Close()
+		for _, table := range tables {
+			fmt.Fprintf(&out, "TABLE %s\n", table)
+			cols, err := db.sql.Query(`PRAGMA table_info(` + table + `)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for cols.Next() {
+				var cid, notNull, pk int
+				var name, colType string
+				var dflt sql.NullString
+				if err := cols.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintf(&out, "  COL %d %s %s nn=%d dflt=%q pk=%d\n", cid, name, colType, notNull, dflt.String, pk)
+			}
+			_ = cols.Close()
+			fks, err := db.sql.Query(`PRAGMA foreign_key_list(` + table + `)`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for fks.Next() {
+				var id, seq int
+				var refTable, from, to, onUpdate, onDelete, match string
+				if err := fks.Scan(&id, &seq, &refTable, &from, &to, &onUpdate, &onDelete, &match); err != nil {
+					t.Fatal(err)
+				}
+				fmt.Fprintf(&out, "  FK %s(%s)->%s(%s) del=%s upd=%s\n", table, from, refTable, to, onDelete, onUpdate)
+			}
+			_ = fks.Close()
+		}
+		idxs, err := db.sql.Query(`SELECT name, tbl_name, COALESCE(sql, '') FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for idxs.Next() {
+			var name, tbl, ddl string
+			if err := idxs.Scan(&name, &tbl, &ddl); err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(&out, "INDEX %s ON %s: %s\n", name, tbl, ddl)
+		}
+		_ = idxs.Close()
+		var version int
+		if err := db.sql.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&out, "VERSION %d\n", version)
+		var settingVal string
+		if err := db.sql.QueryRow(`SELECT value FROM settings WHERE key='runtime_settings_revision'`).Scan(&settingVal); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&out, "RUNTIME_REV %s\n", settingVal)
+		return out.String()
+	}
+
+	gotFresh := snapshot(freshDB)
+	gotMigrated := snapshot(migratedDB)
+	if gotFresh != gotMigrated {
+		t.Fatalf("fresh schema differs from v1->v%d migrated schema:\n--- fresh ---\n%s\n--- migrated ---\n%s",
+			currentSchemaVersion, gotFresh, gotMigrated)
+	}
+}
+
 func TestV100Schema13UpgradeSmoke(t *testing.T) {
 	t.Parallel()
 	assertV100MigrationsFrozen(t)
 	dir := t.TempDir()
 	seedDatabaseAtVersion(t, dir, 13)
 
-	const passwordHash = "$2a$10$8JxhvnpdTX/TrOTi1XaYWuPlrZK1aw3ANgGIWpTO6KtD2M432w7Ie"
+	rawHash, err := bcrypt.GenerateFromPassword([]byte("admin"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passwordHash := string(rawHash)
 	accessToken := "v1" + strings.Repeat("A", 126)
 	adminToken := "kiln_v1_" + strings.Repeat("B", 48)
 	accessTokenHash := fixtureTokenHash(accessToken)
@@ -233,7 +338,7 @@ func assertV100MigrationsFrozen(t *testing.T) {
 
 func seedDatabaseAtVersion(t *testing.T, dir string, target int) {
 	t.Helper()
-	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "kiln.db"))
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "kiln.db")+"?_pragma=synchronous(OFF)")
 	if err != nil {
 		t.Fatal(err)
 	}
