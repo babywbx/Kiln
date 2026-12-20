@@ -357,6 +357,8 @@ services:
 
 Recreate only the `kiln` service during a maintenance window to apply the settings. Watch several probe cycles to confirm that the checks pass and PIDS stops climbing with each probe.
 
+Starting with 1.2.0, the Core and Full images ship a `-healthcheck local` probe that starts no TLS helper. After upgrading, you can remove the `healthcheck` override above; keeping `init: true` is still recommended.
+
 ## Gathering diagnostics
 
 ### Where the logs are

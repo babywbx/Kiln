@@ -357,6 +357,8 @@ services:
 
 在维护窗口仅重建 `kiln` 服务使配置生效。观察多个检查周期，确认健康检查通过且 PIDS 不再逐次增长。
 
+1.2.0 起，Core 与 Full 镜像自带 `-healthcheck local` 探针，不再启动 TLS 辅助进程。升级后可以删除上面的 `healthcheck` 覆盖，`init: true` 建议保留。
+
 ## 收集诊断信息
 
 ### 日志在哪
