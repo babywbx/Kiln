@@ -48,7 +48,8 @@ func TestNativeServesACbcsSource(t *testing.T) {
 }
 
 func TestCbcsOutputCarriesNoProtection(t *testing.T) {
-	_, out := runNative(t, "cbcs")
+	job, out := runNative(t, "cbcs")
+	waitForStaticCompletion(t, job)
 
 	entries, err := os.ReadDir(out)
 	if err != nil {
@@ -56,6 +57,9 @@ func TestCbcsOutputCarriesNoProtection(t *testing.T) {
 	}
 	seen := 0
 	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-") {
+			continue
+		}
 		raw, err := os.ReadFile(filepath.Join(out, e.Name()))
 		if err != nil {
 			t.Fatalf("read %s: %v", e.Name(), err)

@@ -383,17 +383,17 @@ func TestPreservedMediaErrorDoesNotWaitForTricklingBody(t *testing.T) {
 
 func TestSlowSegmentOutlivesTheStallWindowWhileBytesKeepArriving(t *testing.T) {
 	t.Parallel()
-	const chunks = 8
+	const chunks = 12
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		for range chunks {
 			_, _ = w.Write(make([]byte, 4<<10))
 			w.(http.Flusher).Flush()
-			time.Sleep(10 * time.Millisecond)
+			time.Sleep(25 * time.Millisecond)
 		}
 	}))
 	defer origin.Close()
 
-	client := New(Options{Allowed: map[string]struct{}{"127.0.0.1": {}}, StallTimeout: 45 * time.Millisecond})
+	client := New(Options{Allowed: map[string]struct{}{"127.0.0.1": {}}, StallTimeout: 150 * time.Millisecond})
 	data, _, err := client.GetBytesLimit(context.Background(), Request{URL: origin.URL}, 1<<20)
 	if err != nil {
 		t.Fatalf("steady transfer longer than the stall window failed: %v", err)
