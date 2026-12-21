@@ -105,7 +105,8 @@ type Manager struct {
 	sessions        map[string]*Session
 	inflight        map[string]*startWait
 	reloading       map[string]struct{}
-	reloadPending   map[string]struct{}
+	reloadPending   map[string]bool
+	autostarting    map[string]struct{}
 	viewers         map[string]map[string]time.Time
 	started         bool
 	closing         bool
@@ -260,7 +261,8 @@ func newManager(cat Catalog, pullClient *pull.Client, obs *observe.Service, data
 		sessions:        map[string]*Session{},
 		inflight:        map[string]*startWait{},
 		reloading:       map[string]struct{}{},
-		reloadPending:   map[string]struct{}{},
+		reloadPending:   map[string]bool{},
+		autostarting:    map[string]struct{}{},
 		viewers:         map[string]map[string]time.Time{},
 		restart:         defaultRestartPolicy(),
 		reapInterval:    defaultReapInterval,
@@ -354,9 +356,10 @@ func (m *Manager) Start(ctx context.Context) {
 		return
 	}
 	m.started = true
-	m.sweepStaleSessionDirsLocked()
+	stale := m.staleSessionDirsLocked()
 	m.watchers.Add(2)
 	m.mu.Unlock()
+	m.removeStaleSessionDirs(stale)
 	go func() {
 		defer m.watchers.Done()
 		m.reaper(ctx)
@@ -367,36 +370,45 @@ func (m *Manager) Start(ctx context.Context) {
 	}()
 }
 
-func (m *Manager) sweepStaleSessionDirsLocked() {
+func (m *Manager) staleSessionDirsLocked() []string {
 	rawDir := strings.TrimSpace(m.sessionDir)
 	if rawDir == "" {
-		return
+		return nil
 	}
-	cleanSession := filepath.Clean(rawDir)
-	if cleanSession == "." || cleanSession == string(filepath.Separator) || cleanSession == filepath.VolumeName(cleanSession)+string(filepath.Separator) {
-		return
+	cleanSession, err := filepath.Abs(rawDir)
+	if err != nil {
+		return nil
 	}
-	if strings.TrimSpace(m.dataDir) != "" && cleanSession == filepath.Clean(m.dataDir) {
-		return
+	if cleanSession == filepath.VolumeName(cleanSession)+string(filepath.Separator) {
+		return nil
+	}
+	if strings.TrimSpace(m.dataDir) != "" {
+		cleanData, dErr := filepath.Abs(m.dataDir)
+		if dErr != nil || pathWithin(cleanData, cleanSession) {
+			m.log.Warn("session directory sweep skipped: session dir contains the data dir", "dir", cleanSession)
+			return nil
+		}
 	}
 	entries, err := os.ReadDir(cleanSession)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			m.log.Warn("session directory sweep skipped", "dir", cleanSession, "err", err)
 		}
-		return
+		return nil
 	}
 	activeDirs := make(map[string]struct{}, len(m.sessions))
 	for _, s := range m.sessions {
 		s.mu.RLock()
 		if s.workDir != "" {
-			activeDirs[filepath.Clean(s.workDir)] = struct{}{}
+			if abs, aErr := filepath.Abs(s.workDir); aErr == nil {
+				activeDirs[abs] = struct{}{}
+			}
 		}
 		s.mu.RUnlock()
 	}
-	removed := 0
+	var stale []string
 	for _, chEntry := range entries {
-		if !chEntry.IsDir() {
+		if !chEntry.IsDir() || config.ValidateChannelID(chEntry.Name()) != nil {
 			continue
 		}
 		chDir := filepath.Join(cleanSession, chEntry.Name())
@@ -404,27 +416,62 @@ func (m *Manager) sweepStaleSessionDirsLocked() {
 		if gErr != nil {
 			continue
 		}
-		kept := 0
 		for _, genEntry := range gens {
-			genPath := filepath.Clean(filepath.Join(chDir, genEntry.Name()))
-			if _, active := activeDirs[genPath]; active {
-				kept++
+			if !genEntry.IsDir() || !generationName(genEntry.Name()) {
 				continue
 			}
-			if err := os.RemoveAll(genPath); err == nil {
-				removed++
-			} else {
-				kept++
-				m.log.Warn("stale session workdir cleanup failed", "path", genPath, "err", err)
+			genPath := filepath.Join(chDir, genEntry.Name())
+			if _, active := activeDirs[genPath]; !active {
+				stale = append(stale, genPath)
 			}
 		}
-		if kept == 0 {
-			_ = os.Remove(chDir)
+	}
+	return stale
+}
+
+func (m *Manager) removeStaleSessionDirs(stale []string) {
+	removed := 0
+	parents := make(map[string]struct{}, len(stale))
+	for _, genPath := range stale {
+		if err := os.RemoveAll(genPath); err != nil {
+			m.log.Warn("stale session workdir cleanup failed", "path", genPath, "err", err)
+			continue
 		}
+		removed++
+		parents[filepath.Dir(genPath)] = struct{}{}
+	}
+	for dir := range parents {
+		_ = os.Remove(dir)
 	}
 	if removed > 0 {
 		m.log.Info("swept stale session directories", "removed", removed)
 	}
+}
+
+func pathWithin(target, root string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func generationName(name string) bool {
+	if len(name) == 24 && isLowerHex(name) {
+		return true
+	}
+	left, right, ok := strings.Cut(name, "-")
+	return ok && left != "" && right != "" && isLowerHex(left) && isLowerHex(right)
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) Pull() *pull.Client { return m.pull }
@@ -434,6 +481,12 @@ func (m *Manager) Resolver() *resolver.Service { return m.resolver }
 func (m *Manager) ReloadResolvers(profiles []config.ResolverProfile, defaultKeyResolver string, trustProxyDNS bool) {
 	if m.resolver != nil {
 		m.resolver.Reload(profiles, defaultKeyResolver, trustProxyDNS)
+	}
+}
+
+func (m *Manager) RefreshResolverTransports() {
+	if m.resolver != nil {
+		m.resolver.RefreshTransports()
 	}
 }
 
@@ -505,6 +558,14 @@ func (m *Manager) Warmup(channelID string) error {
 }
 
 func (m *Manager) ReloadChannel(channelID string) bool {
+	return m.reloadChannel(channelID, false)
+}
+
+func (m *Manager) RestartChannelMedia(channelID string) bool {
+	return m.reloadChannel(channelID, true)
+}
+
+func (m *Manager) reloadChannel(channelID string, force bool) bool {
 	ch, src, up, err := m.resolve(channelID)
 	if err != nil || ch.Disabled {
 		return false
@@ -516,7 +577,7 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 		return false
 	}
 	if _, busy := m.reloading[channelID]; busy {
-		m.reloadPending[channelID] = struct{}{}
+		m.reloadPending[channelID] = m.reloadPending[channelID] || force
 		m.mu.Unlock()
 		return true
 	}
@@ -528,25 +589,20 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 	oldJob := s.job
 	oldWorkDir := s.workDir
 	s.mu.RUnlock()
-	if ch.Ingress == "dash" && oldCh.Ingress == "dash" && oldJob != nil &&
+	if !force && ch.Ingress == "dash" && oldCh.Ingress == "dash" && oldJob != nil &&
 		(oldState == "running" || oldState == "starting") &&
 		m.dashMediaEqual(oldCh, oldSrc, oldUp, ch, src, up) {
 		s.mu.Lock()
-		needWatcher := ch.RestartOnFailure && !oldCh.RestartOnFailure && s.job != nil
-		watchTarget := s.job
 		s.Channel = ch
 		s.SourceURL = src
 		s.Upstream = up
 		s.Mode = ch.Ingress
 		s.mu.Unlock()
 		m.publish(s)
-		if needWatcher {
-			m.startWatcherLocked(channelID, s, watchTarget)
-		}
 		m.mu.Unlock()
 		return true
 	}
-	if m.resolver != nil && (oldCh.Resolver != ch.Resolver || oldSrc != src) {
+	if m.resolver != nil && (force || oldCh.Resolver != ch.Resolver || oldSrc != src) {
 		m.resolver.InvalidateSource(channelID)
 	}
 	if ch.Ingress != "dash" {
@@ -588,7 +644,7 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 		started, startErr := m.launchDash(candidate)
 		m.mu.Lock()
 		delete(m.reloading, channelID)
-		_, pending := m.reloadPending[channelID]
+		pendingForce, pending := m.reloadPending[channelID]
 		delete(m.reloadPending, channelID)
 		if startErr != nil {
 			current := m.currentJobLocked(channelID, s, oldJob)
@@ -597,7 +653,7 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 				m.log.Error("channel reload failed; keeping current publication", "channel", channelID, "err", startErr)
 			}
 			if pending {
-				m.ReloadChannel(channelID)
+				m.reloadChannel(channelID, pendingForce)
 			}
 			return
 		}
@@ -605,7 +661,7 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 			m.mu.Unlock()
 			cleanupDashStart(started)
 			if pending {
-				m.ReloadChannel(channelID)
+				m.reloadChannel(channelID, pendingForce)
 			}
 			return
 		}
@@ -624,7 +680,7 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 		m.mu.Unlock()
 		cleanupJob(oldJob, oldWorkDir)
 		if pending {
-			m.ReloadChannel(channelID)
+			m.reloadChannel(channelID, pendingForce)
 		}
 	}()
 	return true
@@ -637,6 +693,7 @@ func (m *Manager) dashMediaEqual(oldCh config.Channel, oldSrc string, oldUp conf
 		oldCh.Upstream == newCh.Upstream &&
 		oldCh.Path == newCh.Path &&
 		oldCh.UserAgent == newCh.UserAgent &&
+		oldCh.RestartOnFailure == newCh.RestartOnFailure &&
 		oldCh.PreferHeight == newCh.PreferHeight &&
 		cfg.EngineFor(oldCh) == cfg.EngineFor(newCh) &&
 		oldCh.Resolver == newCh.Resolver &&
@@ -971,7 +1028,7 @@ func (m *Manager) launchDash(s *Session) (*dashStart, error) {
 		}
 	}
 
-	if m.resolver != nil && (hasKeyRes || cfg.Packager.KeysFile != "") {
+	if m.resolver != nil {
 		resolveKeysFn = func(kCtx context.Context, curSourceURL string, kids []string, protections []mpd.ProtectionInfo) ([]config.KeyPair, error) {
 			stageCtxMu.RLock()
 			curCtx := slices.Clone(stageCtx)
@@ -1357,8 +1414,23 @@ func (m *Manager) autostart(ctx context.Context) {
 }
 
 func (m *Manager) autostartChannel(ctx context.Context, channelID string) {
+	m.mu.Lock()
+	if _, running := m.autostarting[channelID]; running {
+		m.mu.Unlock()
+		return
+	}
+	m.autostarting[channelID] = struct{}{}
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.autostarting, channelID)
+		m.mu.Unlock()
+	}()
 	attempt := 0
 	for {
+		if ch, ok := m.cat.Get(channelID); !ok || ch.Disabled || !ch.Autostart {
+			return
+		}
 		if _, err := m.Acquire(channelID); err == nil {
 			return
 		} else if errors.Is(err, context.Canceled) {
@@ -1620,12 +1692,24 @@ func (m *Manager) ReconcileChannels(ids []string) {
 			wg.Add(1)
 			go func(channelID string) {
 				defer wg.Done()
-				defer func() { <-sem }()
-				if m.lifecycleCtx.Err() != nil {
+				err := func() error {
+					defer func() { <-sem }()
+					if m.lifecycleCtx.Err() != nil {
+						return context.Canceled
+					}
+					_, err := m.Acquire(channelID)
+					return err
+				}()
+				if err == nil || errors.Is(err, context.Canceled) {
 					return
 				}
-				if _, err := m.Acquire(channelID); err != nil && !errors.Is(err, context.Canceled) {
-					m.log.Error("persistent session start failed", "channel", channelID, "err", err)
+				m.mu.RLock()
+				policy := m.restart
+				m.mu.RUnlock()
+				delay := restartDelay(policy, 1)
+				m.log.Error("persistent session start failed", "channel", channelID, "retry_in", delay.String(), "err", err)
+				if m.waitForRetry(m.lifecycleCtx, delay) {
+					m.autostartChannel(m.lifecycleCtx, channelID)
 				}
 			}(id)
 		}

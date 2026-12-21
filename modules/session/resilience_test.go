@@ -63,7 +63,11 @@ func TestMetadataOnlyReloadPreservesDASHGenerationAndMediaChangeReloads(t *testi
 	t.Parallel()
 
 	dataDir := t.TempDir()
-	staleGen := filepath.Join(dataDir, "sessions", "channel-news", "stale-gen-001")
+	staleGen := filepath.Join(dataDir, "sessions", "channel-news", "0123456789abcdef01234567")
+	foreignDir := filepath.Join(dataDir, "sessions", "channel-news", "operator-notes")
+	if err := os.MkdirAll(foreignDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(staleGen, 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +110,9 @@ func TestMetadataOnlyReloadPreservesDASHGenerationAndMediaChangeReloads(t *testi
 	}
 	if _, err := os.Stat(keepOutside); err != nil {
 		t.Fatalf("startup sweep touched file outside sessions/: %v", err)
+	}
+	if _, err := os.Stat(foreignDir); err != nil {
+		t.Fatalf("startup sweep removed a directory it did not create: %v", err)
 	}
 
 	sess, err := mgr.Acquire("channel-news")
@@ -152,6 +159,60 @@ func TestMetadataOnlyReloadPreservesDASHGenerationAndMediaChangeReloads(t *testi
 	})
 	if eng.startCount() != 2 {
 		t.Fatalf("media change starts = %d, want 2", eng.startCount())
+	}
+}
+
+func TestSessionSweepSkipsDirectoryContainingDataDir(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	victim := filepath.Join(dataDir, "0123456789abcdef01234567")
+	if err := os.MkdirAll(victim, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KILN_SESSION_DIR", root)
+	cat := &mutableCatalog{cfg: config.File{Packager: config.Packager{AllowClearDASH: true}}}
+	mgr := session.NewManager(cat, nil, observe.New(), dataDir, config.FFmpeg{}, nil, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("sweep removed data under the data dir: %v", err)
+	}
+}
+
+func TestRestartChannelMediaBypassesMetadataFastPath(t *testing.T) {
+	t.Parallel()
+	cat := &mutableCatalog{
+		cfg: config.File{Packager: config.Packager{AllowClearDASH: true}},
+		ch: config.Channel{
+			ID:        "channel-news",
+			Ingress:   "dash",
+			SourceURL: "https://origin.example.com/news.mpd",
+			OnDemand:  true,
+		},
+	}
+	eng := &fakePackager{results: []startResult{{job: newFakeJob()}, {job: newFakeJob()}}}
+	mgr := session.NewManager(cat, nil, observe.New(), t.TempDir(), config.FFmpeg{}, nil, nil, nil)
+	mgr.SetPackager(eng)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+	sess, err := mgr.Acquire("channel-news")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, genBefore := sess.PublicationSnapshot()
+	if !mgr.RestartChannelMedia("channel-news") {
+		t.Fatal("RestartChannelMedia returned false on active session")
+	}
+	eventually(t, func() bool {
+		_, g := sess.PublicationSnapshot()
+		return g != genBefore
+	})
+	if eng.startCount() != 2 {
+		t.Fatalf("forced restart starts = %d, want 2", eng.startCount())
 	}
 }
 
