@@ -202,7 +202,6 @@ func (s *Service) planM3U(raw string) (ImportResult, []config.Channel, error) {
 	result := ImportResult{Count: len(parsed), Entries: make([]ParsedM3UEntry, 0, len(parsed))}
 	pending := make([]config.Channel, 0, len(parsed))
 	used := make(map[string]int, len(parsed))
-	hasGlobalKeys := s.cfg.HasGlobalKeys()
 	for _, entry := range parsed {
 		entry.URL = strings.TrimSpace(entry.URL)
 		parsedURL, urlErr := config.ParseSourceURL(entry.URL)
@@ -252,7 +251,7 @@ func (s *Service) planM3U(raw string) (ImportResult, []config.Channel, error) {
 		channel.Path = ""
 		channel.Ingress = entry.SuggestedIngress
 		channel = normalizeChannel(channel)
-		if err := validateImportedSourceChannel(channel, hasGlobalKeys); err != nil {
+		if err := validateImportedSourceChannel(channel, s.ChannelHasKeySource(channel)); err != nil {
 			entry.Skip = true
 			entry.Action = ImportSkip
 			entry.Note = joinNote(entry.Note, err.Error())

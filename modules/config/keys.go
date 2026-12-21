@@ -32,6 +32,29 @@ func LoadKeysFile(path string) ([]KeyPair, error) {
 	return keys, nil
 }
 
+func ParseKeyPair(kid, key string) (KeyPair, error) {
+	return parseKeyPairAt(kid, key, 1)
+}
+
+func NormalizeKID(s string) string {
+	return normalizeHex(strings.TrimSpace(s))
+}
+
+func parseKeyPairAt(kid, key string, lineNo int) (KeyPair, error) {
+	kid = strings.TrimSpace(kid)
+	key = strings.TrimSpace(key)
+	if kid == "" || key == "" {
+		return KeyPair{}, fmt.Errorf("line %d: empty kid or key", lineNo)
+	}
+	if err := validHex(kid, "kid", lineNo, true); err != nil {
+		return KeyPair{}, err
+	}
+	if err := validHex(key, "key", lineNo, false); err != nil {
+		return KeyPair{}, err
+	}
+	return KeyPair{KID: kid, Key: key}, nil
+}
+
 func ParseKeys(text string) ([]KeyPair, error) {
 	var out []KeyPair
 	seen := make(map[string]string)
@@ -47,19 +70,12 @@ func ParseKeys(text string) ([]KeyPair, error) {
 		if !ok {
 			return nil, fmt.Errorf("line %d: expected kid:key", lineNo)
 		}
-		kid = strings.TrimSpace(kid)
-		key = strings.TrimSpace(key)
-		if kid == "" || key == "" {
-			return nil, fmt.Errorf("line %d: empty kid or key", lineNo)
-		}
-		if err := validHex(kid, "kid", lineNo, true); err != nil {
+		pair, err := parseKeyPairAt(kid, key, lineNo)
+		if err != nil {
 			return nil, err
 		}
-		if err := validHex(key, "key", lineNo, false); err != nil {
-			return nil, err
-		}
-		normalizedKID := normalizeHex(kid)
-		normalizedKey := normalizeHex(key)
+		normalizedKID := normalizeHex(pair.KID)
+		normalizedKey := normalizeHex(pair.Key)
 		if previous, ok := seen[normalizedKID]; ok {
 			if previous != normalizedKey {
 				return nil, fmt.Errorf("line %d: KID has a conflicting key", lineNo)
@@ -67,7 +83,7 @@ func ParseKeys(text string) ([]KeyPair, error) {
 			continue
 		}
 		seen[normalizedKID] = normalizedKey
-		out = append(out, KeyPair{KID: kid, Key: key})
+		out = append(out, pair)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, err

@@ -84,10 +84,10 @@ type xmlDescriptor struct {
 }
 
 type xmlProtection struct {
-	SchemeIDURI string `xml:"schemeIdUri,attr"`
-	Value       string `xml:"value,attr"`
-	DefaultKID  string `xml:"default_KID,attr"`
-	PSSH        string `xml:"pssh"`
+	SchemeIDURI string   `xml:"schemeIdUri,attr"`
+	Value       string   `xml:"value,attr"`
+	DefaultKID  string   `xml:"default_KID,attr"`
+	PSSH        []string `xml:"pssh"`
 }
 
 type xmlSegmentTmpl struct {

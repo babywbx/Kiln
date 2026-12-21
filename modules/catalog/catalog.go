@@ -228,7 +228,11 @@ func (s *Service) UpsertIfRevision(ch config.Channel, expectedRevision int64) er
 
 func (s *Service) PrepareChannel(ch config.Channel) (config.Channel, error) {
 	ch = normalizeChannel(ch)
-	if err := store.ValidateChannel(ch, s.cfg.Upstreams, s.cfg.HasGlobalKeys()); err != nil {
+	hasKeySource, err := s.validateChannelResolver(ch)
+	if err != nil {
+		return config.Channel{}, err
+	}
+	if err := store.ValidateChannel(ch, s.cfg.Upstreams, hasKeySource); err != nil {
 		return config.Channel{}, err
 	}
 	return ch, nil
@@ -241,7 +245,11 @@ func (s *Service) UpsertBatchIfRevisions(channels []config.Channel, revisions ma
 	normalized := make([]config.Channel, 0, len(channels))
 	for _, ch := range channels {
 		ch = normalizeChannel(ch)
-		if err := store.ValidateChannel(ch, s.cfg.Upstreams, s.cfg.HasGlobalKeys()); err != nil {
+		hasKeySource, err := s.validateChannelResolver(ch)
+		if err != nil {
+			return err
+		}
+		if err := store.ValidateChannel(ch, s.cfg.Upstreams, hasKeySource); err != nil {
 			return err
 		}
 		normalized = append(normalized, ch)
@@ -249,8 +257,69 @@ func (s *Service) UpsertBatchIfRevisions(channels []config.Channel, revisions ma
 	return s.db.UpsertChannelsIfRevisions(normalized, revisions)
 }
 
+func (s *Service) lookupResolver(id string) (config.ResolverProfile, bool, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return config.ResolverProfile{}, false, nil
+	}
+	if s.db != nil {
+		row, ok, err := s.db.GetResolverProfileRow(id)
+		if err != nil {
+			return config.ResolverProfile{}, false, err
+		}
+		if ok {
+			return row.Profile, true, nil
+		}
+	}
+	r, ok := s.cfg.ResolverByID(id)
+	return r, ok, nil
+}
+
+func (s *Service) defaultKeyResolverID() string {
+	if s.db != nil {
+		if val, ok, err := s.db.GetSetting("default_key_resolver"); err == nil && ok && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return strings.TrimSpace(s.cfg.Packager.KeyResolver)
+}
+
+func (s *Service) ChannelHasKeySource(ch config.Channel) bool {
+	if s.cfg.HasGlobalKeys() || s.cfg.Packager.AllowClearDASH {
+		return true
+	}
+	if ch.Resolver != "" {
+		if r, ok, err := s.lookupResolver(ch.Resolver); err == nil && ok && !r.Disabled && r.KeyURL != "" {
+			return true
+		}
+	}
+	if def := s.defaultKeyResolverID(); def != "" {
+		if r, ok, err := s.lookupResolver(def); err == nil && ok && !r.Disabled && r.KeyURL != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) validateChannelResolver(ch config.Channel) (bool, error) {
+	if ch.Resolver != "" {
+		r, ok, err := s.lookupResolver(ch.Resolver)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, fmt.Errorf("resolver: unknown resolver %q", ch.Resolver)
+		}
+		if !ch.Disabled && r.Disabled {
+			return false, fmt.Errorf("resolver: resolver %q is disabled", ch.Resolver)
+		}
+	}
+	return s.ChannelHasKeySource(ch), nil
+}
+
 func normalizeChannel(ch config.Channel) config.Channel {
 	ch.SourceURL = strings.TrimSpace(ch.SourceURL)
+	ch.Resolver = strings.TrimSpace(ch.Resolver)
 	if ch.Ingress == "" {
 		ch.Ingress = "hls"
 	}

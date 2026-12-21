@@ -46,7 +46,7 @@ var (
 	ErrUsernameConflict = errors.New("store username conflict")
 )
 
-const currentSchemaVersion = 14
+const currentSchemaVersion = 15
 
 const accessTokenTouchInterval = time.Minute
 
@@ -219,6 +219,9 @@ func applyMigration(tx *sql.Tx, version int) error {
 		return err
 	case 14:
 		_, err := tx.Exec(schemaV14)
+		return err
+	case 15:
+		_, err := tx.Exec(schemaV15)
 		return err
 	default:
 		return fmt.Errorf("unknown schema version %d", version)
@@ -415,6 +418,22 @@ const schemaV14 = `
 ALTER TABLE channels ADD COLUMN upgrade_insecure_redirects INTEGER NOT NULL DEFAULT 0;
 `
 
+const schemaV15 = `
+ALTER TABLE channels ADD COLUMN resolver_id TEXT NOT NULL DEFAULT '';
+CREATE TABLE resolver_profiles (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  source_url TEXT NOT NULL DEFAULT '',
+  key_url TEXT NOT NULL DEFAULT '',
+  proxy TEXT NOT NULL DEFAULT 'direct',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  timeout_ms INTEGER NOT NULL DEFAULT 5000,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+`
+
 const schemaCurrent = `
 CREATE TABLE channels (
   id TEXT PRIMARY KEY,
@@ -445,7 +464,8 @@ CREATE TABLE channels (
   preferred_audio_languages_json TEXT NOT NULL DEFAULT '[]',
   source_url TEXT NOT NULL DEFAULT '',
   selection_json TEXT NOT NULL DEFAULT '{}',
-  upgrade_insecure_redirects INTEGER NOT NULL DEFAULT 0
+  upgrade_insecure_redirects INTEGER NOT NULL DEFAULT 0,
+  resolver_id TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE access_tokens (
   id TEXT PRIMARY KEY,
@@ -554,6 +574,18 @@ CREATE TABLE admin_api_token_logs (
 );
 CREATE INDEX idx_admin_api_token_logs_created ON admin_api_token_logs(created_at DESC);
 CREATE INDEX idx_admin_api_token_logs_token ON admin_api_token_logs(token_id, created_at DESC);
+CREATE TABLE resolver_profiles (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  source_url TEXT NOT NULL DEFAULT '',
+  key_url TEXT NOT NULL DEFAULT '',
+  proxy TEXT NOT NULL DEFAULT 'direct',
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  timeout_ms INTEGER NOT NULL DEFAULT 5000,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 func (db *DB) SeedFromConfig(cfg config.File) error {
@@ -561,6 +593,9 @@ func (db *DB) SeedFromConfig(cfg config.File) error {
 		return err
 	}
 	if err := db.seedEgress(cfg); err != nil {
+		return err
+	}
+	if err := db.seedResolvers(cfg); err != nil {
 		return err
 	}
 	return db.seedEPGSources(cfg)
@@ -951,12 +986,12 @@ func upsertChannelTx(tx *sql.Tx, ch config.Channel, expectedRevision int64) erro
 		result, err := tx.Exec(`UPDATE channels SET
 			title=?, group_name=?, logo_url=?, epg_id=?, epg_name=?, epg_source=?, upstream=?, path=?, source_url=?, ingress=?, disabled=?, on_demand=?, autostart=?,
 			idle_timeout_sec=?, max_viewers=?, user_agent=?, headers_json=?, restart_on_failure=?,
-			prefer_height=?, packager=?, preferred_audio_languages_json=?, selection_json=?, upgrade_insecure_redirects=?, revision=revision+1, updated_at=?
+			prefer_height=?, packager=?, preferred_audio_languages_json=?, selection_json=?, upgrade_insecure_redirects=?, resolver_id=?, revision=revision+1, updated_at=?
 			WHERE id=? AND revision=?`,
 			ch.Title, ch.Group, ch.LogoURL, ch.EPGID, ch.EPGName, ch.EPGSource, ch.Upstream, ch.Path, ch.SourceURL, ch.Ingress,
 			boolInt(ch.Disabled), boolInt(ch.OnDemand), boolInt(ch.Autostart), ch.IdleTimeoutSec, ch.MaxViewers,
 			ch.UserAgent, encodeHeaders(ch.Headers), boolInt(ch.RestartOnFailure), ch.PreferHeight,
-			ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection), boolInt(ch.UpgradeInsecureRedirects), now, ch.ID, expectedRevision,
+			ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection), boolInt(ch.UpgradeInsecureRedirects), ch.Resolver, now, ch.ID, expectedRevision,
 		)
 		if err != nil {
 			return err
@@ -970,8 +1005,8 @@ func upsertChannelTx(tx *sql.Tx, ch config.Channel, expectedRevision int64) erro
 	_, err := tx.Exec(`INSERT INTO channels(
 		id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
 		idle_timeout_sec, max_viewers, user_agent, headers_json, restart_on_failure, prefer_height, packager,
-		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, sort_order, updated_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, resolver_id, sort_order, updated_at
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(id) DO UPDATE SET
 		title=excluded.title, group_name=excluded.group_name, logo_url=excluded.logo_url,
 		epg_id=excluded.epg_id, epg_name=excluded.epg_name, epg_source=excluded.epg_source,
@@ -982,11 +1017,12 @@ func upsertChannelTx(tx *sql.Tx, ch config.Channel, expectedRevision int64) erro
 		restart_on_failure=excluded.restart_on_failure, prefer_height=excluded.prefer_height,
 		packager=excluded.packager, preferred_audio_languages_json=excluded.preferred_audio_languages_json,
 		selection_json=excluded.selection_json, upgrade_insecure_redirects=excluded.upgrade_insecure_redirects,
+		resolver_id=excluded.resolver_id,
 		revision=channels.revision+1, updated_at=excluded.updated_at`,
 		ch.ID, ch.Title, ch.Group, ch.LogoURL, ch.EPGID, ch.EPGName, ch.EPGSource, ch.Upstream, ch.Path, ch.SourceURL, ch.Ingress,
 		boolInt(ch.Disabled), boolInt(ch.OnDemand), boolInt(ch.Autostart), ch.IdleTimeoutSec, ch.MaxViewers,
 		ch.UserAgent, encodeHeaders(ch.Headers), boolInt(ch.RestartOnFailure), ch.PreferHeight,
-		ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection), boolInt(ch.UpgradeInsecureRedirects), maxSort+1, now,
+		ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection), boolInt(ch.UpgradeInsecureRedirects), ch.Resolver, maxSort+1, now,
 	)
 	return err
 }
@@ -1286,8 +1322,8 @@ func (db *DB) ReplaceEgressConfiguration(defaultID, playlistPolicy, dockerProxyH
 const insertChannelSQL = `INSERT INTO channels(
 	id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
 	idle_timeout_sec, max_viewers, user_agent, headers_json, restart_on_failure, prefer_height, packager,
-	preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, sort_order, updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+	preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, resolver_id, sort_order, updated_at
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 func prepareInsertChannelTx(tx *sql.Tx) (*sql.Stmt, error) {
 	return tx.Prepare(insertChannelSQL)
@@ -1299,7 +1335,7 @@ func execInsertChannelStmt(stmt *sql.Stmt, ch config.Channel, sort int, now int6
 		boolInt(ch.Disabled), boolInt(ch.OnDemand), boolInt(ch.Autostart),
 		ch.IdleTimeoutSec, ch.MaxViewers, ch.UserAgent, encodeHeaders(ch.Headers),
 		boolInt(ch.RestartOnFailure), ch.PreferHeight, ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection),
-		boolInt(ch.UpgradeInsecureRedirects), sort, now,
+		boolInt(ch.UpgradeInsecureRedirects), ch.Resolver, sort, now,
 	)
 	return err
 }
@@ -1412,7 +1448,7 @@ func scanChannelRow(row interface {
 	err := row.Scan(
 		&ch.ID, &ch.Title, &ch.Group, &ch.LogoURL, &ch.EPGID, &ch.EPGName, &ch.EPGSource, &ch.Upstream, &ch.Path, &ch.SourceURL, &ch.Ingress,
 		&disabled, &onDemand, &autostart, &ch.IdleTimeoutSec, &ch.MaxViewers, &ch.UserAgent,
-		&headers, &restart, &ch.PreferHeight, &ch.Packager, &preferredAudioLanguages, &selection, &upgradeInsecure, &sort, &revision, &updated,
+		&headers, &restart, &ch.PreferHeight, &ch.Packager, &preferredAudioLanguages, &selection, &upgradeInsecure, &ch.Resolver, &sort, &revision, &updated,
 	)
 	if err != nil {
 		return ChannelRow{}, err
@@ -1464,7 +1500,7 @@ func (db *DB) channelsSnapshot() (*channelSnapshot, error) {
 	}
 	rows, err := db.sql.Query(`SELECT id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
 		idle_timeout_sec, max_viewers, user_agent, headers_json, restart_on_failure, prefer_height, packager,
-		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, sort_order, revision, updated_at
+		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, resolver_id, sort_order, revision, updated_at
 		FROM channels ORDER BY sort_order ASC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -1622,7 +1658,7 @@ func (db *DB) UpsertChannelsIfRevisions(channels []config.Channel, revisions map
 			updateStmt, err = tx.Prepare(`UPDATE channels SET
 				title=?, group_name=?, logo_url=?, epg_id=?, epg_name=?, epg_source=?, upstream=?, path=?, source_url=?, ingress=?, disabled=?, on_demand=?, autostart=?,
 				idle_timeout_sec=?, max_viewers=?, user_agent=?, headers_json=?, restart_on_failure=?,
-				prefer_height=?, packager=?, preferred_audio_languages_json=?, selection_json=?, upgrade_insecure_redirects=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?`)
+				prefer_height=?, packager=?, preferred_audio_languages_json=?, selection_json=?, upgrade_insecure_redirects=?, resolver_id=?, revision=revision+1, updated_at=? WHERE id=? AND revision=?`)
 			if err != nil {
 				return err
 			}
@@ -1631,7 +1667,7 @@ func (db *DB) UpsertChannelsIfRevisions(channels []config.Channel, revisions map
 			ch.Title, ch.Group, ch.LogoURL, ch.EPGID, ch.EPGName, ch.EPGSource, ch.Upstream, ch.Path, ch.SourceURL, ch.Ingress, boolInt(ch.Disabled),
 			boolInt(ch.OnDemand), boolInt(ch.Autostart), ch.IdleTimeoutSec, ch.MaxViewers, ch.UserAgent,
 			encodeHeaders(ch.Headers), boolInt(ch.RestartOnFailure), ch.PreferHeight,
-			ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection), boolInt(ch.UpgradeInsecureRedirects), now, ch.ID, expected)
+			ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection), boolInt(ch.UpgradeInsecureRedirects), ch.Resolver, now, ch.ID, expected)
 		if err != nil {
 			return err
 		}
@@ -1660,13 +1696,13 @@ func (db *DB) upsertChannel(ch config.Channel, expectedRevision int64) error {
 		result, err := db.sql.Exec(`UPDATE channels SET
 			title=?, group_name=?, logo_url=?, epg_id=?, epg_name=?, epg_source=?, upstream=?, path=?, source_url=?, ingress=?, disabled=?, on_demand=?, autostart=?,
 			idle_timeout_sec=?, max_viewers=?, user_agent=?, headers_json=?, restart_on_failure=?,
-			prefer_height=?, packager=?, preferred_audio_languages_json=?, selection_json=?, upgrade_insecure_redirects=?, revision=revision+1, updated_at=?
+			prefer_height=?, packager=?, preferred_audio_languages_json=?, selection_json=?, upgrade_insecure_redirects=?, resolver_id=?, revision=revision+1, updated_at=?
 			WHERE id=? AND revision=?`,
 			ch.Title, ch.Group, ch.LogoURL, ch.EPGID, ch.EPGName, ch.EPGSource, ch.Upstream, ch.Path, ch.SourceURL, ch.Ingress,
 			boolInt(ch.Disabled), boolInt(ch.OnDemand), boolInt(ch.Autostart),
 			ch.IdleTimeoutSec, ch.MaxViewers, ch.UserAgent, encodeHeaders(ch.Headers),
 			boolInt(ch.RestartOnFailure), ch.PreferHeight, ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection),
-			boolInt(ch.UpgradeInsecureRedirects), now, ch.ID, expectedRevision,
+			boolInt(ch.UpgradeInsecureRedirects), ch.Resolver, now, ch.ID, expectedRevision,
 		)
 		if err != nil {
 			return err
@@ -1678,8 +1714,8 @@ func (db *DB) upsertChannel(ch config.Channel, expectedRevision int64) error {
 	_, err := db.sql.Exec(`INSERT INTO channels(
 		id, title, group_name, logo_url, epg_id, epg_name, epg_source, upstream, path, source_url, ingress, disabled, on_demand, autostart,
 		idle_timeout_sec, max_viewers, user_agent, headers_json, restart_on_failure, prefer_height, packager,
-		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, sort_order, updated_at
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		preferred_audio_languages_json, selection_json, upgrade_insecure_redirects, resolver_id, sort_order, updated_at
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(id) DO UPDATE SET
 		title=excluded.title, group_name=excluded.group_name, logo_url=excluded.logo_url,
 		epg_id=excluded.epg_id, epg_name=excluded.epg_name, epg_source=excluded.epg_source,
@@ -1690,12 +1726,13 @@ func (db *DB) upsertChannel(ch config.Channel, expectedRevision int64) error {
 		restart_on_failure=excluded.restart_on_failure, prefer_height=excluded.prefer_height,
 		packager=excluded.packager, preferred_audio_languages_json=excluded.preferred_audio_languages_json,
 		selection_json=excluded.selection_json, upgrade_insecure_redirects=excluded.upgrade_insecure_redirects,
+		resolver_id=excluded.resolver_id,
 		revision=channels.revision+1, updated_at=excluded.updated_at`,
 		ch.ID, ch.Title, ch.Group, ch.LogoURL, ch.EPGID, ch.EPGName, ch.EPGSource, ch.Upstream, ch.Path, ch.SourceURL, ch.Ingress,
 		boolInt(ch.Disabled), boolInt(ch.OnDemand), boolInt(ch.Autostart),
 		ch.IdleTimeoutSec, ch.MaxViewers, ch.UserAgent, encodeHeaders(ch.Headers),
 		boolInt(ch.RestartOnFailure), ch.PreferHeight, ch.Packager, encodeStrings(ch.PreferredAudioLanguages), encodeSelection(ch.Selection),
-		boolInt(ch.UpgradeInsecureRedirects), maxSort+1, now,
+		boolInt(ch.UpgradeInsecureRedirects), ch.Resolver, maxSort+1, now,
 	)
 	return err
 }
@@ -3059,7 +3096,183 @@ func (db *DB) ListSettings() (map[string]string, error) {
 	return out, nil
 }
 
-func ValidateChannel(ch config.Channel, upstreams []config.Upstream, hasGlobalKeys bool) error {
+type ResolverProfileRow struct {
+	Profile   config.ResolverProfile
+	Revision  int64
+	UpdatedAt int64
+}
+
+func (db *DB) seedResolvers(cfg config.File) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	tx, err := db.sql.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().Unix()
+	if cfg.Packager.KeyResolver != "" {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO settings(key, value, updated_at) VALUES ('default_key_resolver', ?, ?)`, cfg.Packager.KeyResolver, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE settings SET value=?, revision=revision+1, updated_at=? WHERE key='default_key_resolver' AND value<>?`,
+			cfg.Packager.KeyResolver, now, cfg.Packager.KeyResolver); err != nil {
+			return err
+		}
+	}
+	for _, r := range cfg.Resolvers {
+		r = config.NormalizeResolverProfile(r)
+		if r.ID == "" {
+			continue
+		}
+		headersJSON := encodeHeaders(r.Headers)
+		if _, err := tx.Exec(`INSERT INTO resolver_profiles(
+			id, name, source_url, key_url, proxy, headers_json, timeout_ms, disabled, updated_at
+		) VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET
+			name=excluded.name, source_url=excluded.source_url, key_url=excluded.key_url,
+			proxy=excluded.proxy, headers_json=excluded.headers_json, timeout_ms=excluded.timeout_ms,
+			disabled=excluded.disabled, revision=resolver_profiles.revision+1, updated_at=excluded.updated_at
+		WHERE resolver_profiles.name<>excluded.name OR resolver_profiles.source_url<>excluded.source_url
+			OR resolver_profiles.key_url<>excluded.key_url OR resolver_profiles.proxy<>excluded.proxy
+			OR resolver_profiles.headers_json<>excluded.headers_json OR resolver_profiles.timeout_ms<>excluded.timeout_ms
+			OR resolver_profiles.disabled<>excluded.disabled`,
+			r.ID, r.Name, r.SourceURL, r.KeyURL, r.Proxy, headersJSON, r.TimeoutMS, boolInt(r.Disabled), now); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	db.settingSnap.Store(nil)
+	return nil
+}
+
+func (db *DB) ListResolverProfileRows() ([]ResolverProfileRow, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	rows, err := db.sql.Query(`SELECT id, name, source_url, key_url, proxy, headers_json, timeout_ms, disabled, revision, updated_at
+		FROM resolver_profiles ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ResolverProfileRow
+	for rows.Next() {
+		var r config.ResolverProfile
+		var headers string
+		var disabled int
+		var rev, updated int64
+		if err := rows.Scan(&r.ID, &r.Name, &r.SourceURL, &r.KeyURL, &r.Proxy, &headers, &r.TimeoutMS, &disabled, &rev, &updated); err != nil {
+			return nil, err
+		}
+		r.Disabled = intBool(disabled)
+		r.Headers = decodeHeaders(headers)
+		r = config.NormalizeResolverProfile(r)
+		out = append(out, ResolverProfileRow{Profile: r, Revision: rev, UpdatedAt: updated})
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) ListResolverProfiles() ([]config.ResolverProfile, error) {
+	rows, err := db.ListResolverProfileRows()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]config.ResolverProfile, len(rows))
+	for i, r := range rows {
+		out[i] = r.Profile
+	}
+	return out, nil
+}
+
+func (db *DB) GetResolverProfileRow(id string) (ResolverProfileRow, bool, error) {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	var r config.ResolverProfile
+	var headers string
+	var disabled int
+	var rev, updated int64
+	err := db.sql.QueryRow(`SELECT id, name, source_url, key_url, proxy, headers_json, timeout_ms, disabled, revision, updated_at
+		FROM resolver_profiles WHERE id=?`, id).Scan(
+		&r.ID, &r.Name, &r.SourceURL, &r.KeyURL, &r.Proxy, &headers, &r.TimeoutMS, &disabled, &rev, &updated,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ResolverProfileRow{}, false, nil
+	}
+	if err != nil {
+		return ResolverProfileRow{}, false, err
+	}
+	r.Disabled = intBool(disabled)
+	r.Headers = decodeHeaders(headers)
+	r = config.NormalizeResolverProfile(r)
+	return ResolverProfileRow{Profile: r, Revision: rev, UpdatedAt: updated}, true, nil
+}
+
+func (db *DB) UpsertResolverProfile(p config.ResolverProfile, expectedRevision int64) (ResolverProfileRow, error) {
+	p = config.NormalizeResolverProfile(p)
+	if err := config.ValidateResolverProfile(p); err != nil {
+		return ResolverProfileRow{}, err
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	now := time.Now().Unix()
+	headersJSON := encodeHeaders(p.Headers)
+	if expectedRevision > 0 {
+		result, err := db.sql.Exec(`UPDATE resolver_profiles SET
+			name=?, source_url=?, key_url=?, proxy=?, headers_json=?, timeout_ms=?, disabled=?,
+			revision=revision+1, updated_at=? WHERE id=? AND revision=?`,
+			p.Name, p.SourceURL, p.KeyURL, p.Proxy, headersJSON, p.TimeoutMS, boolInt(p.Disabled), now, p.ID, expectedRevision)
+		if err != nil {
+			return ResolverProfileRow{}, err
+		}
+		if err := revisionResult(result); err != nil {
+			return ResolverProfileRow{}, err
+		}
+	} else {
+		_, err := db.sql.Exec(`INSERT INTO resolver_profiles(
+			id, name, source_url, key_url, proxy, headers_json, timeout_ms, disabled, updated_at
+		) VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET
+			name=excluded.name, source_url=excluded.source_url, key_url=excluded.key_url,
+			proxy=excluded.proxy, headers_json=excluded.headers_json, timeout_ms=excluded.timeout_ms,
+			disabled=excluded.disabled, revision=resolver_profiles.revision+1, updated_at=excluded.updated_at`,
+			p.ID, p.Name, p.SourceURL, p.KeyURL, p.Proxy, headersJSON, p.TimeoutMS, boolInt(p.Disabled), now)
+		if err != nil {
+			return ResolverProfileRow{}, err
+		}
+	}
+	var rev, updated int64
+	if err := db.sql.QueryRow(`SELECT revision, updated_at FROM resolver_profiles WHERE id=?`, p.ID).Scan(&rev, &updated); err != nil {
+		return ResolverProfileRow{}, err
+	}
+	return ResolverProfileRow{Profile: p, Revision: rev, UpdatedAt: updated}, nil
+}
+
+func (db *DB) DeleteResolverProfile(id string, expectedRevision int64) error {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	var used int
+	if err := db.sql.QueryRow(`SELECT COUNT(1) FROM channels WHERE resolver_id=?`, id).Scan(&used); err != nil {
+		return err
+	}
+	if used > 0 {
+		return fmt.Errorf("resolver %q is referenced by %d channel(s)", id, used)
+	}
+	var result sql.Result
+	var err error
+	if expectedRevision > 0 {
+		result, err = db.sql.Exec(`DELETE FROM resolver_profiles WHERE id=? AND revision=?`, id, expectedRevision)
+	} else {
+		result, err = db.sql.Exec(`DELETE FROM resolver_profiles WHERE id=?`, id)
+	}
+	if err != nil {
+		return err
+	}
+	return revisionResult(result)
+}
+
+func ValidateChannel(ch config.Channel, upstreams []config.Upstream, hasKeySource bool) error {
 	if err := config.ValidateChannelID(ch.ID); err != nil {
 		return fmt.Errorf("id: %w", err)
 	}
@@ -3089,7 +3302,7 @@ func ValidateChannel(ch config.Channel, upstreams []config.Upstream, hasGlobalKe
 	if ch.Ingress != "hls" && ch.Ingress != "dash" {
 		return fmt.Errorf("ingress must be hls or dash")
 	}
-	if ch.Ingress == "dash" && !ch.Disabled && !hasGlobalKeys {
+	if ch.Ingress == "dash" && !ch.Disabled && !hasKeySource {
 		return fmt.Errorf("dash requires global packager.keys_file")
 	}
 	if err := config.ValidateTrackSelection(ch.Selection); err != nil {

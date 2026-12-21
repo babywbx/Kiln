@@ -18,7 +18,7 @@ import (
 
 func TestOpenMigratesFromEveryIntermediateVersion(t *testing.T) {
 	t.Parallel()
-	assertOpenMigratesFromVersions(t, []int{1, 13})
+	assertOpenMigratesFromVersions(t, []int{1, 14})
 }
 
 func assertOpenMigratesFromVersions(t *testing.T, versions []int) {
@@ -244,8 +244,8 @@ INSERT INTO settings(key, value, revision, updated_at) VALUES
 	if err := db.sql.QueryRow(`SELECT MAX(version) FROM schema_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 14 {
-		t.Fatalf("schema version = %d, want 14", version)
+	if version != currentSchemaVersion {
+		t.Fatalf("schema version = %d, want %d", version, currentSchemaVersion)
 	}
 
 	channel, found, err := db.GetChannelRow("default-agent")

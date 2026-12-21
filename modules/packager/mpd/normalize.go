@@ -121,15 +121,40 @@ func normalizeRepresentation(xr xmlRepresation, as xmlAdaptationSet, parentTmpl 
 	rep.Type = deriveContentType(as.ContentType, rep.MimeType, rep.Codecs, rep.Height, rep.AudioSamplingRate)
 	for _, list := range [2][]xmlProtection{as.ContentProtection, xr.ContentProtection} {
 		for _, cp := range list {
-			if !strings.EqualFold(cp.SchemeIDURI, cencScheme) {
-				continue
+			schemeURI := strings.TrimSpace(cp.SchemeIDURI)
+			val := strings.TrimSpace(cp.Value)
+			kid := normalizeKID(cp.DefaultKID)
+			if strings.EqualFold(schemeURI, cencScheme) {
+				rep.Encrypted = true
+				if val != "" {
+					rep.Scheme = strings.ToLower(val)
+				}
+				if kid != "" {
+					rep.DefaultKID = kid
+				}
+			} else if kid != "" && rep.DefaultKID == "" {
+				rep.DefaultKID = kid
 			}
-			rep.Encrypted = true
-			if cp.Value != "" {
-				rep.Scheme = strings.ToLower(cp.Value)
+			addedPSSH := false
+			for _, pssh := range cp.PSSH {
+				pssh = strings.TrimSpace(pssh)
+				if pssh == "" {
+					continue
+				}
+				addedPSSH = true
+				rep.Protections = append(rep.Protections, ProtectionInfo{
+					SchemeIDURI: schemeURI,
+					Value:       val,
+					DefaultKID:  kid,
+					PSSH:        pssh,
+				})
 			}
-			if cp.DefaultKID != "" {
-				rep.DefaultKID = normalizeKID(cp.DefaultKID)
+			if !addedPSSH && (schemeURI != "" || kid != "") {
+				rep.Protections = append(rep.Protections, ProtectionInfo{
+					SchemeIDURI: schemeURI,
+					Value:       val,
+					DefaultKID:  kid,
+				})
 			}
 		}
 	}

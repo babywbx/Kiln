@@ -29,6 +29,47 @@ type UTCTiming struct {
 	Value  string
 }
 
+type ProtectionInfo struct {
+	SchemeIDURI string `json:"scheme_id_uri"`
+	Value       string `json:"value,omitempty"`
+	DefaultKID  string `json:"default_kid,omitempty"`
+	PSSH        string `json:"pssh,omitempty"`
+}
+
+func (p *Presentation) CollectProtections() ([]string, []ProtectionInfo) {
+	if p == nil {
+		return nil, nil
+	}
+	var kids []string
+	seenKID := make(map[string]struct{})
+	var prots []ProtectionInfo
+	seenProt := make(map[string]struct{})
+	addKID := func(raw string) {
+		k := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), "-", ""))
+		if k == "" {
+			return
+		}
+		if _, ok := seenKID[k]; !ok {
+			seenKID[k] = struct{}{}
+			kids = append(kids, k)
+		}
+	}
+	for _, period := range p.Periods {
+		for _, rep := range period.Representations {
+			addKID(rep.DefaultKID)
+			for _, cp := range rep.Protections {
+				addKID(cp.DefaultKID)
+				sig := strings.ToLower(cp.SchemeIDURI) + "\x1f" + cp.DefaultKID + "\x1f" + cp.PSSH
+				if _, ok := seenProt[sig]; !ok {
+					seenProt[sig] = struct{}{}
+					prots = append(prots, cp)
+				}
+			}
+		}
+	}
+	return kids, prots
+}
+
 type Period struct {
 	ID              string
 	Start           time.Duration
@@ -66,9 +107,10 @@ type Representation struct {
 	Essential         []string
 	UnsupportedReason string
 
-	DefaultKID string
-	Encrypted  bool
-	Scheme     string
+	DefaultKID  string
+	Encrypted   bool
+	Scheme      string
+	Protections []ProtectionInfo
 
 	Addressing Addressing
 }

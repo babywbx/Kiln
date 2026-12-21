@@ -17,19 +17,20 @@ import (
 )
 
 type File struct {
-	Server     Server         `json:"server" toml:"server"`
-	Auth       Auth           `json:"auth" toml:"auth"`
-	Security   Security       `json:"security" toml:"security"`
-	Upstreams  []Upstream     `json:"upstreams" toml:"upstreams"`
-	Channels   []Channel      `json:"channels" toml:"channels"`
-	Observe    Observe        `json:"observe" toml:"observe"`
-	Debug      Debug          `json:"debug" toml:"debug"`
-	FFmpeg     FFmpeg         `json:"ffmpeg" toml:"ffmpeg"`
-	Packager   Packager       `json:"packager" toml:"packager"`
-	Logging    Logging        `json:"logging" toml:"logging"`
-	Proxies    []ProxyProfile `json:"proxies" toml:"proxies"`
-	Egress     Egress         `json:"egress" toml:"egress"`
-	EPG        EPG            `json:"epg" toml:"epg"`
+	Server     Server            `json:"server" toml:"server"`
+	Auth       Auth              `json:"auth" toml:"auth"`
+	Security   Security          `json:"security" toml:"security"`
+	Upstreams  []Upstream        `json:"upstreams" toml:"upstreams"`
+	Channels   []Channel         `json:"channels" toml:"channels"`
+	Observe    Observe           `json:"observe" toml:"observe"`
+	Debug      Debug             `json:"debug" toml:"debug"`
+	FFmpeg     FFmpeg            `json:"ffmpeg" toml:"ffmpeg"`
+	Packager   Packager          `json:"packager" toml:"packager"`
+	Logging    Logging           `json:"logging" toml:"logging"`
+	Proxies    []ProxyProfile    `json:"proxies" toml:"proxies"`
+	Resolvers  []ResolverProfile `json:"resolvers,omitempty" toml:"resolvers,omitempty"`
+	Egress     Egress            `json:"egress" toml:"egress"`
+	EPG        EPG               `json:"epg" toml:"epg"`
 	globalKeys []KeyPair
 
 	upstreamIndex        map[string]int
@@ -48,6 +49,17 @@ type ProxyProfile struct {
 	Name     string `json:"name" toml:"name"`
 	URL      string `json:"url" toml:"url"`
 	Disabled bool   `json:"disabled" toml:"disabled"`
+}
+
+type ResolverProfile struct {
+	ID        string            `json:"id" toml:"id"`
+	Name      string            `json:"name,omitempty" toml:"name,omitempty"`
+	SourceURL string            `json:"source_url,omitempty" toml:"source_url,omitempty"`
+	KeyURL    string            `json:"key_url,omitempty" toml:"key_url,omitempty"`
+	Proxy     string            `json:"proxy,omitempty" toml:"proxy,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty" toml:"headers,omitempty"`
+	TimeoutMS int               `json:"timeout_ms,omitempty" toml:"timeout_ms,omitempty"`
+	Disabled  bool              `json:"disabled,omitempty" toml:"disabled,omitempty"`
 }
 
 type Egress struct {
@@ -185,6 +197,7 @@ type Channel struct {
 	PreferredAudioLanguages  []string          `json:"preferred_audio_languages,omitempty" toml:"preferred_audio_languages,omitempty"`
 	Selection                TrackSelection    `json:"selection,omitempty" toml:"selection,omitempty"`
 	Packager                 string            `json:"packager" toml:"packager"`
+	Resolver                 string            `json:"resolver,omitempty" toml:"resolver,omitempty"`
 	UpgradeInsecureRedirects bool              `json:"upgrade_insecure_redirects,omitempty" toml:"upgrade_insecure_redirects,omitempty"`
 }
 
@@ -274,6 +287,8 @@ type FFmpeg struct {
 type Packager struct {
 	Engine              string `json:"engine" toml:"engine"`
 	KeysFile            string `json:"keys_file" toml:"keys_file"`
+	KeyResolver         string `json:"key_resolver,omitempty" toml:"key_resolver,omitempty"`
+	AllowClearDASH      bool   `json:"allow_clear_dash,omitempty" toml:"allow_clear_dash,omitempty"`
 	PlaylistSize        int    `json:"playlist_size" toml:"playlist_size"`
 	LLHLS               bool   `json:"ll_hls" toml:"ll_hls"`
 	PartTargetMS        int    `json:"part_target_ms" toml:"part_target_ms"`
@@ -356,6 +371,37 @@ func (c File) GlobalKeys() []KeyPair {
 
 func (c File) HasGlobalKeys() bool {
 	return len(c.globalKeys) > 0
+}
+
+func (c File) ResolverByID(id string) (ResolverProfile, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ResolverProfile{}, false
+	}
+	for _, r := range c.Resolvers {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return ResolverProfile{}, false
+}
+
+func (c File) ChannelHasKeyResolver(ch Channel) bool {
+	if id := strings.TrimSpace(ch.Resolver); id != "" {
+		if r, ok := c.ResolverByID(id); ok && !r.Disabled && strings.TrimSpace(r.KeyURL) != "" {
+			return true
+		}
+	}
+	if id := strings.TrimSpace(c.Packager.KeyResolver); id != "" {
+		if r, ok := c.ResolverByID(id); ok && !r.Disabled && strings.TrimSpace(r.KeyURL) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c File) ChannelHasKeySource(ch Channel) bool {
+	return len(c.globalKeys) > 0 || c.Packager.AllowClearDASH || c.ChannelHasKeyResolver(ch)
 }
 
 func (c File) IdleTimeout(ch Channel) time.Duration {
@@ -650,8 +696,22 @@ func (c *File) applyDefaults() {
 			c.EPG.Sources[i].Proxy = "direct"
 		}
 	}
+	for i := range c.Resolvers {
+		c.Resolvers[i].ID = strings.TrimSpace(c.Resolvers[i].ID)
+		c.Resolvers[i].SourceURL = strings.TrimSpace(c.Resolvers[i].SourceURL)
+		c.Resolvers[i].KeyURL = strings.TrimSpace(c.Resolvers[i].KeyURL)
+		c.Resolvers[i].Proxy = strings.TrimSpace(c.Resolvers[i].Proxy)
+		if c.Resolvers[i].Proxy == "" {
+			c.Resolvers[i].Proxy = "direct"
+		}
+		if c.Resolvers[i].TimeoutMS <= 0 {
+			c.Resolvers[i].TimeoutMS = 5000
+		}
+	}
+	c.Packager.KeyResolver = strings.TrimSpace(c.Packager.KeyResolver)
 	for i := range c.Channels {
 		ch := &c.Channels[i]
+		ch.Resolver = strings.TrimSpace(ch.Resolver)
 		if ch.Ingress == "" {
 			ch.Ingress = "hls"
 		}
@@ -772,6 +832,50 @@ func (c File) validate() error {
 		}
 		up[u.ID] = u
 	}
+	proxyDisabled := map[string]bool{"direct": false}
+	for _, p := range c.Proxies {
+		if p.ID == "" || p.URL == "" {
+			return fmt.Errorf("proxies require id and url")
+		}
+		if _, err := url.ParseRequestURI(p.URL); err != nil {
+			u, e2 := url.Parse(p.URL)
+			if e2 != nil || u.Scheme == "" || u.Host == "" {
+				return fmt.Errorf("proxy %q url invalid: %v", p.ID, err)
+			}
+		}
+		proxyDisabled[p.ID] = p.Disabled
+	}
+	resolvers := map[string]ResolverProfile{}
+	for _, r := range c.Resolvers {
+		if err := ValidateResolverProfile(r); err != nil {
+			return err
+		}
+		if _, exists := resolvers[r.ID]; exists {
+			return fmt.Errorf("duplicate resolver id %q", r.ID)
+		}
+		if r.Proxy != "auto" {
+			disabled, ok := proxyDisabled[r.Proxy]
+			if !ok {
+				return fmt.Errorf("resolver %q references unknown proxy %q", r.ID, r.Proxy)
+			}
+			if !r.Disabled && disabled {
+				return fmt.Errorf("resolver %q references disabled proxy %q", r.ID, r.Proxy)
+			}
+		}
+		resolvers[r.ID] = r
+	}
+	if c.Packager.KeyResolver != "" {
+		r, ok := resolvers[c.Packager.KeyResolver]
+		if !ok {
+			return fmt.Errorf("packager.key_resolver references unknown resolver %q", c.Packager.KeyResolver)
+		}
+		if r.Disabled {
+			return fmt.Errorf("packager.key_resolver references disabled resolver %q", c.Packager.KeyResolver)
+		}
+		if r.KeyURL == "" {
+			return fmt.Errorf("packager.key_resolver %q has no key_url", c.Packager.KeyResolver)
+		}
+	}
 	seen := map[string]struct{}{}
 	for _, ch := range c.Channels {
 		if err := ValidateChannelID(ch.ID); err != nil {
@@ -793,12 +897,21 @@ func (c File) validate() error {
 				return fmt.Errorf("channel %q path is required", ch.ID)
 			}
 		}
+		if ch.Resolver != "" {
+			r, ok := resolvers[ch.Resolver]
+			if !ok {
+				return fmt.Errorf("channel %q references unknown resolver %q", ch.ID, ch.Resolver)
+			}
+			if !ch.Disabled && r.Disabled {
+				return fmt.Errorf("channel %q references disabled resolver %q", ch.ID, ch.Resolver)
+			}
+		}
 		switch ch.Ingress {
 		case "hls", "dash":
 		default:
 			return fmt.Errorf("channel %q ingress must be hls or dash", ch.ID)
 		}
-		if ch.Ingress == "dash" && !ch.Disabled && len(c.globalKeys) == 0 {
+		if ch.Ingress == "dash" && !ch.Disabled && !c.ChannelHasKeySource(ch) {
 			return fmt.Errorf("channel %q dash ingress requires global packager.keys_file", ch.ID)
 		}
 		if ch.Packager != "" && !ValidEngine(ch.Packager) {
@@ -810,19 +923,6 @@ func (c File) validate() error {
 		if err := ValidateEngineSelection(c.EngineFor(ch), ch.Selection); err != nil {
 			return fmt.Errorf("channel %q selection: %w", ch.ID, err)
 		}
-	}
-	proxyDisabled := map[string]bool{"direct": false}
-	for _, p := range c.Proxies {
-		if p.ID == "" || p.URL == "" {
-			return fmt.Errorf("proxies require id and url")
-		}
-		if _, err := url.ParseRequestURI(p.URL); err != nil {
-			u, e2 := url.Parse(p.URL)
-			if e2 != nil || u.Scheme == "" || u.Host == "" {
-				return fmt.Errorf("proxy %q url invalid: %v", p.ID, err)
-			}
-		}
-		proxyDisabled[p.ID] = p.Disabled
 	}
 	defaultDisabled, ok := proxyDisabled[c.Egress.Default]
 	if !ok {
@@ -958,6 +1058,55 @@ func ParseSourceURL(raw string) (*url.URL, error) {
 func ValidateSourceURL(raw string) error {
 	_, err := ParseSourceURL(raw)
 	return err
+}
+
+func NormalizeResolverProfile(r ResolverProfile) ResolverProfile {
+	r.ID = strings.TrimSpace(r.ID)
+	r.Name = strings.TrimSpace(r.Name)
+	r.SourceURL = strings.TrimSpace(r.SourceURL)
+	r.KeyURL = strings.TrimSpace(r.KeyURL)
+	r.Proxy = strings.TrimSpace(r.Proxy)
+	if r.Proxy == "" {
+		r.Proxy = "direct"
+	}
+	if r.TimeoutMS <= 0 {
+		r.TimeoutMS = 5000
+	}
+	return r
+}
+
+func ValidateResolverProfile(r ResolverProfile) error {
+	r = NormalizeResolverProfile(r)
+	if err := ValidateChannelID(r.ID); err != nil {
+		return fmt.Errorf("resolver id %q invalid: %w", r.ID, err)
+	}
+	if r.SourceURL == "" && r.KeyURL == "" {
+		return fmt.Errorf("resolver %q requires source_url or key_url", r.ID)
+	}
+	if r.SourceURL != "" {
+		if err := ValidateSourceURL(r.SourceURL); err != nil {
+			return fmt.Errorf("resolver %q source_url: %w", r.ID, err)
+		}
+	}
+	if r.KeyURL != "" {
+		if err := ValidateSourceURL(r.KeyURL); err != nil {
+			return fmt.Errorf("resolver %q key_url: %w", r.ID, err)
+		}
+	}
+	if r.TimeoutMS < 100 || r.TimeoutMS > 60000 {
+		return fmt.Errorf("resolver %q timeout_ms must be between 100 and 60000", r.ID)
+	}
+	for k, v := range r.Headers {
+		if strings.TrimSpace(k) == "" {
+			return fmt.Errorf("resolver %q header name is empty", r.ID)
+		}
+		for _, ch := range k + v {
+			if ch == '\r' || ch == '\n' {
+				return fmt.Errorf("resolver %q header contains CR/LF", r.ID)
+			}
+		}
+	}
+	return nil
 }
 
 func ValidateTrackSelection(selection TrackSelection) error {
