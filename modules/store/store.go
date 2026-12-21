@@ -3303,7 +3303,7 @@ func ValidateChannel(ch config.Channel, upstreams []config.Upstream, hasKeySourc
 		return fmt.Errorf("ingress must be hls or dash")
 	}
 	if ch.Ingress == "dash" && !ch.Disabled && !hasKeySource {
-		return fmt.Errorf("dash requires global packager.keys_file")
+		return fmt.Errorf("dash requires packager.keys_file, a key resolver, or packager.allow_clear_dash")
 	}
 	if err := config.ValidateTrackSelection(ch.Selection); err != nil {
 		return fmt.Errorf("selection: %w", err)

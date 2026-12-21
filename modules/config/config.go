@@ -912,7 +912,7 @@ func (c File) validate() error {
 			return fmt.Errorf("channel %q ingress must be hls or dash", ch.ID)
 		}
 		if ch.Ingress == "dash" && !ch.Disabled && !c.ChannelHasKeySource(ch) {
-			return fmt.Errorf("channel %q dash ingress requires global packager.keys_file", ch.ID)
+			return fmt.Errorf("channel %q dash ingress requires packager.keys_file, a key resolver, or packager.allow_clear_dash", ch.ID)
 		}
 		if ch.Packager != "" && !ValidEngine(ch.Packager) {
 			return fmt.Errorf("channel %q packager must be auto, native or ffmpeg", ch.ID)
@@ -1079,6 +1079,9 @@ func ValidateResolverProfile(r ResolverProfile) error {
 	r = NormalizeResolverProfile(r)
 	if err := ValidateChannelID(r.ID); err != nil {
 		return fmt.Errorf("resolver id %q invalid: %w", r.ID, err)
+	}
+	if strings.EqualFold(r.ID, "default") || strings.EqualFold(r.ID, "test") {
+		return fmt.Errorf("resolver id %q is reserved", r.ID)
 	}
 	if r.SourceURL == "" && r.KeyURL == "" {
 		return fmt.Errorf("resolver %q requires source_url or key_url", r.ID)

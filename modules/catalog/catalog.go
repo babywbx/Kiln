@@ -267,9 +267,7 @@ func (s *Service) lookupResolver(id string) (config.ResolverProfile, bool, error
 		if err != nil {
 			return config.ResolverProfile{}, false, err
 		}
-		if ok {
-			return row.Profile, true, nil
-		}
+		return row.Profile, ok, nil
 	}
 	r, ok := s.cfg.ResolverByID(id)
 	return r, ok, nil
@@ -277,7 +275,7 @@ func (s *Service) lookupResolver(id string) (config.ResolverProfile, bool, error
 
 func (s *Service) defaultKeyResolverID() string {
 	if s.db != nil {
-		if val, ok, err := s.db.GetSetting("default_key_resolver"); err == nil && ok && strings.TrimSpace(val) != "" {
+		if val, ok, err := s.db.GetSetting("default_key_resolver"); err == nil && ok {
 			return strings.TrimSpace(val)
 		}
 	}
