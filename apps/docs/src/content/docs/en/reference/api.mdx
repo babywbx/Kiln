@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-The full Kiln binary registers 69 routes in four credential classes: public endpoints, session-or-token endpoints, session-only endpoints, and playback endpoints. The list below also includes admin console routes that are not expanded in the README.
+The full Kiln binary registers 75 routes in four credential classes: public endpoints, session-or-token endpoints, session-only endpoints, and playback endpoints. The list below also includes admin console routes that are not expanded in the README.
 
 <Aside type="note" title="Which build">
 This page covers the full build (`kiln`). The Lite variant (`kiln-lite`) exposes 7 of these routes; see the Lite variant section at the end.
@@ -48,7 +48,7 @@ The plaintext is returned exactly once, at creation and on rotation. The server 
 | `delete` | Deletes and revocations |
 | `refresh` | Probes, warmups, previews, refreshes, connection tests, session teardown |
 
-An API token can only reach **registered** routes. The registry holds 43 entries, which are exactly the rows marked with a permission in the "Session or API token endpoints" and "Admin endpoints" sections below. Anything else is denied, with one of these reasons:
+An API token can only reach **registered** routes. The registry holds 49 entries, which are exactly the rows marked with a permission in the "Session or API token endpoints" and "Admin endpoints" sections below. Anything else is denied, with one of these reasons:
 
 | Reason | Status | Meaning |
 | --- | --- | --- |
@@ -111,6 +111,7 @@ Resources that need concurrency safety use a revision number plus the `If-Match`
 | `PUT /v1/admin/settings` and `PUT /v1/admin/egress` | Required; missing means 409 |
 | `PUT` and `DELETE` on `/v1/admin/egress/proxies/{id}` and `/v1/admin/egress/rules/{id}` | Required; missing means 409 |
 | `PUT` and `DELETE /v1/admin/epg/sources/{id}` | Required; missing returns 428 (except deleting a preset source) |
+| `PUT` and `DELETE /v1/admin/resolvers/{id}` | Required; missing returns 428 |
 | Update, rotate, revoke, and delete on `/v1/admin/api-tokens/{id}` | Required; missing means 409 |
 | `POST`, `PUT`, and `DELETE` on the `/v1/admin/channels` family | Optional; validated when supplied |
 | Revoke and delete on `/v1/admin/access-tokens/{id}` | Optional; validated when supplied |
@@ -225,7 +226,7 @@ A non-admin session with a channel scope sees only the channels it declares.
 
 ### `GET /v1/status`
 
-Returns `uptime_sec`, `bytes_in`, `bytes_out`, `requests`, `errors`, `goroutines`, `session_count`, and a `sessions` array. Each session carries `channel_id`, `mode`, `engine`, `pack_mode`, `fallback_reason`, `started_at`, `last_touch`, `state`, `errors`, `last_error`, and an optional `packager` counter block.
+Returns `uptime_sec`, `bytes_in`, `bytes_out`, `requests`, `errors`, `goroutines`, `session_count`, and a `sessions` array. Each session carries `channel_id`, `mode`, `engine`, `pack_mode`, `fallback_reason`, `started_at`, `last_touch`, `state`, `errors`, `last_error`, optional structured failure fields (`failure_stage`, `failure_category`, `upstream_status`), and an optional `packager` counter block including per-stage startup timings (`source_resolve_ms`, `manifest_fetch_ms`, `clock_sync_ms`, `key_resolve_ms`, `init_parse_ms`, `first_segment_ms`, `first_playable_ms`).
 
 A non-admin session with a channel scope sees `sessions` and `session_count` filtered to that scope.
 
@@ -433,9 +434,9 @@ Sensitive request headers are blanked in the response: `authorization`, `proxy-a
 | `POST` | `/v1/admin/channels/{id}/preview` | `refresh` | Mint a preview playback URL |
 | `DELETE` | `/v1/admin/sessions/{id}` | `refresh` | Tear down a channel session |
 
-Probing a non-DASH channel returns `{"ok": true, "status": 200, "content_type": "...", "final_url": "...", "dur_ms": 42}`, and `source-probes` adds `proxy_id`. Returned URLs are stripped of credentials, query strings, and fragments.
+Probing a non-DASH channel first runs Stage 1 dynamic source resolution when a `resolver` is bound, then returns `{"ok": true, "status": 200, "content_type": "...", "final_url": "...", "dur_ms": 42}`, and `source-probes` adds `proxy_id`. Returned URLs are stripped of credentials, query strings, and fragments.
 
-Probing a DASH channel returns `{"ok": true, "dur_ms": 1200, "inspection": {...}}`, where `inspection` reports whether the native engine can handle the manifest, the suggested engine, and the compatibility reason. Without global media keys configured, it returns 400.
+Probing a DASH channel runs Stage 1 dynamic source resolution, manifest inspection, and Stage 2 dynamic key resolution for any KID missing from static keys, returning `{"ok": true, "dur_ms": 1200, "inspection": {...}}`, where `inspection` reports whether the native engine can handle the manifest, the suggested engine, and the compatibility reason. Without a static key file, a key-capable resolver, or `packager.allow_clear_dash`, it returns 400.
 
 `source-probes` takes the same body as a channel write, plus an optional `egress` block selecting the route to test with. Use it to validate connectivity before saving.
 
@@ -479,6 +480,19 @@ The source write body is `{"id": "...", "name": "...", "url": "...", "timezone":
 | `GET` | `/v1/admin/upstreams` | `read` | List upstreams defined in the config file |
 
 Returns `{"upstreams": [{"id": "main", "base_url": "https://example.com/live"}]}`.
+
+### Dynamic resolvers
+
+| Method | Path | Permission | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/v1/admin/resolvers` | `read` | List all dynamic resolver profiles and the default global key resolver |
+| `POST` | `/v1/admin/resolvers` | `write` | Create a dynamic resolver profile |
+| `PUT` | `/v1/admin/resolvers/default` | `write` | Set or clear the default global key resolver |
+| `PUT` | `/v1/admin/resolvers/{id}` | `write` | Update a dynamic resolver profile (`If-Match` required) |
+| `DELETE` | `/v1/admin/resolvers/{id}` | `delete` | Delete an unreferenced dynamic resolver profile (`If-Match` required) |
+| `POST` | `/v1/admin/resolvers/test` | `refresh` | Live-test Stage 1 source resolution and Stage 2 key resolution |
+
+`GET /v1/admin/resolvers` returns `{"resolvers": [...], "default_key_resolver": "", "source": "sqlite"}`. Sensitive resolver headers are blanked in responses and preserved automatically when left blank during updates or live tests. Each resolver profile requires at least one of `source_url` (Stage 1 ephemeral URL and session header resolution) or `key_url` (Stage 2 on-demand `kid:key` resolution by KID and PSSH summary), along with optional `proxy` (`auto`, `direct`, or a proxy profile ID) and `timeout_ms` (100 to 60000 ms).
 
 ### Playback keys
 
@@ -540,7 +554,7 @@ The write body is `{"public_base_url": "https://kiln.example.com", "access_log_r
 
 The import body is `{"content": "#EXTM3U...", "apply": false, "revisions": {}}`. With `apply` false the request only parses and previews; with `apply` true it writes, and `revisions` must carry the channel revisions observed during the preview. The response is `{"preview": true, "count": 30, "created": 12, "updated": 3, "skipped": 15, "entries": [...]}`. If any channel changed since the preview, the request returns 409.
 
-The export returns 201 with `Content-Type: application/vnd.apple.mpegurl` and `Content-Disposition: attachment; filename="kiln-playlist.m3u"`. It mints a playback key named `M3U export` and embeds that in the URLs, so neither the session token nor an admin token ever leaks into the file.
+The export accepts an optional JSON body `{"channel_ids": ["demo-hls"], "group": "News"}`. With an empty body it exports every enabled channel and mints an unscoped playback key; when `channel_ids` or `group` is supplied it exports only the matching enabled channels (returning 400 when nothing matches) and scopes the minted playback key 1:1 to those exact channel IDs so unexported channels return 403. The response status is 201 with `Content-Type: application/vnd.apple.mpegurl` and `Content-Disposition: attachment; filename="kiln-playlist.m3u"`, and neither the session token nor an admin token ever leaks into the file.
 
 ### Network egress
 

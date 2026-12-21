@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-完整版 Kiln 共注册 69 条路由，可按凭据分为四类：公开端点、会话或 API Token 端点、仅限会话的端点，以及播放端点。以下清单也包含 README 未展开的管理控制台接口。
+完整版 Kiln 共注册 75 条路由，可按凭据分为四类：公开端点、会话或 API Token 端点、仅限会话的端点，以及播放端点。以下清单也包含 README 未展开的管理控制台接口。
 
 <Aside type="note" title="版本">
 本页描述完整版（`kiln`）提供的全部路由。Lite 变体（`kiln-lite`）只提供其中 7 条，详见本页末尾的「Lite 变体」一节。
@@ -48,7 +48,7 @@ sidebar:
 | `delete` | 删除与撤销 |
 | `refresh` | 探测、预热、预览、刷新、连接测试、结束会话 |
 
-API Token 只能访问**已登记**的路由。登记表共 43 条，就是本页「会话或 API Token 端点」和「管理端点」两节中标注了权限的全部条目。未登记的路由一律拒绝，拒绝原因分为：
+API Token 只能访问**已登记**的路由。登记表共 49 条，就是本页「会话或 API Token 端点」和「管理端点」两节中标注了权限的全部条目。未登记的路由一律拒绝，拒绝原因分为：
 
 | 原因 | 状态码 | 含义 |
 | --- | --- | --- |
@@ -111,6 +111,7 @@ API Token 只能访问**已登记**的路由。登记表共 43 条，就是本�
 | `PUT /v1/admin/settings`、`PUT /v1/admin/egress` | 必填，缺失即 409 |
 | `/v1/admin/egress/proxies/{id}` 与 `/v1/admin/egress/rules/{id}` 的 `PUT`、`DELETE` | 必填，缺失即 409 |
 | `PUT`、`DELETE /v1/admin/epg/sources/{id}` | 必填，缺失返回 428（预设源的删除除外） |
+| `PUT`、`DELETE /v1/admin/resolvers/{id}` | 必填，缺失返回 428 |
 | `/v1/admin/api-tokens/{id}` 的更新、轮换、撤销、删除 | 必填，缺失即 409 |
 | `POST`、`PUT`、`DELETE /v1/admin/channels` 系列 | 可选，提供则校验 |
 | `/v1/admin/access-tokens/{id}` 的撤销与删除 | 可选，提供则校验 |
@@ -225,7 +226,7 @@ API Token 只能访问**已登记**的路由。登记表共 43 条，就是本�
 
 ### `GET /v1/status`
 
-返回 `uptime_sec`、`bytes_in`、`bytes_out`、`requests`、`errors`、`goroutines`、`session_count` 与 `sessions` 数组。每个会话含 `channel_id`、`mode`、`engine`、`pack_mode`、`fallback_reason`、`started_at`、`last_touch`、`state`、`errors`、`last_error`，以及可选的 `packager` 计数块。
+返回 `uptime_sec`、`bytes_in`、`bytes_out`、`requests`、`errors`、`goroutines`、`session_count` 与 `sessions` 数组。每个会话含 `channel_id`、`mode`、`engine`、`pack_mode`、`fallback_reason`、`started_at`、`last_touch`、`state`、`errors`、`last_error`，可选的结构化故障字段（`failure_stage`、`failure_category`、`upstream_status`），以及含启动分阶段耗时（`source_resolve_ms`、`manifest_fetch_ms`、`clock_sync_ms`、`key_resolve_ms`、`init_parse_ms`、`first_segment_ms`、`first_playable_ms`）的 `packager` 计数块。
 
 非管理员会话且带频道范围限制时，`sessions` 与 `session_count` 按范围过滤。
 
@@ -433,9 +434,9 @@ API Token 只能访问**已登记**的路由。登记表共 43 条，就是本�
 | `POST` | `/v1/admin/channels/{id}/preview` | `refresh` | 签发预览播放地址 |
 | `DELETE` | `/v1/admin/sessions/{id}` | `refresh` | 结束频道会话 |
 
-非 DASH 频道的探测返回 `{"ok": true, "status": 200, "content_type": "...", "final_url": "...", "dur_ms": 42}`，`source-probes` 额外返回 `proxy_id`。返回的 URL 会去掉用户名、口令与查询串。
+非 DASH 频道的探测会先执行频道绑定的第一阶段动态源解析（若有），返回 `{"ok": true, "status": 200, "content_type": "...", "final_url": "...", "dur_ms": 42}`，`source-probes` 额外返回 `proxy_id`。返回的 URL 会去掉用户名、口令与查询串。
 
-DASH 频道的探测返回 `{"ok": true, "dur_ms": 1200, "inspection": {...}}`，`inspection` 是清单检查结果，包含原生引擎是否支持、建议引擎与兼容性原因。未配置全局媒体密钥时返回 400。
+DASH 频道的探测会依次执行第一阶段动态源解析、清单检查与第二阶段动态密钥解析（针对静态密钥未覆盖的 KID），返回 `{"ok": true, "dur_ms": 1200, "inspection": {...}}`，`inspection` 是清单检查结果，包含原生引擎是否支持、建议引擎与兼容性原因。未配置静态密钥文件、动态密钥解析器且未开启 `packager.allow_clear_dash` 时返回 400。
 
 `source-probes` 的请求体与频道写入相同，可带 `egress` 指定本次探测走的线路，用于保存前验证连通性。
 
@@ -479,6 +480,19 @@ DASH 频道的探测返回 `{"ok": true, "dur_ms": 1200, "inspection": {...}}`�
 | `GET` | `/v1/admin/upstreams` | `read` | 列出配置文件中定义的上游 |
 
 返回 `{"upstreams": [{"id": "main", "base_url": "https://example.com/live"}]}`。
+
+### 动态解析器
+
+| 方法 | 路径 | 权限 | 说明 |
+| --- | --- | --- | --- |
+| `GET` | `/v1/admin/resolvers` | `read` | 列出全部动态解析器与全局默认密钥解析器 |
+| `POST` | `/v1/admin/resolvers` | `write` | 新建动态解析器 |
+| `PUT` | `/v1/admin/resolvers/default` | `write` | 设置或清除全局默认密钥解析器 |
+| `PUT` | `/v1/admin/resolvers/{id}` | `write` | 更新动态解析器（需 `If-Match`） |
+| `DELETE` | `/v1/admin/resolvers/{id}` | `delete` | 删除未被频道或全局默认密钥引用的解析器（需 `If-Match`） |
+| `POST` | `/v1/admin/resolvers/test` | `refresh` | 在线测试第一阶段源解析与第二阶段密钥解析 |
+
+`GET /v1/admin/resolvers` 返回 `{"resolvers": [...], "default_key_resolver": "", "source": "sqlite"}`。解析器的敏感请求头在响应中置空，更新或在线测试时留空即自动回填已存凭据。每个解析器至少需要提供 `source_url`（第一阶段动态源地址与临时请求头解析）或 `key_url`（第二阶段按 KID 与 PSSH 摘要解析 `kid:key`）之一，并支持配置 `proxy`（`auto`、`direct` 或指定代理线路）与 `timeout_ms`（100 至 60000 毫秒）。
 
 ### 播放密钥
 
@@ -540,7 +554,7 @@ DASH 频道的探测返回 `{"ok": true, "dur_ms": 1200, "inspection": {...}}`�
 
 导入的请求体为 `{"content": "#EXTM3U...", "apply": false, "revisions": {}}`。`apply` 为 `false` 时只做解析预览，为 `true` 时写入，此时需要在 `revisions` 中带上预览阶段拿到的频道修订号。返回 `{"preview": true, "count": 30, "created": 12, "updated": 3, "skipped": 15, "entries": [...]}`。任一频道在预览之后被改动过则返回 409。
 
-导出返回 201，`Content-Type` 为 `application/vnd.apple.mpegurl`，`Content-Disposition` 为 `attachment; filename="kiln-playlist.m3u"`。导出会自动创建一枚名为 `M3U export` 的播放密钥并写进播放地址，不会泄露会话令牌或管理员 Token。
+导出接受可选 JSON 请求体 `{"channel_ids": ["demo-hls"], "group": "News"}`。请求体为空对象时导出全部已启用频道并签发不限频道范围的播放密钥；提供 `channel_ids` 或 `group` 时仅导出匹配的已启用频道（无匹配频道时返回 400），且自动签发的播放密钥范围与导出条目严格一一对应，未导出的频道访问该密钥将收到 403。响应状态码为 201，`Content-Type` 为 `application/vnd.apple.mpegurl`，`Content-Disposition` 为 `attachment; filename="kiln-playlist.m3u"`，绝不泄露会话令牌或管理员 Token。
 
 ### 出站网络
 

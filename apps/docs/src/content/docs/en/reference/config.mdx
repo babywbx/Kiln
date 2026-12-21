@@ -53,7 +53,7 @@ Resource adaptation runs after validation. Based on detected memory and CPU ceil
 
 ### What lives in the config file and what lives in the database
 
-`[[channels]]` seeds the SQLite database under `server.data_dir` only while the channel table is empty. After that the admin surface owns them, and editing the config file no longer overwrites them. `[[proxies]]` and `[[egress.rules]]` are instead **synchronized from the config file by ID on every start**: the file wins for matching IDs, while console-only IDs are left in place. When the file carries no credentials and the stored proxy still has the same scheme and host, its credentials are kept. `egress.default`, `egress.playlist_policy`, and `egress.docker_proxy_host` are synchronized on every start as well. Because config loading fills in `direct`, `rewrite`, and `host.docker.internal`, omitting those keys still overwrites the database with their defaults. `server.public_base_url` still uses insert-if-absent semantics and only applies on first run. `[[upstreams]]`, `[auth]`, and the remaining global keys are always taken from the file, though the username and password of an entry in `[[auth.users]]` can be changed from the admin surface and stored as a database override.
+`[[channels]]` seeds the SQLite database under `server.data_dir` only while the channel table is empty. After that the admin surface owns them, and editing the config file no longer overwrites them. `[[proxies]]`, `[[egress.rules]]`, and `[[resolvers]]` are instead **synchronized from the config file by ID on every start**: the file wins for matching IDs, while console-only IDs are left in place. When the file carries no credentials and the stored proxy still has the same scheme and host, its credentials are kept. `egress.default`, `egress.playlist_policy`, and `egress.docker_proxy_host` are synchronized on every start as well. Because config loading fills in `direct`, `rewrite`, and `host.docker.internal`, omitting those keys still overwrites the database with their defaults. A non-empty `packager.key_resolver` also updates the stored default global key resolver. `server.public_base_url` still uses insert-if-absent semantics and only applies on first run. `[[upstreams]]`, `[auth]`, and the remaining global keys are always taken from the file, though the username and password of an entry in `[[auth.users]]` can be changed from the admin surface and stored as a database override.
 
 ## `[server]`
 
@@ -140,7 +140,9 @@ Outbound requests also pass a fixed guard: link-local, unspecified, multicast, a
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `engine` | string | `"auto"` | Default packaging engine; one of `auto`, `native`, `ffmpeg`. Anything else fails validation. `auto` prefers native and falls back to ffmpeg for unsupported sources, `native` never falls back, `ffmpeg` always remuxes. When left empty, the value comes from `KILN_DEFAULT_PACKAGER_ENGINE`. |
-| `keys_file` | string | `""` | Path to the global `kid:key` catalog. Relative paths resolve against the config file's directory. |
+| `keys_file` | string | `""` | Path to the global `kid:key` catalog. Relative paths resolve against the config file's directory, and edits on disk hot-reload automatically by file modification time. |
+| `key_resolver` | string | `""` | Default global key resolver ID, referencing an enabled `[[resolvers]]` entry with `key_url` set. |
+| `allow_clear_dash` | bool | `false` | Allows enabled unencrypted DASH channels without configuring `keys_file` or a dynamic key resolver. |
 | `playlist_size` | int | `8` | Segments retained in the output playlist. Non-positive values fall back to the default. |
 | `ll_hls` | bool | `false` | Enables CMAF parts, delta playlists, and blocking reload. The example config turns it on, but the underlying default is off. |
 | `part_target_ms` | int | `500` | LL-HLS part target in milliseconds. Must be between `100` and `5000`, otherwise validation fails. |
@@ -172,7 +174,7 @@ This value is what decides peak memory. A single 4K segment is tens of megabytes
 - A repeated `kid` is ignored when the key matches and rejected when it does not.
 - The file must yield at least one pair.
 
-Both `kid` and `key` are normalized by removing dashes and lowercasing. Keys never appear in the admin API, and edits require a restart. Any DASH channel that is not disabled requires a non-empty global catalog, or validation fails. See [Media engine](/en/guide/media-engine/) for engine selection and media handling.
+Both `kid` and `key` are normalized by removing dashes and lowercasing. Keys never appear in the admin API. At runtime, whenever the `keys_file` modification timestamp changes on disk, Kiln atomically reloads the updated static key catalog without a restart, keeping the previous valid snapshot if a reload encounters a malformed edit. Any enabled DASH channel requires at least one of `keys_file`, a key-capable channel or global `key_resolver`, or `allow_clear_dash = true`, otherwise validation fails. See [Media engine](/en/guide/media-engine/) for engine selection and media handling.
 
 ## `[ffmpeg]`
 
@@ -275,6 +277,21 @@ See [Outbound proxying](/en/guide/proxy/) for route selection, rewriting policie
 | `upgrade_insecure_redirects` | bool | `false` | Compatibility for HTTPS-only origins that emit an `http` redirect target. When enabled, only redirects to public hosts on default ports are upgraded to `https`; allowlisted private hosts and non-default ports are unchanged. |
 | `headers` | table | `{}` | Fixed headers added to requests toward this upstream. |
 
+## `[[resolvers]]`
+
+Named two-stage dynamic resolver profiles referenced by `channel.resolver` or `packager.key_resolver`. Kiln calls these HTTP `POST` endpoints in-process using SSRF-guarded, proxy-pinned transports to resolve ephemeral stream URLs, session headers, or CENC decryption keys across Lite, Core, and Full builds.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | string | Required | Resolver identifier starting with a letter or digit and containing only letters, digits, dots, underscores, or hyphens. |
+| `name` | string | `""` | Display name. |
+| `source_url` | string | Conditional | Stage 1 source resolver endpoint (`http` or `https` absolute URL). At least one of `source_url` or `key_url` is required. |
+| `key_url` | string | Conditional | Stage 2 key resolver endpoint (`http` or `https` absolute URL). At least one of `source_url` or `key_url` is required. |
+| `proxy` | string | `"auto"` | Outbound route: `auto`, `direct`, or a defined `[[proxies]].id`. |
+| `headers` | table | `{}` | Authentication headers sent to the resolver endpoint (stripped automatically across cross-origin redirects). |
+| `timeout_ms` | int | `5000` | Per-request timeout in milliseconds (`100` to `60000`). |
+| `disabled` | bool | `false` | Marks the resolver inactive. Enabled channels and `packager.key_resolver` cannot reference a disabled resolver. |
+
 ## `[[channels]]`
 
 | Key | Type | Default | Description |
@@ -302,6 +319,7 @@ See [Outbound proxying](/en/guide/proxy/) for route selection, rewriting policie
 | `prefer_height` | int | `0` | Preferred video height; `0` inherits `ffmpeg.prefer_height`. |
 | `preferred_audio_languages` | array of string | `[]` | Audio language preference, applied in order. A non-empty `selection.audio.preferred_languages` takes precedence. |
 | `packager` | string | `""` | Packaging engine for this channel; empty inherits `packager.engine`. When set it must be `auto`, `native`, or `ffmpeg`. |
+| `resolver` | string | `""` | Optional `[[resolvers]].id` bound to this channel for dynamic source or key resolution. |
 | `selection` | table | `{}` | Fine-grained track selection, see below. |
 
 ### `[channels.selection]`

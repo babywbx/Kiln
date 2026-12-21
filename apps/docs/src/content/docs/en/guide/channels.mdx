@@ -27,7 +27,8 @@ There are two ways to point at a source, and you pick exactly one:
 `ingress` decides how the source is handled. It is `hls` or `dash`, and defaults to `hls` when empty:
 
 - `hls`: same-origin segment proxying. The playlist is rewritten before it reaches the player and segments are fetched on demand.
-- `dash`: decrypted locally against the global `kid:key` catalog and repackaged to HLS. An enabled DASH channel requires `[packager].keys_file` to be configured, otherwise saving fails.
+- `dash`: decrypted locally against static `kid:key` entries or a dynamic key resolver and repackaged to HLS. An enabled DASH channel requires `[packager].keys_file`, a key-capable `resolver` (or `[packager].key_resolver`), or `[packager].allow_clear_dash = true`, otherwise saving fails.
+- `resolver`: optional dynamic resolver profile ID (from `[[resolvers]]` or System Settings in the console) used to resolve ephemeral URLs, session headers, and decryption keys at startup, on upstream `401` / `403` expiry, or on KID rotation.
 
 ### Run policy
 
@@ -122,6 +123,7 @@ The two are not the same store, so keep these boundaries in mind:
 - **Upstreams**: `[[upstreams]]` is always read from the configuration file, and the console cannot add or edit them. Saving a channel validates that the referenced `upstream` exists in the config, and rejects it otherwise.
 - **Public base URL**: `server.public_base_url` is seeded into the settings table on first start, after which the settings table wins and the console can change it.
 - **Outbound routes**: `[[proxies]]` and `[[egress.rules]]` are synchronized from the config file by ID on every start; console-only IDs remain. The three `egress.*` scalar settings are synchronized as well, and omitted keys still write the defaults `direct`, `rewrite`, and `host.docker.internal`.
+- **Dynamic resolvers**: `[[resolvers]]` entries are synchronized from the config file by ID on every start, while console-created resolvers and the default global key resolver persist in SQLite.
 - **EPG sources**: seeded on first start only, database-authoritative afterwards.
 
 The `lite` variant creates no database. Its channels come entirely from the configuration file, read-only, with the admin API unavailable.
@@ -152,7 +154,7 @@ Parsing and generation rules:
 
 ### Export
 
-`POST /v1/admin/exports/m3u` returns an M3U you can hand straight to a player. It automatically creates an unscoped playback key and builds every address under the `/p/{token}/play/` prefix, so an admin credential is never embedded. When the export is no longer needed, revoke that key under Playback Access Control in the console to invalidate the whole file at once.
+`POST /v1/admin/exports/m3u` returns an M3U you can hand straight to a player, supporting all enabled channels, a single `group`, or an explicit list of `channel_ids`. It automatically mints a playback key whose scope matches the exported channels 1:1 (unscoped when exporting all enabled channels, or restricted to the exact exported channel IDs for group and selective exports) and builds every address under `/p/{token}/play/`, so an admin credential is never embedded. When the export is no longer needed, revoke that key under Playback Access Control in the console to invalidate the whole file at once.
 
 ## Self-checks: warmup, probe, and preview
 
@@ -160,7 +162,7 @@ These three are easy to confuse but do entirely different things. All of them re
 
 <Steps>
   <Step title="probe: test the source, create nothing">
-    `POST /v1/admin/channels/{id}/probe` runs a single upstream check without creating a session or producing any media. For an HLS channel it fetches the source address, reads a small opening chunk, and returns the status code, content type, final address, and elapsed time. For a DASH channel it parses the manifest, plans tracks once against `prefer_height` and `selection`, and verifies that the global keys are in place. The channel editor can also probe an unsaved draft through `POST /v1/admin/source-probes`. Use it to confirm the address, headers, and route actually work.
+    `POST /v1/admin/channels/{id}/probe` runs a single upstream check without creating a session or producing any media. When a dynamic resolver is bound, probing runs Stage 1 source resolution first. For an HLS channel it fetches the source address, reads a small opening chunk, and returns the status code, content type, final address, and elapsed time. For a DASH channel it parses the manifest, plans tracks once against `prefer_height` and `selection`, and verifies KID coverage across static keys and Stage 2 dynamic key resolution. The channel editor can also probe an unsaved draft through `POST /v1/admin/source-probes`. Use it to confirm the address, resolver, headers, and route actually work.
   </Step>
   <Step title="warmup: bring the session up early">
     `POST /v1/admin/channels/{id}/warmup` starts a session in the background, or simply refreshes the activity timestamp if the channel is already running. It returns 202 immediately without waiting for the first playlist, so success means the startup path has begun, not that media is flowing. Its purpose is removing cold-start latency on on-demand channels.

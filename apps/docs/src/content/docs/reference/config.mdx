@@ -53,7 +53,7 @@ kiln -config /etc/kiln/kiln.toml
 
 ### 配置与数据库的分工
 
-`[[channels]]` 只在频道表为空时作为首次启动的种子写入 `server.data_dir` 下的 SQLite，之后管理端的改动以数据库为准，再改配置文件不会覆盖它们。`[[proxies]]` 与 `[[egress.rules]]` 则**每次启动都会按 ID 从配置文件同步进数据库**：同 ID 的配置文件内容优先，只在控制台创建、配置文件里没有同 ID 的线路与规则不会被删除。配置文件没有携带凭据，且库中同一代理的 scheme 与 host 都没有改变时，已有凭据会被保留。`egress.default`、`egress.playlist_policy` 与 `egress.docker_proxy_host` 同样每次同步；由于配置加载会填入 `direct`、`rewrite` 与 `host.docker.internal`，即使文件省略字段也会用默认值覆盖数据库。`server.public_base_url` 仍以「不存在才写入」的方式落库，只在首次生效。`[[upstreams]]`、`[auth]` 与其余全局键始终以配置文件为准，其中 `[[auth.users]]` 的用户名与密码可以被管理端改写并存入数据库覆盖表。
+`[[channels]]` 只在频道表为空时作为首次启动的种子写入 `server.data_dir` 下的 SQLite，之后管理端的改动以数据库为准，再改配置文件不会覆盖它们。`[[proxies]]`、`[[egress.rules]]` 与 `[[resolvers]]` 则**每次启动都会按 ID 从配置文件同步进数据库**：同 ID 的配置文件内容优先，只在控制台创建、配置文件里没有同 ID 的条目不会被删除。配置文件没有携带凭据，且库中同一代理的 scheme 与 host 都没有改变时，已有凭据会被保留。`egress.default`、`egress.playlist_policy` 与 `egress.docker_proxy_host` 同样每次同步；由于配置加载会填入 `direct`、`rewrite` 与 `host.docker.internal`，即使文件省略字段也会用默认值覆盖数据库。`packager.key_resolver` 非空时同步更新库中的全局默认密钥解析器。`server.public_base_url` 仍以「不存在才写入」的方式落库，只在首次生效。`[[upstreams]]`、`[auth]` 与其余全局键始终以配置文件为准，其中 `[[auth.users]]` 的用户名与密码可以被管理端改写并存入数据库覆盖表。
 
 ## `[server]`
 
@@ -140,7 +140,9 @@ TLS 仅在 Core 与 Full 中可用。Lite 遇到 `tls_enabled = true`、配置�
 | 键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `engine` | string | `"auto"` | 默认封装引擎，取值 `auto`、`native`、`ffmpeg`，其它值校验失败。`auto` 优先原生并在源不受支持时回退 ffmpeg，`native` 不回退，`ffmpeg` 始终转封装。配置未填时读取环境变量 `KILN_DEFAULT_PACKAGER_ENGINE`。 |
-| `keys_file` | string | `""` | 全局 `kid:key` 目录文件路径，相对路径按配置文件所在目录解析。 |
+| `keys_file` | string | `""` | 全局 `kid:key` 目录文件路径，相对路径按配置文件所在目录解析，运行时根据文件修改时间自动热重载。 |
+| `key_resolver` | string | `""` | 全局默认密钥解析器 ID，必须引用已启用且带有 `key_url` 的 `[[resolvers]]` 条目。 |
+| `allow_clear_dash` | bool | `false` | 是否允许在不配置 `keys_file` 或动态密钥解析器的情况下启用明文（未加密）DASH 频道。 |
 | `playlist_size` | int | `8` | 输出播放列表保留的分片数，非正数按默认值处理。 |
 | `ll_hls` | bool | `false` | 是否启用 CMAF part、delta playlist 与 blocking reload。示例配置开启了它，但结构体默认值是关闭。 |
 | `part_target_ms` | int | `500` | LL-HLS part 目标时长毫秒数，必须落在 `100` 到 `5000` 之间，否则校验失败。 |
@@ -172,7 +174,7 @@ TLS 仅在 Core 与 Full 中可用。Lite 遇到 `tls_enabled = true`、配置�
 - 同一个 `kid` 重复出现时，密钥相同则忽略，密钥不同则报错。
 - 文件解析后必须至少包含一对密钥。
 
-比对时 `kid` 与 `key` 都按去连字符加小写归一化。密钥不会出现在管理 API 中，修改文件后需要重启。任何未禁用的 DASH 频道都要求全局密钥非空，否则校验失败。引擎选择与媒体处理细节见 [/guide/media-engine/](/guide/media-engine/)。
+比对时 `kid` 与 `key` 都按去连字符加小写归一化。密钥不会出现在管理 API 中；运行时当磁盘上的 `keys_file` 修改时间更新后，Kiln 会自动原子重载最新静态密钥表，无需重启进程；重载解析失败时保留上一份有效快照。任何未禁用的 DASH 频道至少需要满足以下条件之一：配置了 `keys_file`、绑定了含 `key_url` 的频道或全局 `key_resolver`，或者开启了 `allow_clear_dash = true`，否则校验失败。引擎选择与媒体处理细节见 [/guide/media-engine/](/guide/media-engine/)。
 
 ## `[ffmpeg]`
 
@@ -275,6 +277,21 @@ pprof 使用独立的监听器与路由，永远不会挂到对外的 HTTP 服�
 | `upgrade_insecure_redirects` | bool | `false` | 兼容只提供 HTTPS、却把重定向目标错误写成 `http` 的源站。开启后，仅将公网主机默认端口的重定向升级为 `https`；私网白名单主机与非默认端口保持原样。 |
 | `headers` | table | `{}` | 请求该上游时附加的固定请求头。 |
 
+## `[[resolvers]]`
+
+命名双阶段动态解析器配置，供频道通过 `resolver` 或全局 `packager.key_resolver` 引用，在进程内通过受 SSRF 与代理固定保护的 HTTP `POST` 回调动态获取临时源地址、会话请求头或 CENC 解密密钥（兼容 Lite、Core 与 Full 全部变体）。
+
+| 键 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `id` | string | 必填 | 解析器标识，仅允许字母、数字、点、下划线与连字符且以字母或数字开头。 |
+| `name` | string | `""` | 展示名称。 |
+| `source_url` | string | 条件必填 | 第一阶段源解析端点，`http` 或 `https` 绝对 URL。与 `key_url` 至少填写一项。 |
+| `key_url` | string | 条件必填 | 第二阶段密钥解析端点，`http` 或 `https` 绝对 URL。与 `source_url` 至少填写一项。 |
+| `proxy` | string | `"auto"` | 出站线路，取值 `auto`、`direct` 或已定义的 `[[proxies]].id`。 |
+| `headers` | table | `{}` | 调用该解析器时附加的鉴权请求头（跨域重定向时自动剥离）。 |
+| `timeout_ms` | int | `5000` | 单次解析请求超时毫秒数，范围 `100` 至 `60000`。 |
+| `disabled` | bool | `false` | 是否停用。已启用的频道或 `packager.key_resolver` 不能引用已停用的解析器。 |
+
 ## `[[channels]]`
 
 | 键 | 类型 | 默认值 | 说明 |
@@ -302,6 +319,7 @@ pprof 使用独立的监听器与路由，永远不会挂到对外的 HTTP 服�
 | `prefer_height` | int | `0` | 首选视频高度，`0` 表示沿用 `ffmpeg.prefer_height`。 |
 | `preferred_audio_languages` | array of string | `[]` | 音轨语言优先级列表，按顺序择优。`selection.audio.preferred_languages` 非空时优先于它。 |
 | `packager` | string | `""` | 该频道的封装引擎，留空表示沿用 `packager.engine`。非空时必须是 `auto`、`native` 或 `ffmpeg`。 |
+| `resolver` | string | `""` | 该频道绑定的 `[[resolvers]].id`，留空表示不使用频道级动态解析器。 |
 | `selection` | table | `{}` | 精细选轨配置，见下方。 |
 
 ### `[channels.selection]`
