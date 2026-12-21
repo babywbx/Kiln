@@ -316,6 +316,8 @@ type Native struct {
 	dynamicKeys   atomic.Int32
 	authMu        sync.Mutex
 	lastAuthAt    time.Time
+	lastAuthFail  time.Time
+	lastAuthErr   error
 	authRefreshes atomic.Uint64
 	entryMu       sync.RWMutex
 	entryURL      string
@@ -485,10 +487,20 @@ func (n *Native) refreshUpstreamAuth(ctx context.Context) (bool, error) {
 	if !n.lastAuthAt.IsZero() && now.Sub(n.lastAuthAt) < time.Second {
 		return true, nil
 	}
+	if !n.lastAuthFail.IsZero() && now.Sub(n.lastAuthFail) < authFailureBackoff {
+		return false, n.lastAuthErr
+	}
 	auth, err := n.opts.RefreshSource(ctx, "auth_rejected")
 	if err != nil {
-		return false, WrapStageError(StageSourceResolve, err)
+		if ctx.Err() != nil {
+			return false, err
+		}
+		n.lastAuthFail = n.now()
+		n.lastAuthErr = WrapStageError(StageSourceResolve, err)
+		return false, n.lastAuthErr
 	}
+	n.lastAuthFail = time.Time{}
+	n.lastAuthErr = nil
 	n.lastAuthAt = n.now()
 	n.authRefreshes.Add(1)
 	if auth.SourceURL != "" {
@@ -552,26 +564,7 @@ func StartNative(ctx context.Context, opts Options) (*Native, error) {
 	activeKeys := make(cmaf.KeySet, len(opts.Keys))
 	maps.Copy(activeKeys, opts.Keys)
 
-	manifestKIDs, protections := pres.CollectProtections()
-	if opts.ResolveKeys != nil && len(manifestKIDs) > 0 {
-		var missing []string
-		for _, kid := range manifestKIDs {
-			if _, ok := activeKeys[kid]; !ok {
-				missing = append(missing, kid)
-			}
-		}
-		if len(missing) > 0 {
-			tKey := time.Now()
-			pairs, kErr := opts.ResolveKeys(ctx, opts.ManifestURL, missing, protections)
-			keyResolveDur += time.Since(tKey)
-			if kErr != nil {
-				return nil, WrapStageError(StageKeyResolve, kErr)
-			}
-			if err := mergePairsIntoKeySet(activeKeys, pairs, &resolvedDynamicCount); err != nil {
-				return nil, WrapStageError(StageKeyResolve, err)
-			}
-		}
-	}
+	_, protections := pres.CollectProtections()
 
 	plan, err := PlanFromManifestWithSelection(pres, opts.PreferHeight, opts.Selection)
 	if err != nil {
@@ -1700,12 +1693,6 @@ func (n *Native) prepare(ctx context.Context, ts *trackState, seg mpd.Segment) (
 		var clear *cmaf.Segment
 		var decryptErr error
 		activeKeys := n.currentKeys()
-		if ts.init.Track.Encrypted && ts.init.Track.KID != "" {
-			if _, ok := activeKeys[ts.init.Track.KID]; !ok && n.opts.ResolveKeys != nil {
-				_ = n.ensureKIDs(ctx, []string{ts.init.Track.KID}, ts.rep.Protections)
-				activeKeys = n.currentKeys()
-			}
-		}
 		res.staged, err = n.pub.StageWrite(func(dst io.Writer) error {
 			clear, decryptErr = ts.init.DecryptOwnedTo(raw, activeKeys, dst)
 			if decryptErr != nil {
@@ -1744,12 +1731,6 @@ func (n *Native) prepare(ctx context.Context, ts *trackState, seg mpd.Segment) (
 		return res
 	}
 	activeKeys := n.currentKeys()
-	if ts.init.Track.Encrypted && ts.init.Track.KID != "" {
-		if _, ok := activeKeys[ts.init.Track.KID]; !ok && n.opts.ResolveKeys != nil {
-			_ = n.ensureKIDs(ctx, []string{ts.init.Track.KID}, ts.rep.Protections)
-			activeKeys = n.currentKeys()
-		}
-	}
 	clear, err := ts.init.DecryptOwnedReserved(raw, activeKeys, func(clearCapacity int64) error {
 		if !reservation.resizeContext(ctx, addBytes(int64(cap(raw)), clearCapacity)) {
 			return errors.New("segment memory budget exhausted")
@@ -1978,6 +1959,11 @@ func (n *Native) run(ctx context.Context, pres *mpd.Presentation) {
 			safeMsg := safeLogError(err)
 			n.lastManifestErr.Store(&safeMsg)
 			n.log.Warn("mpd refresh failed", "err", safeMsg)
+			if n.opts.RefreshSource != nil && n.opts.StallTimeout > 0 && n.now().Sub(n.lastManifestOK) > n.opts.StallTimeout {
+				n.fail(&fatalError{WrapStageError(StageManifestRefresh,
+					fmt.Errorf("manifest refresh kept failing for %s: %w", n.opts.StallTimeout, err))})
+				return
+			}
 			timer.Reset(interval)
 			continue
 		}
@@ -2132,7 +2118,11 @@ func (n *Native) refreshPlan(ctx context.Context, pres *mpd.Presentation) error 
 			"track", ts.name, "was", ts.rep.ID, "now", rep.ID)
 		ts.rep = rep
 		if err := n.reanchor(ctx, ts, reasonReplaced); err != nil {
-			return err
+			var fatal *fatalError
+			if errors.As(err, &fatal) {
+				return err
+			}
+			return &fatalError{err}
 		}
 	}
 	return nil
@@ -2335,12 +2325,7 @@ const (
 	reasonReplaced   = "representation_replaced"
 )
 
-func (n *Native) needsReanchor(ts *trackState, segs []mpd.Segment) (string, bool) {
-	if !ts.hasLast || len(segs) == 0 {
-		return "", false
-	}
-	return n.needsReanchorTime(ts, segs[len(segs)-1].Time)
-}
+const authFailureBackoff = 5 * time.Second
 
 func (n *Native) needsReanchorTime(ts *trackState, newestTime uint64) (string, bool) {
 	if !ts.hasLast {
@@ -2383,11 +2368,11 @@ func (n *Native) reanchor(ctx context.Context, ts *trackState, reason string) er
 	if init.Track.Encrypted && init.Track.KID != "" && init.Track.KID != ts.init.Track.KID {
 		if _, ok := n.currentKeys()[init.Track.KID]; !ok {
 			if err := n.ensureKIDs(ctx, []string{init.Track.KID}, ts.rep.Protections); err != nil {
-				return &fatalError{err}
+				return err
 			}
 			if _, ok := n.currentKeys()[init.Track.KID]; !ok {
-				return &fatalError{WrapStageError(StageKeyResolve,
-					fmt.Errorf("no key for the new kid %s on %s", init.Track.KID, ts.rep.ID))}
+				return WrapStageError(StageKeyResolve,
+					fmt.Errorf("no key for the new kid %s on %s", init.Track.KID, ts.rep.ID))
 			}
 		}
 	}

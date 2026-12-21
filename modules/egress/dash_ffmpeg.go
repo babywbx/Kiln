@@ -72,7 +72,15 @@ type DashOptions struct {
 	SpawnGate                SpawnGate
 	UpgradeInsecureRedirects bool
 	LowMemory                bool
+	ResolveKeys              KeyLookup
 }
+
+type KeyLookup func(ctx context.Context, kids []string, manifest []byte, manifestURL string) ([]config.KeyPair, error)
+
+const (
+	maxLookupKIDs     = 4
+	keyLookupDeadline = 15 * time.Second
+)
 
 var kidRe = regexp.MustCompile(`(?i)default_KID="([0-9a-fA-F-]{32,36})"`)
 var extinfRe = regexp.MustCompile(`(?i)#EXTINF:([0-9]+(?:\.[0-9]+)?)`)
@@ -109,7 +117,14 @@ func StartDashHLS(parent context.Context, opt DashOptions) (*DashJob, error) {
 		return nil, err
 	}
 	mpdMS := time.Since(t0).Milliseconds()
-	key, err := selectKey(opt.Keys, mpdBody)
+	key, exact, err := selectKey(opt.Keys, mpdBody)
+	if !exact && opt.ResolveKeys != nil && kidRe.MatchString(mpdBody) {
+		if extra := lookupManifestKey(parent, opt.ResolveKeys, mpdBody, resolvedURL); len(extra) > 0 {
+			if resolved, ok, _ := selectKey(extra, mpdBody); ok {
+				key, err = resolved, nil
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -771,31 +786,46 @@ func readLocalMPD(rawURL string) (string, string, error) {
 	return (&url.URL{Scheme: "file", Path: absPath}).String(), string(body), nil
 }
 
-func selectKey(keys []config.KeyPair, mpd string) (string, error) {
+func selectKey(keys []config.KeyPair, mpd string) (string, bool, error) {
 	matches := kidRe.FindAllStringSubmatch(mpd, -1)
 	if len(matches) > 0 {
-		if len(keys) == 0 {
-			return "", fmt.Errorf("dash job requires keys")
-		}
 		want := make(map[string]struct{}, len(matches))
 		for _, m := range matches {
 			want[normalizeKid(m[1])] = struct{}{}
 		}
 		for _, k := range keys {
 			if _, ok := want[normalizeKid(k.KID)]; ok {
-				return k.Key, nil
+				return k.Key, true, nil
 			}
 		}
-		return "", fmt.Errorf("no matching decryption key for mpd")
 	}
-	lower := strings.ToLower(mpd)
-	if strings.Contains(lower, "<contentprotection") {
-		if len(keys) == 0 {
-			return "", fmt.Errorf("dash job requires keys")
+	if len(keys) > 0 {
+		return keys[0].Key, false, nil
+	}
+	if len(matches) > 0 || strings.Contains(strings.ToLower(mpd), "contentprotection") {
+		return "", false, fmt.Errorf("dash job requires keys")
+	}
+	return "", false, nil
+}
+
+func lookupManifestKey(parent context.Context, lookup KeyLookup, mpdBody, manifestURL string) []config.KeyPair {
+	ctx, cancel := context.WithTimeout(parent, keyLookupDeadline)
+	defer cancel()
+	seen := make(map[string]struct{})
+	for _, m := range kidRe.FindAllStringSubmatch(mpdBody, -1) {
+		kid := normalizeKid(m[1])
+		if _, dup := seen[kid]; dup {
+			continue
 		}
-		return keys[0].Key, nil
+		seen[kid] = struct{}{}
+		if len(seen) > maxLookupKIDs || ctx.Err() != nil {
+			return nil
+		}
+		if pairs, err := lookup(ctx, []string{kid}, []byte(mpdBody), manifestURL); err == nil && len(pairs) > 0 {
+			return pairs
+		}
 	}
-	return "", nil
+	return nil
 }
 
 func normalizeKid(s string) string {

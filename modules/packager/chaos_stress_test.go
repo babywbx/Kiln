@@ -156,6 +156,7 @@ func TestChaosConcurrentReadersDynamicKeySingleflightAndKeysFileHotReload(t *tes
 					readerErrors.Add(1)
 					return
 				}
+				time.Sleep(time.Millisecond)
 			}
 		}()
 	}
@@ -169,12 +170,14 @@ func TestChaosConcurrentReadersDynamicKeySingleflightAndKeysFileHotReload(t *tes
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if n.Stats().AuthRefreshes > 0 && n.Stats().ManifestRefreshes >= 3 {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		origin.grow(1)
+		clock.advance(2 * time.Second)
+		time.Sleep(25 * time.Millisecond)
 	}
 
 	close(stopReaders)

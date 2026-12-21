@@ -1220,14 +1220,14 @@ func TestNeedsReanchorHonoursDeliberateHolds(t *testing.T) {
 	n := &Native{opts: Options{ReanchorAfter: 30 * time.Second}, now: func() time.Time { return clock }}
 	ts := &trackState{hasLast: true, lastTime: 1000, lastProgress: clock.Add(-time.Hour)}
 
-	if reason, ok := n.needsReanchor(ts, []mpd.Segment{{Time: 2000}}); !ok || reason != reasonNoProgress {
+	if reason, ok := n.needsReanchorTime(ts, 2000); !ok || reason != reasonNoProgress {
 		t.Fatalf("reason = %q ok=%v, want no_progress for a genuinely stalled track", reason, ok)
 	}
 	ts.lastHeld = clock.Add(-time.Second)
-	if reason, ok := n.needsReanchor(ts, []mpd.Segment{{Time: 2000}}); ok {
+	if reason, ok := n.needsReanchorTime(ts, 2000); ok {
 		t.Fatalf("re-anchored (%s) although the rendition was deliberately held back", reason)
 	}
-	if reason, ok := n.needsReanchor(ts, []mpd.Segment{{Time: 500}}); !ok || reason != reasonRollback {
+	if reason, ok := n.needsReanchorTime(ts, 500); !ok || reason != reasonRollback {
 		t.Fatalf("reason = %q ok=%v, want rollback", reason, ok)
 	}
 }

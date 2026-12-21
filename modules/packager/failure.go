@@ -159,7 +159,7 @@ func classifyCategory(stage string, code int, err error) string {
 	var fb *FallbackError
 	if errors.As(err, &fb) {
 		switch fb.Reason {
-		case ReasonMissingKey, ReasonKIDMismatch:
+		case ReasonMissingKey:
 			return CategoryKeyMissing
 		default:
 			return CategoryTrackIncompatible
@@ -201,10 +201,16 @@ func ShouldPreventFFmpegFallback(err error) bool {
 	if err == nil {
 		return false
 	}
-	_, cat, _ := ClassifyError("", err)
+	var fb *FallbackError
+	if errors.As(err, &fb) {
+		return !fb.Allowed
+	}
+	stage, cat, _ := ClassifyError("", err)
 	switch cat {
-	case CategoryAuthRejected, CategoryNotFound, CategorySSRFBlocked, CategoryResolverFailed, CategoryKeyMissing:
+	case CategorySSRFBlocked, CategoryResolverFailed, CategoryKeyMissing:
 		return true
+	case CategoryAuthRejected, CategoryNotFound:
+		return stage == StageSourceResolve || stage == StageManifestFetch
 	default:
 		return false
 	}

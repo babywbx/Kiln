@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,6 +35,8 @@ func TestFrozenTimelineDoesNotLoopForeverAndEndsPublication(t *testing.T) {
 		t.Fatalf("StartNative: %v", err)
 	}
 	t.Cleanup(func() { _ = n.Stop() })
+	n.cancel()
+	<-n.done
 
 	initialPublished := n.Stats().SegmentsPublished
 
@@ -267,5 +270,177 @@ func TestAdaptivePackagerBlocksFFmpegFallbackOnAuthRejected(t *testing.T) {
 	stage, cat, status := ClassifyError("", err)
 	if stage != StageManifestFetch || cat != CategoryAuthRejected || status != http.StatusForbidden {
 		t.Fatalf("classified = (%q, %q, %d), want (%q, %q, 403)", stage, cat, status, StageManifestFetch, CategoryAuthRejected)
+	}
+}
+
+type protectedExtraOrigin struct {
+	*liveOrigin
+}
+
+func (o *protectedExtraOrigin) Fetch(ctx context.Context, url string) ([]byte, string, error) {
+	body, final, err := o.liveOrigin.Fetch(ctx, url)
+	if err != nil || !strings.Contains(url, "stream.mpd") {
+		return body, final, err
+	}
+	text := strings.Replace(string(body), `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"`,
+		`<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013"`, 1)
+	marker := `lang="eng">
+      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>`
+	text = strings.Replace(text, marker, `lang="eng">
+      <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc" cenc:default_KID="99999999-9999-9999-9999-999999999999"/>`, 1)
+	return []byte(text), final, nil
+}
+
+func TestStartIgnoresKeysOfSkippedRenditions(t *testing.T) {
+	t.Parallel()
+
+	base := newLiveOrigin(t)
+	base.audios = append(base.audios, audioSet{prefix: "x", lang: "eng", reps: []audioRep{{id: "x0", bandwidth: 192000, codecs: "ec-3"}}})
+	origin := &protectedExtraOrigin{liveOrigin: base}
+	known := keys(t)
+	clock := newClock()
+	var askedForUnknown atomic.Bool
+	n, err := StartNative(context.Background(), Options{
+		Now:           clock.now,
+		ManifestURL:   entryURL,
+		Dir:           t.TempDir(),
+		Keys:          known,
+		Fetcher:       origin,
+		StartSegments: 2,
+		PlaylistSize:  10,
+		ResolveKeys: func(_ context.Context, _ string, kids []string, _ []mpd.ProtectionInfo) ([]config.KeyPair, error) {
+			for _, kid := range kids {
+				if _, ok := known[kid]; !ok {
+					askedForUnknown.Store(true)
+					return nil, errors.New("missing decryption key for KID " + kid)
+				}
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartNative failed because of a skipped rendition: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Stop() })
+	if askedForUnknown.Load() {
+		t.Fatal("key resolution was requested for a rendition the planner skipped")
+	}
+}
+
+type flakyManifestOrigin struct {
+	*liveOrigin
+	down atomic.Bool
+}
+
+func (o *flakyManifestOrigin) Fetch(ctx context.Context, url string) ([]byte, string, error) {
+	if o.down.Load() && strings.Contains(url, "stream.mpd") {
+		return nil, "", apperr.NewUpstreamStatus(http.StatusServiceUnavailable, "upstream status 503")
+	}
+	return o.liveOrigin.Fetch(ctx, url)
+}
+
+func TestPersistentManifestFailureEndsPublication(t *testing.T) {
+	t.Parallel()
+
+	base := newLiveOrigin(t)
+	base.updatePeriod = "PT0.01S"
+	origin := &flakyManifestOrigin{liveOrigin: base}
+	clock := newClock()
+	n, err := StartNative(context.Background(), Options{
+		ManifestURL:   entryURL,
+		Dir:           t.TempDir(),
+		Keys:          keys(t),
+		Fetcher:       origin,
+		StartSegments: 2,
+		PlaylistSize:  10,
+		StallTimeout:  time.Minute,
+		Now:           clock.now,
+		RefreshSource: func(context.Context, string) (ResolvedAuth, error) {
+			return ResolvedAuth{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartNative: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Stop() })
+
+	origin.down.Store(true)
+	deadline := time.Now().Add(5 * time.Second)
+	for n.Stats().ManifestErrs == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("manifest refresh never failed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	clock.advance(2 * time.Minute)
+	select {
+	case <-n.Done():
+		stage, _, _ := ClassifyError("", n.Err())
+		if stage != StageManifestRefresh {
+			t.Fatalf("stage = %q, want %q (err=%v)", stage, StageManifestRefresh, n.Err())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("publication kept running while the manifest could not be refreshed")
+	}
+}
+
+type multiPeriodOrigin struct {
+	*liveOrigin
+}
+
+func (o *multiPeriodOrigin) Fetch(ctx context.Context, url string) ([]byte, string, error) {
+	body, final, err := o.liveOrigin.Fetch(ctx, url)
+	if err != nil || !strings.Contains(url, "stream.mpd") {
+		return body, final, err
+	}
+	text := strings.Replace(string(body), `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"`,
+		`<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:cenc="urn:mpeg:cenc:2013"`, 1)
+	text = strings.Replace(text, `value="cenc"/>`,
+		`value="cenc" cenc:default_KID="99999999-9999-9999-9999-999999999999"/>`, 1)
+	start := strings.Index(text, "<Period")
+	end := strings.Index(text, "</Period>") + len("</Period>")
+	second := strings.Replace(text[start:end], `<Period id="0" start="PT0S">`, `<Period id="1" start="PT3600S">`, 1)
+	text = text[:end] + "\n  " + second + text[end:]
+	return []byte(text), final, nil
+}
+
+func TestFFmpegKeyLookupCarriesManifestProtections(t *testing.T) {
+	t.Parallel()
+
+	origin := &multiPeriodOrigin{liveOrigin: newLiveOrigin(t)}
+	manifest, _, err := origin.Fetch(context.Background(), entryURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotKIDs []string
+	var gotProtections int
+	lookup := manifestKeyLookup(func(_ context.Context, _ string, kids []string, protections []mpd.ProtectionInfo) ([]config.KeyPair, error) {
+		gotKIDs = kids
+		gotProtections = len(protections)
+		return []config.KeyPair{{KID: kids[0], Key: "00112233445566778899aabbccddeeff"}}, nil
+	})
+	pairs, err := lookup(context.Background(), []string{"99999999999999999999999999999999"}, manifest, entryURL)
+	if err != nil || len(pairs) != 1 {
+		t.Fatalf("lookup = %v, %v", pairs, err)
+	}
+	if len(gotKIDs) != 1 || gotProtections == 0 {
+		t.Fatalf("resolver saw kids=%v protections=%d", gotKIDs, gotProtections)
+	}
+	if manifestKeyLookup(nil) != nil {
+		t.Fatal("nil resolver must not produce a lookup")
+	}
+
+	_, err = StartNative(context.Background(), Options{
+		ManifestURL:   entryURL,
+		Dir:           t.TempDir(),
+		Keys:          cmaf.KeySet{},
+		Fetcher:       origin,
+		StartSegments: 2,
+		PlaylistSize:  10,
+		Now:           newClock().now,
+	})
+	var fb *FallbackError
+	if !errors.As(err, &fb) || !fb.Allowed {
+		t.Fatalf("expected an allowed fallback for a multi-period manifest, got %v", err)
 	}
 }

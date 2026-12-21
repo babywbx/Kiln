@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/babywbx/kiln/modules/apperr"
@@ -203,19 +204,30 @@ func (a *AdaptivePackager) Start(ctx context.Context, req Request) (Job, error) 
 		return a.startFFmpeg(ctx, req, "")
 	}
 
+	var dynMu sync.Mutex
 	var dynamicKeys []config.KeyPair
+	recording := true
 	origResolveKeys := req.ResolveKeys
 	if origResolveKeys != nil {
 		req.ResolveKeys = func(kCtx context.Context, src string, kids []string, prots []mpd.ProtectionInfo) ([]config.KeyPair, error) {
 			pairs, kErr := origResolveKeys(kCtx, src, kids, prots)
 			if kErr == nil && len(pairs) > 0 {
-				dynamicKeys = append(dynamicKeys, pairs...)
+				dynMu.Lock()
+				if recording {
+					dynamicKeys = append(dynamicKeys, pairs...)
+				}
+				dynMu.Unlock()
 			}
 			return pairs, kErr
 		}
 	}
 
 	job, err := a.native.Start(ctx, cleanWorkDir(req, "native"))
+	dynMu.Lock()
+	recording = false
+	collectedKeys := dynamicKeys
+	dynamicKeys = nil
+	dynMu.Unlock()
 	if err == nil {
 		return job, nil
 	}
@@ -240,8 +252,8 @@ func (a *AdaptivePackager) Start(ctx context.Context, req Request) (Job, error) 
 	if ShouldPreventFFmpegFallback(err) {
 		return nil, WrapStageError("", err)
 	}
-	if len(dynamicKeys) > 0 {
-		req.Keys = mergeKeyPairs(req.Keys, dynamicKeys)
+	if len(collectedKeys) > 0 {
+		req.Keys = mergeKeyPairs(req.Keys, collectedKeys)
 	}
 
 	a.log.Info("falling back to ffmpeg", "channel", req.ChannelID, "reason", reason, "err", err)

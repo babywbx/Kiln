@@ -11,6 +11,7 @@ import (
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/egress"
 	"github.com/babywbx/kiln/modules/filecache"
+	"github.com/babywbx/kiln/modules/packager/mpd"
 	"github.com/babywbx/kiln/modules/proxyegress"
 	"github.com/babywbx/kiln/modules/pull"
 	"github.com/babywbx/kiln/modules/version"
@@ -73,11 +74,25 @@ func (a *FFmpegAdapter) Start(ctx context.Context, req Request) (Job, error) {
 		SpawnGate:                a.spawn,
 		UpgradeInsecureRedirects: req.UpgradeInsecureRedirects,
 		LowMemory:                filecache.Enabled(),
+		ResolveKeys:              manifestKeyLookup(req.ResolveKeys),
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &ffmpegJob{job: job, pub: &ffmpegPublication{dir: job.WorkDir()}}, nil
+}
+
+func manifestKeyLookup(resolve KeyResolveFunc) egress.KeyLookup {
+	if resolve == nil {
+		return nil
+	}
+	return func(ctx context.Context, kids []string, manifest []byte, manifestURL string) ([]config.KeyPair, error) {
+		var protections []mpd.ProtectionInfo
+		if pres, err := mpd.ParseForInspection(manifest, manifestURL); err == nil {
+			_, protections = pres.CollectProtections()
+		}
+		return resolve(ctx, manifestURL, kids, protections)
+	}
 }
 
 type ffmpegJob struct {

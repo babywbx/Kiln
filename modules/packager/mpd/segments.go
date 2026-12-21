@@ -169,8 +169,6 @@ func timelineSegments(rep Representation, horizon, cutoff uint64, hasCutoff bool
 			if hasCutoff && e.Duration > 0 {
 				startIndex = expiredTimelineSegments(e, count, cutoff)
 				expansionCount = publishedCount - startIndex
-			} else if filterAfter && e.Duration > 0 && horizon != math.MaxUint64 {
-				expansionCount = publishedCount
 			}
 			if err = budget.take(expansionCount); err != nil {
 				return nil, 0, false, addressingError(rep.ID, "timeline expansion", err)
