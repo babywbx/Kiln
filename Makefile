@@ -36,7 +36,7 @@ build-release:
 build-lite:
 	@mkdir -p "$(dir $(LITE_BINARY))"
 	CGO_ENABLED=0 go build -tags=lite -trimpath -o "$(LITE_BINARY)" \
-	  -gcflags=std=-l -gcflags=runtime= \
+	  -gcflags=all=-l -gcflags=github.com/babywbx/kiln/...= \
 	  -ldflags="-s -w -buildid= -funcalign=4 $(LDFLAGS)" ./apps/server
 
 test:
