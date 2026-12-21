@@ -2,9 +2,6 @@ package playback
 
 import (
 	"bytes"
-	"os"
-	"path/filepath"
-	"sync"
 	"testing"
 
 	"github.com/babywbx/kiln/modules/egress"
@@ -27,25 +24,24 @@ func BenchmarkRewrittenPlaylistCacheHit(b *testing.B) {
 
 	b.Run("CachedPerRevision", func(b *testing.B) {
 		var cache rewrittenPlaylistCache
-		key := playlistCacheKey{
-			channelID:  "ch-1",
-			pathToken:  "v1benchmarktoken",
-			generation: gen,
-			bodyLen:    len(body),
-			digest:     quickBytesDigest(body),
-		}
-		rewritten := rewriteLocalPlaylistWithQuery(body, prefix, "", gen, "")
-		cache.put(key, body, rewritten)
 		b.ReportAllocs()
-		b.ResetTimer()
-		b.RunParallel(func(pb *testing.PB) {
-			for pb.Next() {
-				out, ok := cache.get(key, body)
-				if !ok || len(out) == 0 {
-					b.Fatal("miss")
-				}
+		for b.Loop() {
+			key := playlistCacheKey{
+				channelID:  "ch-1",
+				pathToken:  "v1benchmarktoken",
+				generation: gen,
+				bodyLen:    len(body),
+				digest:     quickBytesDigest(body),
 			}
-		})
+			out, ok := cache.get(key, body)
+			if !ok {
+				out = rewriteLocalPlaylistWithQuery(body, prefix, "", gen, "")
+				cache.put(key, body, out)
+			}
+			if len(out) == 0 {
+				b.Fatal("empty")
+			}
+		}
 	})
 }
 
@@ -77,36 +73,4 @@ func BenchmarkHLSUpstreamRewriteAppendVsAlloc(b *testing.B) {
 			}
 		}
 	})
-}
-
-func TestHotAssetCacheSingleflight1MBSegment(t *testing.T) {
-	dir := t.TempDir()
-	segPath := filepath.Join(dir, "video-000001.m4s")
-	payload := bytes.Repeat([]byte("CMAFDATA"), 192<<10)
-	if err := os.WriteFile(segPath, payload, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st, err := os.Stat(segPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var cache hotAssetCache
-	cache.init(false)
-
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	for range 128 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			entry, ok := cache.getOrLoad(segPath, st.ModTime())
-			if !ok || entry == nil || len(entry.data) != len(payload) {
-				t.Errorf("expected 1.5 MiB segment to be coalesced and cached, ok=%v", ok)
-			}
-		}()
-	}
-	close(start)
-	wg.Wait()
 }

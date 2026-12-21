@@ -38,16 +38,13 @@ import (
 )
 
 const (
-	llhlsWaitTimeout               = 15 * time.Second
-	viewerQuery                    = "viewer"
-	hotAssetConstrainedMaxItemSize = 512 << 10
-	hotAssetConstrainedMaxTotal    = 4 << 20
-	hotAssetConstrainedMaxEntries  = 16
-	hotAssetPerfMaxItemSize        = 4 << 20
-	hotAssetPerfMaxTotal           = 32 << 20
-	hotAssetPerfMaxEntries         = 32
-	rewrittenPlaylistCacheCap      = 64
-	activeFrontierPageCacheWindow  = 6 * time.Second
+	llhlsWaitTimeout              = 15 * time.Second
+	viewerQuery                   = "viewer"
+	hotAssetMaxItemSize           = 512 << 10
+	hotAssetMaxTotal              = 4 << 20
+	hotAssetMaxEntries            = 16
+	rewrittenPlaylistCacheCap     = 64
+	activeFrontierPageCacheWindow = 6 * time.Second
 )
 
 var (
@@ -111,47 +108,12 @@ type hotAssetEntry struct {
 	lastModified  []string
 }
 
-type hotAssetFlight struct {
-	done  chan struct{}
-	entry *hotAssetEntry
-}
-
 type hotAssetCache struct {
-	mu          sync.RWMutex
-	byPath      map[string]*hotAssetEntry
-	ring        []*hotAssetEntry
-	next        int
-	bytesIn     int
-	maxItemSize int64
-	maxTotal    int
-
-	flightMu sync.Mutex
-	flights  map[string]*hotAssetFlight
-}
-
-func (c *hotAssetCache) init(constrained bool) {
-	if constrained {
-		c.maxItemSize = hotAssetConstrainedMaxItemSize
-		c.maxTotal = hotAssetConstrainedMaxTotal
-		c.ring = make([]*hotAssetEntry, hotAssetConstrainedMaxEntries)
-		c.byPath = make(map[string]*hotAssetEntry, hotAssetConstrainedMaxEntries)
-	} else {
-		c.maxItemSize = hotAssetPerfMaxItemSize
-		c.maxTotal = hotAssetPerfMaxTotal
-		c.ring = make([]*hotAssetEntry, hotAssetPerfMaxEntries)
-		c.byPath = make(map[string]*hotAssetEntry, hotAssetPerfMaxEntries)
-	}
-	c.flights = make(map[string]*hotAssetFlight, 8)
-}
-
-func (c *hotAssetCache) ensureInitLocked() {
-	if len(c.ring) == 0 {
-		c.maxItemSize = hotAssetPerfMaxItemSize
-		c.maxTotal = hotAssetPerfMaxTotal
-		c.ring = make([]*hotAssetEntry, hotAssetPerfMaxEntries)
-		c.byPath = make(map[string]*hotAssetEntry, hotAssetPerfMaxEntries)
-		c.flights = make(map[string]*hotAssetFlight, 8)
-	}
+	mu      sync.RWMutex
+	byPath  map[string]*hotAssetEntry
+	ring    [hotAssetMaxEntries]*hotAssetEntry
+	next    int
+	bytesIn int
 }
 
 func (c *hotAssetCache) get(path string, modTime time.Time) (*hotAssetEntry, bool) {
@@ -165,72 +127,12 @@ func (c *hotAssetCache) get(path string, modTime time.Time) (*hotAssetEntry, boo
 	return entry, true
 }
 
-func (c *hotAssetCache) getOrLoad(path string, modTime time.Time) (*hotAssetEntry, bool) {
-	if cached, ok := c.get(path, modTime); ok {
-		return cached, true
-	}
-	c.flightMu.Lock()
-	if c.flights == nil {
-		c.flights = make(map[string]*hotAssetFlight, 8)
-	}
-	if inflight, busy := c.flights[path]; busy {
-		c.flightMu.Unlock()
-		<-inflight.done
-		if inflight.entry != nil && inflight.entry.modNano == modTime.UnixNano() {
-			return inflight.entry, true
-		}
-		return nil, false
-	}
-	if cached, ok := c.get(path, modTime); ok {
-		c.flightMu.Unlock()
-		return cached, true
-	}
-	flight := &hotAssetFlight{done: make(chan struct{})}
-	c.flights[path] = flight
-	c.flightMu.Unlock()
-
-	maxItem := c.maxItemSize
-	if maxItem <= 0 {
-		maxItem = hotAssetPerfMaxItemSize
-	}
-	var loaded *hotAssetEntry
-	if file, err := os.Open(path); err == nil {
-		if stat, sErr := file.Stat(); sErr == nil && !stat.IsDir() && stat.Size() >= 0 && stat.Size() <= maxItem {
-			data := make([]byte, int(stat.Size()))
-			if _, rErr := io.ReadFull(file, data); rErr == nil {
-				var lastMod []string
-				if !modTime.IsZero() && !modTime.Equal(unixEpochTime) {
-					lastMod = []string{modTime.UTC().Format(http.TimeFormat)}
-				}
-				loaded = &hotAssetEntry{
-					path:          path,
-					modTime:       modTime,
-					modNano:       modTime.UnixNano(),
-					data:          data,
-					contentLength: []string{strconv.Itoa(len(data))},
-					lastModified:  lastMod,
-				}
-				c.put(loaded)
-			}
-		}
-		_ = file.Close()
-	}
-
-	flight.entry = loaded
-	close(flight.done)
-
-	c.flightMu.Lock()
-	delete(c.flights, path)
-	c.flightMu.Unlock()
-
-	return loaded, loaded != nil
-}
-
 func (c *hotAssetCache) put(entry *hotAssetEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.ensureInitLocked()
-	ringLen := len(c.ring)
+	if c.byPath == nil {
+		c.byPath = make(map[string]*hotAssetEntry, hotAssetMaxEntries)
+	}
 	if prev := c.byPath[entry.path]; prev != nil {
 		if prev.modNano == entry.modNano {
 			return
@@ -244,24 +146,24 @@ func (c *hotAssetCache) put(entry *hotAssetEntry) {
 			}
 		}
 	}
-	for steps := 0; steps < ringLen && (c.ring[c.next] != nil || c.bytesIn+len(entry.data) > c.maxTotal); steps++ {
+	for steps := 0; steps < hotAssetMaxEntries && (c.ring[c.next] != nil || c.bytesIn+len(entry.data) > hotAssetMaxTotal); steps++ {
 		if victim := c.ring[c.next]; victim != nil {
 			delete(c.byPath, victim.path)
 			c.bytesIn -= len(victim.data)
 			c.ring[c.next] = nil
 		}
-		if c.bytesIn+len(entry.data) <= c.maxTotal && c.ring[c.next] == nil {
+		if c.bytesIn+len(entry.data) <= hotAssetMaxTotal && c.ring[c.next] == nil {
 			break
 		}
-		c.next = (c.next + 1) % ringLen
+		c.next = (c.next + 1) % hotAssetMaxEntries
 	}
-	if c.bytesIn+len(entry.data) > c.maxTotal {
+	if c.bytesIn+len(entry.data) > hotAssetMaxTotal {
 		for idx := range c.ring {
 			if victim := c.ring[idx]; victim != nil {
 				delete(c.byPath, victim.path)
 				c.bytesIn -= len(victim.data)
 				c.ring[idx] = nil
-				if c.bytesIn+len(entry.data) <= c.maxTotal {
+				if c.bytesIn+len(entry.data) <= hotAssetMaxTotal {
 					c.next = idx
 					break
 				}
@@ -275,7 +177,7 @@ func (c *hotAssetCache) put(entry *hotAssetEntry) {
 	c.ring[c.next] = entry
 	c.byPath[entry.path] = entry
 	c.bytesIn += len(entry.data)
-	c.next = (c.next + 1) % ringLen
+	c.next = (c.next + 1) % hotAssetMaxEntries
 }
 
 type playlistCacheKey struct {
@@ -283,7 +185,6 @@ type playlistCacheKey struct {
 	pathToken  string
 	token      string
 	generation string
-	viewer     string
 	bodyLen    int
 	digest     uint64
 }
@@ -343,8 +244,17 @@ func (c *rewrittenPlaylistCache) put(key playlistCacheKey, body, rewritten []byt
 	if c.byKey == nil {
 		c.byKey = make(map[playlistCacheKey]*rewrittenPlaylistEntry, rewrittenPlaylistCacheCap)
 	}
-	if prev := c.byKey[key]; prev != nil && bytes.Equal(prev.src, body) {
-		return
+	if prev := c.byKey[key]; prev != nil {
+		if bytes.Equal(prev.src, body) {
+			return
+		}
+		delete(c.byKey, key)
+		for idx := range c.ring {
+			if c.ring[idx] == prev {
+				c.ring[idx] = nil
+				break
+			}
+		}
 	}
 	if victim := c.ring[c.next]; victim != nil {
 		delete(c.byKey, victim.key)
@@ -385,8 +295,6 @@ func New(deps Deps) *Handler {
 		deps:           deps,
 		allowedPrivate: deps.Cfg.ExplicitAllowedHostSet(),
 	}
-	constrained := filecache.Enabled() || strings.EqualFold(strings.TrimSpace(deps.Cfg.Server.ResourceMode), "constrained")
-	handler.hotAssets.init(constrained)
 	if _, err := rand.Read(handler.signKey[:]); err != nil {
 		panic("generate playback signing key: " + err.Error())
 	}
@@ -574,24 +482,32 @@ func (h *Handler) writePlaylist(w http.ResponseWriter, r *http.Request, channelI
 		token = h.deps.Token(r)
 	}
 	viewer := rawQueryGet(r.URL.RawQuery, viewerQuery)
+	prefix := "/v1/play/" + channelID + "/live/"
+	if effPathToken != "" {
+		prefix = "/p/" + effPathToken + "/play/" + channelID + "/live/"
+	}
+	if viewer != "" {
+		out := rewriteLocalPlaylistWithQuery(body, prefix, token, generation, viewer)
+		h.writePlaylistBody(w, out)
+		return
+	}
 	cacheKey := playlistCacheKey{
 		channelID:  channelID,
 		pathToken:  effPathToken,
 		token:      token,
 		generation: generation,
-		viewer:     viewer,
 		bodyLen:    len(body),
 		digest:     quickBytesDigest(body),
 	}
 	out, ok := h.rewrittenPlaylists.get(cacheKey, body)
 	if !ok {
-		prefix := "/v1/play/" + channelID + "/live/"
-		if effPathToken != "" {
-			prefix = "/p/" + effPathToken + "/play/" + channelID + "/live/"
-		}
-		out = rewriteLocalPlaylistWithQuery(body, prefix, token, generation, viewer)
+		out = rewriteLocalPlaylistWithQuery(body, prefix, token, generation, "")
 		h.rewrittenPlaylists.put(cacheKey, body, out)
 	}
+	h.writePlaylistBody(w, out)
+}
+
+func (h *Handler) writePlaylistBody(w http.ResponseWriter, out []byte) {
 	h.deps.Observe.AddBytesOut(int64(len(out)))
 	hdr := w.Header()
 	hdr["Content-Type"] = hdrM3U8
@@ -682,7 +598,7 @@ func (h *Handler) HandleLiveFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if asset.Immutable && !filecache.Enabled() {
-		if cached, ok := h.hotAssets.getOrLoad(asset.Path, asset.ModTime); ok {
+		if cached, ok := h.hotAssets.get(asset.Path, asset.ModTime); ok {
 			h.serveCachedAsset(w, r, fileName, cached)
 			return
 		}
@@ -697,6 +613,26 @@ func (h *Handler) HandleLiveFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil || stat.IsDir() {
 		writeAppError(w, apperr.ErrNotFound)
 		return
+	}
+	if asset.Immutable && !filecache.Enabled() && stat.Size() >= 0 && stat.Size() <= hotAssetMaxItemSize {
+		data := make([]byte, int(stat.Size()))
+		if _, readErr := io.ReadFull(file, data); readErr == nil {
+			var lastMod []string
+			if !asset.ModTime.IsZero() && !asset.ModTime.Equal(unixEpochTime) {
+				lastMod = []string{asset.ModTime.UTC().Format(http.TimeFormat)}
+			}
+			entry := &hotAssetEntry{
+				path:          asset.Path,
+				modTime:       asset.ModTime,
+				modNano:       asset.ModTime.UnixNano(),
+				data:          data,
+				contentLength: []string{strconv.Itoa(len(data))},
+				lastModified:  lastMod,
+			}
+			h.hotAssets.put(entry)
+			h.serveCachedAsset(w, r, fileName, entry)
+			return
+		}
 	}
 	hdr := w.Header()
 	hdr["Content-Type"] = contentTypeHeaderFor(fileName)
