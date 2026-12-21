@@ -1,5 +1,5 @@
 import { lucideIcons } from "/admin/assets/third_party/lucide-icons.mjs";
-import { viewLocale, vt } from "/admin/assets/core/view-i18n.js";
+import { viewLocale, vt } from "/admin/assets/core/ui-copy.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 

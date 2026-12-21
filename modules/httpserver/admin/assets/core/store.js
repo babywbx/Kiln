@@ -1,5 +1,5 @@
 import { endpoints, hasSession, isAbort } from "./api.js";
-import { vt } from "./view-i18n.js";
+import { vt } from "./ui-copy.js";
 
 const POLL_INTERVAL_MS = 1000;
 

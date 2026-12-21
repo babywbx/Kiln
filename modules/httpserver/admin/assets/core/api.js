@@ -417,7 +417,27 @@ export const endpoints = {
   stopSession: (id) => api(`/v1/admin/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }),
   upstreams: (signal) => api("/v1/admin/upstreams", { signal }),
   importM3U: (body) => api("/v1/admin/import/m3u", { method: "POST", body: JSON.stringify(body) }),
-  exportM3U: () => api("/v1/admin/exports/m3u", { method: "POST", body: "{}", rawText: true }),
+  exportM3U: (body = {}) => api("/v1/admin/exports/m3u", { method: "POST", body: JSON.stringify(body), rawText: true }),
+
+  resolvers: (signal) => api("/v1/admin/resolvers", { signal }),
+  createResolver: (body) => api("/v1/admin/resolvers", { method: "POST", body: JSON.stringify(body) }),
+  updateResolver: (id, body, revision) =>
+    api(`/v1/admin/resolvers/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "If-Match": String(revision || 0) },
+      body: JSON.stringify(body),
+    }),
+  deleteResolver: (id, revision) =>
+    api(`/v1/admin/resolvers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: { "If-Match": String(revision || 0) },
+    }),
+  setDefaultKeyResolver: (resolverID) =>
+    api("/v1/admin/resolvers/default", {
+      method: "PUT",
+      body: JSON.stringify({ resolver_id: resolverID || "" }),
+    }),
+  testResolver: (body) => api("/v1/admin/resolvers/test", { method: "POST", body: JSON.stringify(body) }),
 
   tokens: (signal) => api("/v1/admin/access-tokens", { signal }),
   createToken: (body) => api("/v1/admin/access-tokens", { method: "POST", body: JSON.stringify(body) }),

@@ -260,6 +260,12 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /v1/admin/egress/rules/{id}", s.requireAuth(s.handleAdminUpsertRule))
 	s.mux.HandleFunc("DELETE /v1/admin/egress/rules/{id}", s.requireAuth(s.handleAdminDeleteRule))
 	s.mux.HandleFunc("POST /v1/admin/egress/test", s.requireAuth(s.handleAdminEgressTest))
+	s.mux.HandleFunc("GET /v1/admin/resolvers", s.requireAuth(s.handleAdminListResolvers))
+	s.mux.HandleFunc("POST /v1/admin/resolvers", s.requireAuth(s.handleAdminCreateResolver))
+	s.mux.HandleFunc("PUT /v1/admin/resolvers/default", s.requireAuth(s.handleAdminSetDefaultKeyResolver))
+	s.mux.HandleFunc("PUT /v1/admin/resolvers/{id}", s.requireAuth(s.handleAdminUpdateResolver))
+	s.mux.HandleFunc("DELETE /v1/admin/resolvers/{id}", s.requireAuth(s.handleAdminDeleteResolver))
+	s.mux.HandleFunc("POST /v1/admin/resolvers/test", s.requireAuth(s.handleAdminTestResolver))
 	s.mux.HandleFunc("GET /v1/admin/api-tokens", s.requireAuth(s.handleAdminListAPITokens))
 	s.mux.HandleFunc("POST /v1/admin/api-tokens", s.requireAuth(s.handleAdminCreateAPIToken))
 	s.mux.HandleFunc("PUT /v1/admin/api-tokens/{id}", s.requireAuth(s.handleAdminUpdateAPIToken))
@@ -734,6 +740,12 @@ var adminTokenRouteScopes = map[string]admintoken.Scope{
 	"PUT /v1/admin/egress/rules/{id}":          admintoken.ScopeWrite,
 	"DELETE /v1/admin/egress/rules/{id}":       admintoken.ScopeDelete,
 	"POST /v1/admin/egress/test":               admintoken.ScopeRefresh,
+	"GET /v1/admin/resolvers":                  admintoken.ScopeRead,
+	"POST /v1/admin/resolvers":                 admintoken.ScopeWrite,
+	"PUT /v1/admin/resolvers/default":          admintoken.ScopeWrite,
+	"PUT /v1/admin/resolvers/{id}":             admintoken.ScopeWrite,
+	"DELETE /v1/admin/resolvers/{id}":          admintoken.ScopeDelete,
+	"POST /v1/admin/resolvers/test":            admintoken.ScopeRefresh,
 }
 
 var sessionOnlyAdminRoutes = map[string]struct{}{

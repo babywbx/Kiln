@@ -18,17 +18,18 @@ const BLANK = {
   user_agent: "", headers: {}, restart_on_failure: false, prefer_height: 0,
   upgrade_insecure_redirects: false,
   preferred_audio_languages: [], selection: { video: { mode: "auto" }, audio: { mode: "auto" }, subtitles: { mode: "auto" } },
-  packager: "", epg_id: "", epg_name: "", epg_source: "",
+  packager: "", resolver: "", epg_id: "", epg_name: "", epg_source: "",
 };
 
 export async function renderChannelDetail(ctx) {
   const isNew = !ctx.id && ctx.query.get("new") === "1";
-  const [, detail, matchData, sourceData, egressData] = await Promise.all([
+  const [, detail, matchData, sourceData, egressData, resolversData] = await Promise.all([
     loadCatalog({ signal: ctx.signal }),
     isNew ? null : endpoints.channel(ctx.id, ctx.signal),
     endpoints.epgMatches(ctx.signal),
     endpoints.epgSources(ctx.signal),
     endpoints.egress(ctx.signal),
+    endpoints.resolvers(ctx.signal),
     refreshStatus(),
   ]);
   if (!ctx.alive()) return frag();
@@ -48,7 +49,7 @@ export async function renderChannelDetail(ctx) {
   const editor = buildEditor(ctx, channel, revision, isNew, epg, {
     ...(detail?.egress_binding || { mode: "auto" }),
     profiles: (egressData?.proxies || []).filter((profile) => !profile.disabled),
-  });
+  }, resolversData?.resolvers || []);
   return frag(
     pageHead(isNew ? vt("channels.add") : channel.title || channel.id, vt(isNew ? "channel.newDescription" : "channel.editDescription"), [
       linkButton(vt("channel.all"), "/admin/channels", { iconName: "chevron-left" }),
@@ -106,7 +107,7 @@ function buildPicker(currentID, isNew) {
   );
 }
 
-function buildEditor(ctx, channel, revision, isNew, epg, egress) {
+function buildEditor(ctx, channel, revision, isNew, epg, egress, resolvers = []) {
   const form = h("form", { class: "channel-form", novalidate: true });
 
   const idInput = input("id", channel.id, {
@@ -130,6 +131,7 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress) {
     required: true,
     placeholder: "https://example.com/live/channel/index.m3u8",
   });
+  const resolverSelect = select("resolver", resolverChoices(resolvers, channel.resolver), channel.resolver || "");
 
   const ingressSelect = select("ingress", [["hls", "HLS（.m3u8）"], ["dash", "DASH（.mpd）"]], channel.ingress);
   const strategy = channel.autostart ? (channel.on_demand ? "prewarm" : "persistent") : "ondemand";
@@ -383,6 +385,7 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress) {
     egressSelect, quickProxyName, quickProxyURL,
     videoSelect, audioSelect, subtitleSelect, videoCustom, audioCustom, subtitleCustom,
   ].forEach((control) => control.addEventListener("input", markProbeStale));
+  resolverSelect.addEventListener("change", markProbeStale);
 
   const packagerField = field(vt("channel.packager"), packagerSelect, vt("channel.packagerHint"));
   const syncIngress = () => {
@@ -424,6 +427,7 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress) {
       source_url: source.sourceURL,
       upstream: source.upstream,
       path: source.path,
+      resolver: resolverSelect.value,
       ingress,
       disabled: Boolean(channel.disabled),
       on_demand: strategyValue !== "persistent",
@@ -561,6 +565,7 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress) {
       h("div", { class: "form-grid" },
         h("div", { class: "span-all stack" },
           field(vt("channel.sourceURL"), sourceInput, vt("channel.sourceHint")),
+          field(vt("channel.resolver"), resolverSelect, vt("channel.resolverHint")),
           h("div", { class: "panel egress-picker" },
             h("div", { class: "form-grid" },
               field(vt("channel.egress"), egressSelect, vt("channel.egressHint")),
@@ -652,6 +657,22 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress) {
   );
 
   return h("div", { class: "editor" }, buildCommandBar(ctx, channel, revision, isNew), card({ body: form, flush: true }), buildDangerZone(ctx, channel, revision, isNew));
+}
+
+function resolverChoices(resolvers, current) {
+  const active = (resolvers || []).filter((item) => !item.disabled);
+  const choices = [
+    ["", vt("channel.resolverNone")],
+    ...active.map((item) => {
+      const stages = [item.source_url ? vt("resolver.stageSource") : "", item.key_url ? vt("resolver.stageKey") : ""].filter(Boolean).join(" + ");
+      const title = item.name ? `${item.id} · ${item.name}` : item.id;
+      return [item.id, stages ? `${title}（${stages}）` : title];
+    }),
+  ];
+  if (current && !active.some((item) => item.id === current)) {
+    choices.push([current, vt("channel.resolverUnavailable", { id: current })]);
+  }
+  return choices;
 }
 
 function epgSourceChoices(sources, current) {

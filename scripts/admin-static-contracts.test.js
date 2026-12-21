@@ -5,11 +5,12 @@ import { expectedPublicBaseScheme } from "../modules/httpserver/admin/assets/cor
 import { lucideIcons } from "../modules/httpserver/admin/assets/third_party/lucide-icons.mjs";
 import { listAdminJSFiles, readAsset, readRepoFile } from "./helpers/admin-test-harness.mjs";
 
-const [app, css, i18n, viewI18n, egressStatus, kit, overlay, overview, channels, detail, egressView, settings, accessView, apiTokensView, probeGo, dockerfile, demo, jsFiles] = await Promise.all([
+const [app, css, i18n, viewI18n, egressStatus, kit, overlay, overview, channels, detail, egressView, settings, accessView, apiTokensView, resolversView, probeGo, dockerfile, demo, jsFiles] = await Promise.all([
   readAsset("app.js"), readAsset("app.css"), readAsset("core/i18n.js"), readAsset("core/view-i18n.js"),
   readAsset("core/egress-status.js"), readAsset("ui/kit.js"), readAsset("ui/overlay.js"),
   readAsset("views/overview.js"), readAsset("views/channels.js"), readAsset("views/channel-detail.js"),
   readAsset("views/egress.js"), readAsset("views/settings.js"), readAsset("views/access.js"), readAsset("views/api-tokens.js"),
+  readAsset("views/resolvers.js"),
   readRepoFile("modules/httpserver/egress_probe.go"), readRepoFile("deploy/docker/Dockerfile"), readRepoFile("scripts/demo-admin-ui.mjs"),
   listAdminJSFiles(),
 ]);
@@ -42,7 +43,7 @@ test("setBusy swaps and restores the icon at its recorded size", () => {
 
 const centeredCopy = [
   [i18n, ["error.tryAgain", "egress.proxy.emptyDescription", "egress.rule.emptyDescription", "epg.emptySourcesDescription", "epg.match.emptyDescription", "overview.session.emptyDescription"]],
-  [viewI18n, ["access.emptyLogsHint", "access.emptyTokensHint", "apiToken.auditEmptyHint", "apiToken.emptyHint", "channel.dormantHint", "channel.noCandidatesHint", "channel.noLogosHint", "channels.emptyHint", "channels.noMatchHint"]],
+  [viewI18n, ["access.emptyLogsHint", "access.emptyTokensHint", "apiToken.auditEmptyHint", "apiToken.emptyHint", "channel.dormantHint", "channel.noCandidatesHint", "channel.noLogosHint", "channels.emptyHint", "channels.noMatchHint", "resolver.emptyHint"]],
 ];
 
 test("copy rendered inside centered empty states carries no sentence-final period", () => {
@@ -376,4 +377,15 @@ test("compact sidebar keeps a stable icon inside a full-width toggle surface", (
   assert.match(compactToggle[1], /\bjustify-content:\s*center/);
   assert.match(app, /icon\("panel-left-close",\s*18\)[\s\S]*icon\("panel-left-open",\s*18\)/);
   assert.doesNotMatch(css, /\.is-compact\s+\.sidebar-toggle\s+\.icon\s*\{[^}]*transform:/);
+});
+
+test("resolvers card, channel resolver selector, selective M3U export, and startup diagnostics are wired", () => {
+  assert.match(settings, /resolversCard\(ctx,\s*resolversData,\s*egressData\)/);
+  assert.match(resolversView, /endpoints\.setDefaultKeyResolver/);
+  assert.match(resolversView, /endpoints\.testResolver/);
+  assert.match(detail, /resolver:\s*resolverSelect\.value/);
+  assert.match(detail, /resolverSelect\.addEventListener\("change",\s*markProbeStale\)/);
+  assert.match(channels, /endpoints\.exportM3U\(payload\)/);
+  assert.match(overview, /session\.packager\?\.first_playable_ms/);
+  assert.match(overview, /session\?\.failure_stage \|\| session\?\.failure_category/);
 });

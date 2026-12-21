@@ -1,6 +1,6 @@
 import { h, icon } from "/admin/assets/core/dom.js";
 import { modalLifecycle } from "/admin/assets/core/modal-lifecycle.js";
-import { apiErrorMessage, vt } from "/admin/assets/core/view-i18n.js";
+import { apiErrorMessage, vt } from "/admin/assets/core/ui-copy.js";
 import { button } from "/admin/assets/ui/kit.js";
 
 const TOAST_MS = 4200;

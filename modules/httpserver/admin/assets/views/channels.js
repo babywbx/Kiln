@@ -2,7 +2,7 @@ import { frag, h, icon } from "/admin/assets/core/dom.js";
 import { endpoints } from "/admin/assets/core/api.js";
 import { invalidateCatalog, loadCatalog, refreshStatus, sessionFor, sourceURL, store } from "/admin/assets/core/store.js";
 import { vt } from "/admin/assets/core/view-i18n.js";
-import { badge, button, card, channelCell, emptyState, field, iconButton, input, linkButton, notice, pageHead, runModeLabel, setBusy, stateBadge } from "/admin/assets/ui/kit.js";
+import { badge, button, card, channelCell, emptyState, field, iconButton, input, linkButton, notice, pageHead, runModeLabel, select, setBusy, stateBadge } from "/admin/assets/ui/kit.js";
 import { closeModal, confirmDialog, openModal, toast, toastError } from "/admin/assets/ui/overlay.js";
 import { matchBadge, matchMap } from "/admin/assets/views/epg.js";
 import { previewChannel } from "/admin/assets/views/preview.js";
@@ -27,12 +27,29 @@ export async function renderChannels(ctx) {
   const epgCell = (channel) =>
     channel.disabled ? h("span", { class: "muted", text: "—" }) : matchBadge(matches.get(channel.id)?.status);
   let query = "";
+  let selectedGroup = "";
   let matched = null;
   let searchable = null;
   let searchDocs = null;
   let romanizeToken = 0;
   const filter = input("filter", "", { placeholder: vt("channels.filter"), type: "search" });
   filter.setAttribute("aria-label", vt("channels.filterAria"));
+
+  const distinctGroups = [...new Set(store.channels.map((ch) => (ch.group || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const hasUngrouped = store.channels.some((ch) => !(ch.group || "").trim());
+  const groupChoices = [
+    ["", vt("channels.groupAll")],
+    ...distinctGroups.map((g) => [`group:${g}`, g]),
+    ...(distinctGroups.length && hasUngrouped ? [["__ungrouped__", vt("channels.groupUngrouped")]] : []),
+  ];
+  const groupSelect = select("group_filter", groupChoices, "");
+  groupSelect.setAttribute("aria-label", vt("channels.groupAria"));
+  const matchesGroup = (channel) => {
+    if (!selectedGroup) return true;
+    const g = (channel.group || "").trim();
+    if (selectedGroup === "__ungrouped__") return g === "";
+    return `group:${g}` === selectedGroup;
+  };
 
   const count = h("span", { class: "muted", text: "" });
   const tbody = h("tbody");
@@ -216,14 +233,16 @@ export async function renderChannels(ctx) {
 
   const clearFilter = () => {
     filter.value = "";
+    groupSelect.value = "";
     query = "";
+    selectedGroup = "";
     matched = null;
     romanizeToken += 1;
     applyFilter();
   };
 
   const makeEmpty = () =>
-    query
+    (query || selectedGroup)
       ? emptyState(vt("channels.noMatch"), vt("channels.noMatchHint"), button(vt("channels.clearFilter"), { onClick: clearFilter }))
       : emptyState(vt("channels.empty"), vt("channels.emptyHint"), linkButton(vt("channels.add"), "/admin/channels?new=1", { kind: "primary", iconName: "plus" }));
 
@@ -254,10 +273,11 @@ export async function renderChannels(ctx) {
       buildTable();
     }
 
-    const locked = Boolean(query.trim());
+    const locked = Boolean(query.trim() || selectedGroup);
     let shown = 0;
     for (const entry of entries) {
-      const visible = matched ? matched.has(entry.channel.id) : matchesQuery(entry.channel, query);
+      const textMatch = matched ? matched.has(entry.channel.id) : matchesQuery(entry.channel, query);
+      const visible = textMatch && matchesGroup(entry.channel);
       if (visible) shown += 1;
       if (entry.tr) entry.tr.hidden = !visible;
       if (entry.card) entry.card.hidden = !visible;
@@ -265,9 +285,9 @@ export async function renderChannels(ctx) {
       if (entry.down) entry.down.disabled = locked || entry.index === entries.length - 1;
     }
 
-    count.textContent = query ? vt("channels.countFiltered", { shown, total: entries.length }) : vt("common.channels", { count: entries.length });
+    count.textContent = (query || selectedGroup) ? vt("channels.countFiltered", { shown, total: entries.length }) : vt("common.channels", { count: entries.length });
 
-    const kind = query ? "filtered" : "blank";
+    const kind = (query || selectedGroup) ? "filtered" : "blank";
     if (!shown && emptyKind !== kind) {
       emptyKind = kind;
       emptyCell.replaceChildren(makeEmpty());
@@ -328,6 +348,11 @@ export async function renderChannels(ctx) {
     romanizeFilter();
   });
 
+  groupSelect.addEventListener("change", () => {
+    selectedGroup = groupSelect.value;
+    applyFilter();
+  });
+
   const onLayoutChange = () => applyFilter();
   mobileMedia.addEventListener("change", onLayoutChange);
   ctx.onDispose(() => mobileMedia.removeEventListener("change", onLayoutChange));
@@ -335,17 +360,133 @@ export async function renderChannels(ctx) {
   applyFilter();
   ctx.watchStatus(repaintStates);
 
-  const exportM3U = async () => {
-    try {
-      const content = await endpoints.exportM3U();
-      const url = URL.createObjectURL(new Blob([content], { type: "application/vnd.apple.mpegurl" }));
-      const anchor = h("a", { href: url, download: "kiln-playlist.m3u" });
-      anchor.click();
-      setTimeout(() => URL.revokeObjectURL(url), 0);
-      toast(vt("channels.exportedM3U"), vt("channels.exportedM3UHint"));
-    } catch (error) {
-      toastError(error, vt("channels.exportFailed"));
+  const downloadPlaylistBlob = (content) => {
+    const url = URL.createObjectURL(new Blob([content], { type: "application/vnd.apple.mpegurl" }));
+    const anchor = h("a", { href: url, download: "kiln-playlist.m3u" });
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  };
+
+  const openExportModal = () => {
+    const enabledChannels = store.channels.filter((ch) => !ch.disabled);
+    if (!enabledChannels.length) {
+      toast(vt("export.emptySelection"), vt("export.emptySelectionHint"), "danger");
+      return;
     }
+    const enabledGroups = [...new Set(enabledChannels.map((ch) => (ch.group || "").trim()))].sort((a, b) => a.localeCompare(b));
+    const initialGroup = selectedGroup === "__ungrouped__"
+      ? ""
+      : selectedGroup.startsWith("group:") ? selectedGroup.slice(6) : (enabledGroups[0] ?? "");
+    const initialScope = selectedGroup && enabledGroups.includes(initialGroup) ? "group" : "all";
+
+    const scopeChoices = [
+      ["all", vt("export.scopeAll", { count: enabledChannels.length })],
+      ...(enabledGroups.length > 1 || (enabledGroups.length === 1 && enabledGroups[0] !== "")
+        ? [["group", vt("export.scopeGroup")]]
+        : []),
+      ["selected", vt("export.scopeSelected")],
+    ];
+    const scopeSelect = select("export_scope", scopeChoices, scopeChoices.some(([v]) => v === initialScope) ? initialScope : "all");
+    const exportGroupSelect = select(
+      "export_group",
+      enabledGroups.map((g) => [g, g || vt("channels.groupUngrouped")]),
+      enabledGroups.includes(initialGroup) ? initialGroup : (enabledGroups[0] ?? ""),
+    );
+    const groupField = field(vt("export.groupLabel"), exportGroupSelect);
+
+    const checks = new Map();
+    const selectedSummary = h("small", { class: "muted", text: "" });
+    const updateCount = () => {
+      let n = 0;
+      for (const box of checks.values()) {
+        if (box.checked) n += 1;
+      }
+      selectedSummary.textContent = vt("export.selectedCount", { count: n });
+    };
+    const channelRows = enabledChannels.map((ch) => {
+      const box = h("input", { type: "checkbox", checked: matchesGroup(ch) });
+      box.addEventListener("change", updateCount);
+      checks.set(ch.id, box);
+      return h(
+        "label",
+        { class: "check-row" },
+        box,
+        h(
+          "span",
+          {},
+          h("strong", { text: ch.title || ch.id }),
+          h("small", { class: "mono muted", text: ch.group ? `${ch.id} · ${ch.group}` : ch.id }),
+        ),
+      );
+    });
+    updateCount();
+
+    const setAllChecks = (checked) => {
+      for (const box of checks.values()) box.checked = checked;
+      updateCount();
+    };
+    const pickerPanel = h(
+      "div",
+      { class: "stack" },
+      h(
+        "div",
+        { class: "inline-row" },
+        h("strong", { text: vt("export.channelsLabel") }),
+        selectedSummary,
+        button(vt("export.selectAll"), { size: "small", onClick: () => setAllChecks(true) }),
+        button(vt("export.clearAll"), { size: "small", onClick: () => setAllChecks(false) }),
+      ),
+      h("div", { class: "check-list" }, ...channelRows),
+    );
+
+    const syncExportMode = () => {
+      groupField.hidden = scopeSelect.value !== "group";
+      pickerPanel.hidden = scopeSelect.value !== "selected";
+    };
+    scopeSelect.addEventListener("change", syncExportMode);
+    syncExportMode();
+
+    const downloadBtn = button(vt("export.download"), {
+      kind: "primary",
+      iconName: "download",
+      onClick: async () => {
+        let payload = {};
+        if (scopeSelect.value === "group") {
+          payload = { group: exportGroupSelect.value };
+        } else if (scopeSelect.value === "selected") {
+          const ids = [...checks.entries()].filter(([, box]) => box.checked).map(([id]) => id);
+          if (!ids.length) {
+            toast(vt("export.emptySelection"), vt("export.emptySelectionHint"), "danger");
+            return;
+          }
+          payload = { channel_ids: ids };
+        }
+        setBusy(downloadBtn, true);
+        try {
+          const content = await endpoints.exportM3U(payload);
+          downloadPlaylistBlob(content);
+          closeModal();
+          toast(vt("channels.exportedM3U"), vt("channels.exportedM3UHint"));
+        } catch (error) {
+          toastError(error, vt("channels.exportFailed"));
+          setBusy(downloadBtn, false);
+        }
+      },
+    });
+
+    openModal({
+      title: vt("export.title"),
+      description: vt("export.description"),
+      body: h(
+        "div",
+        { class: "stack" },
+        field(vt("export.scope"), scopeSelect),
+        groupField,
+        pickerPanel,
+        notice(vt("export.securityNotice"), "info", "shield-check"),
+      ),
+      actions: [button(vt("common.cancel"), { onClick: closeModal }), downloadBtn],
+    });
   };
 
   return frag(
@@ -353,10 +494,10 @@ export async function renderChannels(ctx) {
       button(vt("channels.enableAll"), { iconName: "power", disabled: !store.channels.length, onClick: () => setAll(ctx, false) }),
       button(vt("channels.disableAll"), { iconName: "ban", disabled: !store.channels.length, onClick: () => setAll(ctx, true) }),
       button(vt("channels.importM3U"), { iconName: "upload", onClick: () => openImportModal(ctx) }),
-      button(vt("channels.exportM3U"), { iconName: "download", disabled: !store.channels.length, onClick: exportM3U }),
+      button(vt("channels.exportM3U"), { iconName: "download", disabled: !store.channels.length, onClick: openExportModal }),
       linkButton(vt("channels.add"), "/admin/channels?new=1", { kind: "primary", iconName: "plus" }),
     ]),
-    h("div", { class: "toolbar" }, h("div", { class: "search-field" }, icon("search", 18), filter), count),
+    h("div", { class: "toolbar" }, h("div", { class: "search-field" }, icon("search", 18), filter), distinctGroups.length ? groupSelect : null, count),
     card({
       body: frag(h("div", { class: "desktop-only" }, h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, h("tr", {}, ["channel", "source", "format", "runMode", "epg", "status", ""].map((key) => h("th", { text: key ? vt(`channels.header.${key}`) : "" })))), tbody))), h("div", { class: "mobile-only" }, cards)),
       flush: true,

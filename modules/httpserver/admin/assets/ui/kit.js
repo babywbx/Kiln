@@ -1,5 +1,5 @@
 import { h, icon, initials } from "/admin/assets/core/dom.js";
-import { vt } from "/admin/assets/core/view-i18n.js";
+import { vt } from "/admin/assets/core/ui-copy.js";
 
 export function button(label, options = {}) {
   const { kind = "secondary", size = "", type = "button", onClick, disabled = false, iconName = "", trailingIcon = "" } = options;

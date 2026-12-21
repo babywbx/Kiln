@@ -15,41 +15,45 @@ import { SECTIONS, configureRouter, isDirty, markDirty, navigate, registerRoute,
 import { button, emptyState, pageHead } from "/admin/assets/ui/kit.js";
 import { attachMenu, closeModal, confirmDialog, toast } from "/admin/assets/ui/overlay.js";
 import { brandMark, renderLogin } from "/admin/assets/views/login.js";
-import { renderOverview } from "/admin/assets/views/overview.js";
-import { renderChannels } from "/admin/assets/views/channels.js";
-import { renderChannelDetail } from "/admin/assets/views/channel-detail.js";
-import { renderEPG } from "/admin/assets/views/epg.js";
-import { renderAccess } from "/admin/assets/views/access.js";
-import { renderEgress } from "/admin/assets/views/egress.js";
-import { configureSettingsActions, openAccountSettings, openLanguageSettings, renderSettings } from "/admin/assets/views/settings.js";
 
 const root = document.getElementById("root");
 const skipLink = document.querySelector(".skip-link");
 const compactMedia = matchMedia("(max-width: 1080px)");
 const LOGOUT_EVENT_KEY = "kiln.admin.logout";
 let shell = null;
+let settingsViewPromise = null;
 
-registerRoute("overview", renderOverview);
-registerRoute("channels", (ctx) => (ctx.id || ctx.query.get("new") === "1" ? renderChannelDetail(ctx) : renderChannels(ctx)));
-registerRoute("epg", renderEPG);
-registerRoute("access", renderAccess);
-registerRoute("egress", renderEgress);
-registerRoute("settings", renderSettings);
+function loadSettingsView() {
+  settingsViewPromise ??= import("/admin/assets/views/settings.js").then((mod) => {
+    mod.configureSettingsActions({
+      onAccountUpdated: async () => {
+        shell?.paintAccount();
+        for (const label of document.querySelectorAll("[data-account-username]")) label.textContent = store.me?.username || "—";
+        if (!isDirty()) await renderRoute().catch(showRouteError);
+      },
+      onLocaleChanged: async (locale) => {
+        if (isDirty() && !(await onBeforeLeave())) return false;
+        markDirty(false);
+        i18n.setLocale(locale);
+        await showApp();
+        return true;
+      },
+    });
+    return mod;
+  });
+  return settingsViewPromise;
+}
 
-configureSettingsActions({
-  onAccountUpdated: async () => {
-    shell?.paintAccount();
-    for (const label of document.querySelectorAll("[data-account-username]")) label.textContent = store.me?.username || "—";
-    if (!isDirty()) await renderRoute().catch(showRouteError);
-  },
-  onLocaleChanged: async (locale) => {
-    if (isDirty() && !(await onBeforeLeave())) return false;
-    markDirty(false);
-    i18n.setLocale(locale);
-    await showApp();
-    return true;
-  },
-});
+registerRoute("overview", (ctx) => import("/admin/assets/views/overview.js").then((m) => m.renderOverview(ctx)));
+registerRoute("channels", (ctx) =>
+  ctx.id || ctx.query.get("new") === "1"
+    ? import("/admin/assets/views/channel-detail.js").then((m) => m.renderChannelDetail(ctx))
+    : import("/admin/assets/views/channels.js").then((m) => m.renderChannels(ctx)),
+);
+registerRoute("epg", (ctx) => import("/admin/assets/views/epg.js").then((m) => m.renderEPG(ctx)));
+registerRoute("access", (ctx) => import("/admin/assets/views/access.js").then((m) => m.renderAccess(ctx)));
+registerRoute("egress", (ctx) => import("/admin/assets/views/egress.js").then((m) => m.renderEgress(ctx)));
+registerRoute("settings", (ctx) => loadSettingsView().then((m) => m.renderSettings(ctx)));
 
 function sectionLabel(section) {
   const key = `nav.${section}`;
@@ -163,8 +167,8 @@ function buildShell() {
   const node = h("div", { class: "shell" }, scrim, sidebar, h("div", { class: "column" }, topbar, main));
 
   const accountMenu = attachMenu(accountButton, [
-    { label: i18n.t("shell.accountSettings"), icon: "user-round-cog", onSelect: openAccountSettings },
-    { label: i18n.t("shell.language"), icon: "languages", onSelect: openLanguageSettings },
+    { label: i18n.t("shell.accountSettings"), icon: "user-round-cog", onSelect: () => loadSettingsView().then((m) => m.openAccountSettings()) },
+    { label: i18n.t("shell.language"), icon: "languages", onSelect: () => loadSettingsView().then((m) => m.openLanguageSettings()) },
     { label: i18n.t("shell.signOut"), icon: "log-out", tone: "danger", onSelect: () => logout(true) },
   ]);
 
@@ -339,17 +343,31 @@ async function bootstrap() {
     if (event.key === LOGOUT_EVENT_KEY) finishLogout(false, true, false);
   });
 
-  fetch("/", { headers: { Accept: "application/json" }, cache: "no-store" })
-    .then((response) => (response.ok ? response.json() : null))
-    .then((data) => {
-      if (data?.version) store.version = data.version;
-    })
-    .catch(() => {});
+  const fetchVersion = () => {
+    fetch("/", { headers: { Accept: "application/json" }, cache: "no-store" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (data?.version) store.version = data.version;
+      })
+      .catch(() => {});
+  };
 
   if (!hasSession()) {
-    await requestSharedSession();
-    if (!hasSession()) return showLogin();
+    showLogin();
+    setTimeout(fetchVersion, 0);
+    requestSharedSession().then(async (adopted) => {
+      if (!adopted || shell || !hasSession()) return;
+      try {
+        store.me = await endpoints.me();
+        if (store.me?.role === "admin" && !shell) await showApp();
+      } catch {
+        clearSession({ broadcast: false });
+      }
+    });
+    return;
   }
+
+  fetchVersion();
 
   try {
     store.me = await endpoints.me();

@@ -6,6 +6,7 @@ import { expectedPublicBaseScheme } from "/admin/assets/core/tls-settings.js";
 import { badge, button, card, field, input, notice, pageHead, select, setBusy } from "/admin/assets/ui/kit.js";
 import { closeModal, openModal, toast } from "/admin/assets/ui/overlay.js";
 import { adminAPITokensCard } from "/admin/assets/views/api-tokens.js";
+import { resolversCard } from "/admin/assets/views/resolvers.js";
 
 const passwordEncoder = new TextEncoder();
 const controlCharacter = /\p{Cc}/u;
@@ -23,10 +24,12 @@ export function configureSettingsActions(actions = {}) {
 }
 
 export async function renderSettings(ctx) {
-  const [data, apiTokens, apiTokenLogs] = await Promise.all([
+  const [data, apiTokens, apiTokenLogs, resolversData, egressData] = await Promise.all([
     endpoints.settings(ctx.signal),
     endpoints.adminAPITokens(ctx.signal),
     endpoints.adminAPITokenLogs(ctx.signal),
+    endpoints.resolvers(ctx.signal),
+    endpoints.egress(ctx.signal),
   ]);
   if (!ctx.alive()) return frag();
 
@@ -196,6 +199,7 @@ export async function renderSettings(ctx) {
       { class: "stack" },
       account,
       adminAPITokensCard(ctx, apiTokens, apiTokenLogs, data.public_base_url),
+      resolversCard(ctx, resolversData, egressData),
       h(
         "div",
         { class: "split" },

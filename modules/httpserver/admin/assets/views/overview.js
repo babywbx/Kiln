@@ -32,10 +32,23 @@ function sessionStateBadge(state) {
   return badge(i18n.t(key, { state: state || "—" }), tone);
 }
 
+function sessionErrorDescription(channelID) {
+  const session = (store.status?.sessions || []).find((item) => item.channel_id === channelID);
+  if (session?.failure_stage || session?.failure_category) {
+    const stage = session.failure_stage || "—";
+    const category = session.failure_category || "—";
+    if (session.upstream_status > 0) {
+      return i18n.t("overview.error.metaWithStatus", { channel: channelID, stage, category, status: session.upstream_status });
+    }
+    return i18n.t("overview.error.meta", { channel: channelID, stage, category });
+  }
+  return i18n.t("overview.error.description", { channel: channelID });
+}
+
 function showSessionError(channelID, message, returnFocusID) {
   openModal({
     title: i18n.t("overview.error.title"),
-    description: i18n.t("overview.error.description", { channel: channelID }),
+    description: sessionErrorDescription(channelID),
     body: h("code", { class: "code-block mono", text: message }),
     actions: [copyButton(message, { size: "" }), button(vt("common.close"), { onClick: closeModal })],
     onClose: () => document.getElementById(returnFocusID)?.focus(),
@@ -170,7 +183,7 @@ export async function renderOverview(ctx) {
 
     const nextSessionKey = sessions.length
       ? sessions
-          .map((item) => `${item.channel_id}\0${item.state || ""}\0${item.mode || ""}\0${item.engine || ""}\0${item.fallback_reason || ""}\0${item.pack_mode || ""}\0${(item.last_error || "").trim()}`)
+          .map((item) => `${item.channel_id}\0${item.state || ""}\0${item.mode || ""}\0${item.engine || ""}\0${item.fallback_reason || ""}\0${item.pack_mode || ""}\0${item.packager?.first_playable_ms || 0}\0${item.failure_stage || ""}\0${item.failure_category || ""}\0${item.upstream_status || 0}\0${(item.last_error || "").trim()}`)
           .join("\n")
       : "";
     if (nextSessionKey === lastSessionKey) return;
@@ -196,6 +209,7 @@ export async function renderOverview(ctx) {
         h("td", { text: (session.mode || "—").toUpperCase() }),
         h("td", { class: "muted truncate", text: engineLabel(session) }),
         h("td", { class: "mono muted truncate", text: session.pack_mode || "—" }),
+        h("td", { class: "mono muted truncate", text: session.packager?.first_playable_ms ? `${session.packager.first_playable_ms} ms` : "—" }),
         errorCell(session),
         h("td", {}, h("div", { class: "row-actions" }, stopButton)),
       );
@@ -207,6 +221,7 @@ export async function renderOverview(ctx) {
       i18n.t("overview.table.type"),
       i18n.t("overview.table.engine"),
       i18n.t("overview.table.packMode"),
+      i18n.t("overview.table.startup"),
       i18n.t("overview.table.lastError"),
       "",
     ], rows));

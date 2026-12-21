@@ -22,6 +22,7 @@ import (
 	"github.com/babywbx/kiln/modules/packager"
 	"github.com/babywbx/kiln/modules/proxyegress"
 	"github.com/babywbx/kiln/modules/pull"
+	"github.com/babywbx/kiln/modules/resolver"
 	"github.com/babywbx/kiln/modules/security"
 	"github.com/babywbx/kiln/modules/store"
 	"github.com/babywbx/kiln/modules/version"
@@ -165,7 +166,9 @@ func (s *Server) handleAdminUpsertChannel(w http.ResponseWriter, r *http.Request
 	ch := request.Channel
 	if id := r.PathValue("id"); id != "" {
 		ch.ID = id
-		if existing, ok := s.deps.Catalog.GetAny(id); ok {
+	}
+	if ch.ID != "" {
+		if existing, ok := s.deps.Catalog.GetAny(ch.ID); ok {
 			if ch.Headers == nil {
 				ch.Headers = map[string]string{}
 			}
@@ -643,34 +646,7 @@ func (s *Server) handleAdminProbeChannel(w http.ResponseWriter, r *http.Request)
 		writeAppErr(w, apperr.ErrNotFound)
 		return
 	}
-	if ch.Ingress != "dash" {
-		src, err := s.deps.Catalog.SourceURL(ch)
-		if err != nil {
-			writeAppErr(w, err)
-			return
-		}
-		start := time.Now()
-		res, err := s.deps.Sessions.Pull().Get(r.Context(), pull.Request{
-			URL: src, HeaderOrigin: src, ChannelID: ch.ID, UserAgent: version.UserAgent(ch.UserAgent), Headers: s.deps.Sessions.HeadersFor(ch),
-			UpgradeInsecureRedirects: s.deps.Cfg.UpgradeInsecureRedirectsFor(ch),
-		})
-		if err != nil {
-			writeAppErr(w, apperr.Wrap(apperr.CodeUpstream, http.StatusBadGateway, "source check failed", err))
-			return
-		}
-		defer res.Body.Close()
-		if res.StatusCode < http.StatusOK || res.StatusCode >= http.StatusBadRequest {
-			writeAppErr(w, apperr.New(apperr.CodeUpstream, http.StatusBadGateway, fmt.Sprintf("upstream returned HTTP %d", res.StatusCode)))
-			return
-		}
-		_, _ = io.CopyN(io.Discard, res.Body, 1024)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": true, "status": res.StatusCode, "content_type": res.ContentType,
-			"final_url": publicURL(res.FinalURL, false), "dur_ms": time.Since(start).Milliseconds(),
-		})
-		return
-	}
-	s.probeSource(w, r, ch, s.deps.Sessions.Pull())
+	s.probeSource(w, r, ch, s.defaultProbePull())
 }
 
 func (s *Server) handleAdminProbeSource(w http.ResponseWriter, r *http.Request) {
@@ -704,13 +680,26 @@ func (s *Server) handleAdminProbeSource(w http.ResponseWriter, r *http.Request) 
 	s.probeSource(w, r, ch, testPull)
 }
 
+func (s *Server) defaultProbePull() *pull.Client {
+	if s.deps.Sessions != nil && s.deps.Sessions.Pull() != nil {
+		return s.deps.Sessions.Pull()
+	}
+	return pull.New(pull.Options{
+		Observe:      s.deps.Observe,
+		Allowed:      s.deps.Cfg.ExplicitAllowedHostSet(),
+		MaxPlaylist:  s.deps.Cfg.Security.MaxPlaylistBytes,
+		Router:       s.deps.Egress,
+		StallTimeout: 15 * time.Second,
+	})
+}
+
 func (s *Server) pullForChannelEgressProbe(request *channelEgressRequest) (*pull.Client, error) {
 	if request == nil {
-		return s.deps.Sessions.Pull(), nil
+		return s.defaultProbePull(), nil
 	}
 	mode := strings.ToLower(strings.TrimSpace(request.Mode))
 	if mode == "" || mode == "auto" {
-		return s.deps.Sessions.Pull(), nil
+		return s.defaultProbePull(), nil
 	}
 	cfg := proxyegress.Config{Default: proxyegress.Direct, PlaylistPolicy: proxyegress.PolicyRewrite}
 	switch mode {
@@ -756,10 +745,24 @@ func (s *Server) probeSource(w http.ResponseWriter, r *http.Request, ch config.C
 		writeAppErr(w, err)
 		return
 	}
+	start := time.Now()
+	resolved := resolver.ResolvedSource{
+		SourceURL: src,
+		UserAgent: ch.UserAgent,
+		Headers:   ch.Headers,
+	}
+	if s.deps.Sessions != nil {
+		var rErr error
+		resolved, rErr = s.deps.Sessions.ResolveChannelSource(r.Context(), ch, src, resolver.ReasonProbe, false)
+		if rErr != nil {
+			writeAppErr(w, rErr)
+			return
+		}
+	}
 	if ch.Ingress != "dash" {
-		start := time.Now()
 		res, err := testPull.Get(r.Context(), pull.Request{
-			URL: src, HeaderOrigin: src, ChannelID: ch.ID, UserAgent: version.UserAgent(ch.UserAgent), Headers: s.deps.Sessions.HeadersFor(ch),
+			URL: resolved.SourceURL, HeaderOrigin: resolved.SourceURL, ChannelID: ch.ID,
+			UserAgent: version.UserAgent(resolved.UserAgent), Headers: resolved.Headers,
 			UpgradeInsecureRedirects: s.deps.Cfg.UpgradeInsecureRedirectsFor(ch),
 		})
 		if err != nil {
@@ -779,25 +782,66 @@ func (s *Server) probeSource(w http.ResponseWriter, r *http.Request, ch config.C
 		})
 		return
 	}
-	start := time.Now()
-	keys := s.deps.Cfg.GlobalKeys()
-	if len(keys) == 0 {
+	var resSvc *resolver.Service
+	if s.deps.Sessions != nil {
+		resSvc = s.deps.Sessions.Resolver()
+	}
+	var keys []config.KeyPair
+	hasKeyRes := false
+	if resSvc != nil {
+		keys = resSvc.AllKnownKeys()
+		hasKeyRes = resSvc.HasKeyResolver(ch)
+	} else {
+		keys = s.deps.Cfg.GlobalKeys()
+	}
+	if len(keys) == 0 && !hasKeyRes && !s.deps.Cfg.Packager.AllowClearDASH {
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "no global keys configured"))
 		return
 	}
 	fetcher := &packager.PullFetcher{
 		Client:                   testPull,
 		ChannelID:                ch.ID,
-		UserAgent:                ch.UserAgent,
-		Headers:                  s.deps.Sessions.HeadersFor(ch),
-		HeaderOrigin:             src,
+		UserAgent:                resolved.UserAgent,
+		Headers:                  resolved.Headers,
+		HeaderOrigin:             resolved.SourceURL,
 		MaxBytes:                 s.deps.Cfg.Packager.MaxSegmentBytes,
 		UpgradeInsecureRedirects: s.deps.Cfg.UpgradeInsecureRedirectsFor(ch),
 	}
-	inspection, err := packager.InspectManifest(r.Context(), fetcher, src, ch.PreferHeight, ch.Selection, keys)
+	inspection, err := packager.InspectManifest(r.Context(), fetcher, resolved.SourceURL, ch.PreferHeight, ch.Selection, keys)
 	if err != nil {
 		writeAppErr(w, apperr.Wrap(apperr.CodeUpstream, http.StatusBadGateway, "source inspection failed", err))
 		return
+	}
+	if inspection.Encrypted && len(inspection.MissingKeyKIDs) > 0 && resSvc != nil && hasKeyRes {
+		if kRes, kErr := resSvc.ResolveKeys(r.Context(), resolver.KeyQuery{
+			Channel:     ch,
+			SourceURL:   resolved.SourceURL,
+			KIDs:        inspection.MissingKeyKIDs,
+			Protections: inspection.Protections,
+			Context:     resolved.Context,
+		}); kErr == nil && len(kRes.Keys) > 0 {
+			resolvedSet := make(map[string]struct{}, len(kRes.Keys))
+			for _, p := range kRes.Keys {
+				resolvedSet[config.NormalizeKID(p.KID)] = struct{}{}
+			}
+			var stillMissing []string
+			for _, kid := range inspection.MissingKeyKIDs {
+				if _, ok := resolvedSet[config.NormalizeKID(kid)]; !ok {
+					stillMissing = append(stillMissing, kid)
+				}
+			}
+			inspection.MissingKeyKIDs = stillMissing
+			if len(stillMissing) == 0 {
+				inspection.KeyStatus = "matched"
+				filteredWarnings := inspection.Warnings[:0]
+				for _, warn := range inspection.Warnings {
+					if warn != "one or more manifest KIDs do not have a configured key" {
+						filteredWarnings = append(filteredWarnings, warn)
+					}
+				}
+				inspection.Warnings = filteredWarnings
+			}
+		}
 	}
 	if s.deps.Cfg.EngineFor(ch) == config.EngineFFmpeg {
 		inspection.NativeSupported = false
@@ -871,7 +915,19 @@ func (s *Server) handleAdminImportM3U(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, 400, err.Error()))
 		return
 	}
+	if req.Apply && s.deps.Sessions != nil {
+		for _, entry := range result.Entries {
+			if entry.Action == catalog.ImportUpdate && entry.SuggestedID != "" {
+				s.deps.Sessions.ReloadChannel(entry.SuggestedID)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+type exportM3URequest struct {
+	ChannelIDs []string `json:"channel_ids,omitempty"`
+	Group      *string  `json:"group,omitempty"`
 }
 
 func (s *Server) handleAdminExportM3U(w http.ResponseWriter, r *http.Request) {
@@ -882,7 +938,77 @@ func (s *Server) handleAdminExportM3U(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, apperr.New(apperr.CodeInternal, http.StatusInternalServerError, "store unavailable"))
 		return
 	}
-	plain, row, err := accesstoken.NewRow("M3U export", "Automatically created by the channel list export", nil)
+	var req exportM3URequest
+	if r.Body != nil {
+		dec := json.NewDecoder(io.LimitReader(r.Body, s.deps.Cfg.Security.MaxBodyBytes))
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "invalid export request"))
+			return
+		}
+	}
+	allChannels, err := s.deps.Catalog.List(false)
+	if err != nil {
+		writeAppErr(w, apperr.Internal(err))
+		return
+	}
+
+	selective := len(req.ChannelIDs) > 0 || req.Group != nil
+	channels := allChannels
+	var scopedIDs []string
+	tokenName := "M3U export"
+	tokenNote := "Automatically created by the channel list export"
+
+	if selective {
+		var wantedIDs map[string]struct{}
+		if len(req.ChannelIDs) > 0 {
+			wantedIDs = make(map[string]struct{}, len(req.ChannelIDs))
+			for _, rawID := range req.ChannelIDs {
+				trimmed := strings.TrimSpace(rawID)
+				if trimmed != "" {
+					wantedIDs[trimmed] = struct{}{}
+				}
+			}
+			if len(wantedIDs) == 0 {
+				writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "channel_ids must not be empty"))
+				return
+			}
+		}
+		var targetGroup string
+		filterGroup := req.Group != nil
+		if filterGroup {
+			targetGroup = strings.TrimSpace(*req.Group)
+		}
+		filtered := make([]config.Channel, 0, len(allChannels))
+		for _, ch := range allChannels {
+			if wantedIDs != nil {
+				if _, ok := wantedIDs[ch.ID]; !ok {
+					continue
+				}
+			}
+			if filterGroup && strings.TrimSpace(ch.Group) != targetGroup {
+				continue
+			}
+			filtered = append(filtered, ch)
+			scopedIDs = append(scopedIDs, ch.ID)
+		}
+		if len(filtered) == 0 {
+			writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "no enabled channels matched export selection"))
+			return
+		}
+		channels = filtered
+		if filterGroup && wantedIDs == nil {
+			label := targetGroup
+			if label == "" {
+				label = "ungrouped"
+			}
+			tokenName = "M3U export (" + label + ")"
+		} else {
+			tokenName = fmt.Sprintf("M3U export (%d channels)", len(scopedIDs))
+		}
+		tokenNote = "Automatically created by selective channel list export"
+	}
+
+	plain, row, err := accesstoken.NewRow(tokenName, tokenNote, scopedIDs)
 	if err != nil {
 		writeAppErr(w, apperr.Internal(err))
 		return
@@ -891,18 +1017,11 @@ func (s *Server) handleAdminExportM3U(w http.ResponseWriter, r *http.Request) {
 		writeAppErr(w, apperr.Internal(err))
 		return
 	}
-	channels, err := s.deps.Catalog.List(false)
-	if err != nil {
-		_ = s.deps.Store.DeleteAccessToken(row.ID)
-		writeAppErr(w, apperr.Internal(err))
-		return
-	}
 	base := s.deps.Catalog.PublicBase()
 	epgURL := ""
 	if s.epgActive() {
 		epgURL = epgPublicURL(base)
 	}
-	// Uses a scoped access token; never embed the admin token.
 	body := s.deps.Catalog.M3U(channels, base, "/p/"+plain+"/play/", "", epgURL)
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="kiln-playlist.m3u"`)
