@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 
 const (
 	maxResponseBytes    = 256 << 10
+	maxContextBytes     = 16 << 10
 	defaultSourceTTL    = 10 * time.Minute
 	minSourceTTL        = 5 * time.Second
 	maxSourceTTL        = 24 * time.Hour
@@ -41,9 +43,7 @@ const (
 const (
 	ReasonStartup      = "startup"
 	ReasonAuthRejected = "auth_rejected"
-	ReasonExpired      = "expired"
 	ReasonProbe        = "probe"
-	ReasonReresolve    = "reresolve"
 )
 
 type Options struct {
@@ -89,12 +89,11 @@ type ResolvedSource struct {
 }
 
 type KeyQuery struct {
-	Channel      config.Channel
-	SourceURL    string
-	KIDs         []string
-	Protections  []mpd.ProtectionInfo
-	Context      json.RawMessage
-	ForceRefresh bool
+	Channel     config.Channel
+	SourceURL   string
+	KIDs        []string
+	Protections []mpd.ProtectionInfo
+	Context     json.RawMessage
 }
 
 type KeyResult struct {
@@ -141,7 +140,10 @@ type Service struct {
 	keysFile     string
 	now          func() time.Time
 
-	snap atomic.Pointer[profileSnapshot]
+	snap     atomic.Pointer[profileSnapshot]
+	reloadMu sync.Mutex
+	srcGen   atomic.Uint64
+	keyGen   atomic.Uint64
 
 	staticSnap     atomic.Pointer[staticKeySnap]
 	staticMu       sync.Mutex
@@ -187,7 +189,7 @@ func New(opts Options) *Service {
 	s.storeStaticKeys(opts.StaticKeys, time.Time{})
 	if s.keysFile != "" {
 		if len(opts.StaticKeys) == 0 {
-			_ = s.ReloadKeysFile()
+			_ = s.reloadKeysFile()
 		} else if fi, err := os.Stat(s.keysFile); err == nil {
 			s.storeStaticKeys(opts.StaticKeys, fi.ModTime())
 			s.lastKeysStatAt.Store(nowFn().UnixNano())
@@ -220,7 +222,7 @@ func (s *Service) storeStaticKeys(pairs []config.KeyPair, modTime time.Time) {
 	})
 }
 
-func (s *Service) ReloadKeysFile() error {
+func (s *Service) reloadKeysFile() error {
 	if s.keysFile == "" {
 		return nil
 	}
@@ -259,13 +261,14 @@ func (s *Service) maybeRefreshKeysFile() {
 	if cur != nil && !cur.modTime.IsZero() && fi.ModTime().Equal(cur.modTime) {
 		return
 	}
-	_ = s.ReloadKeysFile()
+	_ = s.reloadKeysFile()
 }
 
 func (s *Service) Reload(profiles []config.ResolverProfile, defaultKeyResolver string, trustProxyDNS bool) {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
 	byID := make(map[string]config.ResolverProfile, len(profiles))
 	list := make([]config.ResolverProfile, 0, len(profiles))
-	clients := make(map[string]*http.Client, len(profiles)+2)
 	for _, p := range profiles {
 		p = config.NormalizeResolverProfile(p)
 		if p.ID == "" {
@@ -276,10 +279,45 @@ func (s *Service) Reload(profiles []config.ResolverProfile, defaultKeyResolver s
 		}
 		byID[p.ID] = p
 		list = append(list, p)
-		if _, ok := clients[p.Proxy]; !ok {
-			if client, err := s.buildHTTPClient(p.Proxy, trustProxyDNS); err == nil {
-				clients[p.Proxy] = client
-			}
+	}
+	s.swapSnapshot(&profileSnapshot{
+		byID:               byID,
+		list:               list,
+		defaultKeyResolver: strings.TrimSpace(defaultKeyResolver),
+		clients:            s.buildClients(list, trustProxyDNS),
+		trustProxyDNS:      trustProxyDNS,
+	})
+	s.srcMu.Lock()
+	s.srcGen.Add(1)
+	clear(s.srcCache)
+	s.srcMu.Unlock()
+	s.dynMu.Lock()
+	s.keyGen.Add(1)
+	emptyDyn := make(map[string]dynamicKeyEntry)
+	s.dynSnap.Store(&emptyDyn)
+	s.dynMu.Unlock()
+}
+
+func (s *Service) RefreshTransports() {
+	s.reloadMu.Lock()
+	defer s.reloadMu.Unlock()
+	cur := s.snap.Load()
+	if cur == nil {
+		return
+	}
+	next := *cur
+	next.clients = s.buildClients(cur.list, cur.trustProxyDNS)
+	s.swapSnapshot(&next)
+}
+
+func (s *Service) buildClients(list []config.ResolverProfile, trustProxyDNS bool) map[string]*http.Client {
+	clients := make(map[string]*http.Client, len(list)+1)
+	for _, p := range list {
+		if _, ok := clients[p.Proxy]; ok {
+			continue
+		}
+		if client, err := s.buildHTTPClient(p.Proxy, trustProxyDNS); err == nil {
+			clients[p.Proxy] = client
 		}
 	}
 	if _, ok := clients["direct"]; !ok {
@@ -287,22 +325,15 @@ func (s *Service) Reload(profiles []config.ResolverProfile, defaultKeyResolver s
 			clients["direct"] = client
 		}
 	}
-	next := &profileSnapshot{
-		byID:               byID,
-		list:               list,
-		defaultKeyResolver: strings.TrimSpace(defaultKeyResolver),
-		clients:            clients,
-		trustProxyDNS:      trustProxyDNS,
-	}
-	old := s.snap.Swap(next)
-	if old != nil {
+	return clients
+}
+
+func (s *Service) swapSnapshot(next *profileSnapshot) {
+	if old := s.snap.Swap(next); old != nil {
 		for _, c := range old.clients {
 			c.CloseIdleConnections()
 		}
 	}
-	s.srcMu.Lock()
-	clear(s.srcCache)
-	s.srcMu.Unlock()
 }
 
 func (s *Service) Close() {
@@ -333,21 +364,6 @@ func (s *Service) Stats() Stats {
 		KeyErrors:        s.keyErrors.Load(),
 		DynamicKeysTotal: dynCount,
 	}
-}
-
-func (s *Service) Profiles() []config.ResolverProfile {
-	snap := s.snap.Load()
-	if snap == nil || len(snap.list) == 0 {
-		return nil
-	}
-	out := make([]config.ResolverProfile, len(snap.list))
-	for i, p := range snap.list {
-		if len(p.Headers) > 0 {
-			p.Headers = maps.Clone(p.Headers)
-		}
-		out[i] = p
-	}
-	return out
 }
 
 func (s *Service) HasSourceResolver(ch config.Channel) bool {
@@ -431,6 +447,7 @@ func (s *Service) keyProfileFor(ch config.Channel) (config.ResolverProfile, bool
 }
 
 func (s *Service) ResolveSource(ctx context.Context, q SourceQuery) (ResolvedSource, error) {
+	gen := s.srcGen.Load()
 	profile, ok := s.sourceProfileFor(q.Channel)
 	if !ok {
 		return ResolvedSource{
@@ -440,10 +457,14 @@ func (s *Service) ResolveSource(ctx context.Context, q SourceQuery) (ResolvedSou
 			Static:    true,
 		}, nil
 	}
-	return s.ResolveSourceWithProfile(ctx, profile, q)
+	return s.resolveSource(ctx, profile, q, gen)
 }
 
 func (s *Service) ResolveSourceWithProfile(ctx context.Context, profile config.ResolverProfile, q SourceQuery) (ResolvedSource, error) {
+	return s.resolveSource(ctx, profile, q, s.srcGen.Load())
+}
+
+func (s *Service) resolveSource(ctx context.Context, profile config.ResolverProfile, q SourceQuery, gen uint64) (ResolvedSource, error) {
 	profile = config.NormalizeResolverProfile(profile)
 	if profile.SourceURL == "" {
 		return ResolvedSource{
@@ -453,99 +474,117 @@ func (s *Service) ResolveSourceWithProfile(ctx context.Context, profile config.R
 			Static:    true,
 		}, nil
 	}
-	cacheable := q.Reason != ReasonProbe
-	cacheKey := q.Channel.ID + "\x00" + profile.ID + "\x00" + q.BaseSourceURL
-	now := s.now()
-
-	if cacheable {
-		s.srcMu.RLock()
-		cached, found := s.srcCache[cacheKey]
-		s.srcMu.RUnlock()
-		if found {
-			if !q.ForceRefresh && now.Before(cached.expiresAt) {
-				s.sourceCacheHits.Add(1)
-				out := cloneResolvedSource(cached.resolved)
-				out.FromCache = true
-				return out, nil
-			}
-			if q.ForceRefresh && q.Reason == ReasonAuthRejected && now.Sub(cached.resolvedAt) < authRefreshCooldown && now.Before(cached.expiresAt) {
-				s.sourceCacheHits.Add(1)
-				out := cloneResolvedSource(cached.resolved)
-				out.FromCache = true
-				return out, nil
-			}
-		}
+	if q.Reason == ReasonProbe {
+		return s.executeSourceRequest(ctx, profile, q)
 	}
-
-	sfKey := cacheKey
-	if !cacheable {
-		sfKey = "probe\x00" + cacheKey
+	cacheKey := sourceCacheKey(q, profile.ID)
+	if out, ok := s.cachedSource(cacheKey, q); ok {
+		return out, nil
 	}
-
-	s.sfMu.Lock()
-	if call, inflight := s.srcFlights[sfKey]; inflight {
-		s.sfMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ResolvedSource{}, ctx.Err()
-		case <-call.done:
-			if call.err != nil {
-				return ResolvedSource{}, call.err
-			}
-			return cloneResolvedSource(call.val), nil
+	sfKey := strconv.FormatUint(gen, 10) + "\x00" + cacheKey
+	val, err := joinFlight(ctx, &s.sfMu, s.srcFlights, sfKey, func(runCtx context.Context) (ResolvedSource, error) {
+		if out, ok := s.cachedSource(cacheKey, q); ok {
+			return out, nil
 		}
-	}
-	if cacheable {
-		now = s.now()
-		s.srcMu.RLock()
-		cached, found := s.srcCache[cacheKey]
-		s.srcMu.RUnlock()
-		if found {
-			if (!q.ForceRefresh && now.Before(cached.expiresAt)) ||
-				(q.ForceRefresh && q.Reason == ReasonAuthRejected && now.Sub(cached.resolvedAt) < authRefreshCooldown && now.Before(cached.expiresAt)) {
-				s.sfMu.Unlock()
-				s.sourceCacheHits.Add(1)
-				out := cloneResolvedSource(cached.resolved)
-				out.FromCache = true
-				return out, nil
-			}
+		res, err := s.executeSourceRequest(runCtx, profile, q)
+		if err == nil {
+			s.storeSource(cacheKey, res, gen)
 		}
-	}
-	call := &inflightCall[ResolvedSource]{done: make(chan struct{})}
-	s.srcFlights[sfKey] = call
-	s.sfMu.Unlock()
-
-	val, err := s.executeSourceRequest(ctx, profile, q)
-	if err == nil && cacheable {
-		s.srcMu.Lock()
-		if len(s.srcCache) >= maxSourceEntries {
-			s.evictSourceCacheLocked(s.now())
-		}
-		s.srcCache[cacheKey] = sourceCacheEntry{
-			resolved:   cloneResolvedSource(val),
-			resolvedAt: s.now(),
-			expiresAt:  val.ExpiresAt,
-		}
-		s.srcMu.Unlock()
-	}
-
-	call.val = val
-	call.err = err
-	close(call.done)
-
-	s.sfMu.Lock()
-	delete(s.srcFlights, sfKey)
-	s.sfMu.Unlock()
-
+		return res, err
+	})
 	if err != nil {
 		return ResolvedSource{}, err
 	}
 	return cloneResolvedSource(val), nil
 }
 
+func sourceCacheKey(q SourceQuery, profileID string) string {
+	var b strings.Builder
+	b.WriteString(q.Channel.ID)
+	b.WriteByte(0)
+	b.WriteString(profileID)
+	b.WriteByte(0)
+	b.WriteString(q.BaseSourceURL)
+	b.WriteByte(0)
+	b.WriteString(q.BaseUserAgent)
+	if len(q.BaseHeaders) > 0 {
+		for _, k := range slices.Sorted(maps.Keys(q.BaseHeaders)) {
+			b.WriteByte(0)
+			b.WriteString(k)
+			b.WriteByte(1)
+			b.WriteString(q.BaseHeaders[k])
+		}
+	}
+	return b.String()
+}
+
+func (s *Service) cachedSource(key string, q SourceQuery) (ResolvedSource, bool) {
+	now := s.now()
+	s.srcMu.RLock()
+	cached, found := s.srcCache[key]
+	s.srcMu.RUnlock()
+	if !found || !now.Before(cached.expiresAt) {
+		return ResolvedSource{}, false
+	}
+	if q.ForceRefresh && (q.Reason != ReasonAuthRejected || now.Sub(cached.resolvedAt) >= authRefreshCooldown) {
+		return ResolvedSource{}, false
+	}
+	s.sourceCacheHits.Add(1)
+	out := cloneResolvedSource(cached.resolved)
+	out.FromCache = true
+	return out, true
+}
+
+func (s *Service) storeSource(key string, res ResolvedSource, gen uint64) {
+	s.srcMu.Lock()
+	defer s.srcMu.Unlock()
+	if s.srcGen.Load() != gen {
+		return
+	}
+	if len(s.srcCache) >= maxSourceEntries {
+		s.evictSourceCacheLocked(s.now())
+	}
+	s.srcCache[key] = sourceCacheEntry{
+		resolved:   cloneResolvedSource(res),
+		resolvedAt: s.now(),
+		expiresAt:  res.ExpiresAt,
+	}
+}
+
+func joinFlight[T any](ctx context.Context, mu *sync.Mutex, flights map[string]*inflightCall[T], key string, run func(context.Context) (T, error)) (T, error) {
+	mu.Lock()
+	call, ok := flights[key]
+	if !ok {
+		call = &inflightCall[T]{done: make(chan struct{})}
+		flights[key] = call
+		detached := context.WithoutCancel(ctx)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					call.err = apperr.Internal(fmt.Errorf("resolver panic: %v", r))
+				}
+				mu.Lock()
+				delete(flights, key)
+				mu.Unlock()
+				close(call.done)
+			}()
+			call.val, call.err = run(detached)
+		}()
+	}
+	mu.Unlock()
+	select {
+	case <-call.done:
+		return call.val, call.err
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err()
+	}
+}
+
 func (s *Service) InvalidateSource(channelID string) {
 	prefix := channelID + "\x00"
 	s.srcMu.Lock()
+	s.srcGen.Add(1)
 	for k := range s.srcCache {
 		if strings.HasPrefix(k, prefix) {
 			delete(s.srcCache, k)
@@ -668,6 +707,10 @@ func (s *Service) executeSourceRequest(ctx context.Context, profile config.Resol
 
 	var rawCtx json.RawMessage
 	if len(parsed.Context) > 0 && string(bytes.TrimSpace(parsed.Context)) != "null" {
+		if len(parsed.Context) > maxContextBytes {
+			s.sourceErrors.Add(1)
+			return ResolvedSource{}, apperr.New(apperr.CodeUpstream, http.StatusBadGateway, "source resolver context exceeds size limit")
+		}
 		rawCtx = slices.Clone(parsed.Context)
 	}
 
@@ -682,16 +725,17 @@ func (s *Service) executeSourceRequest(ctx context.Context, profile config.Resol
 }
 
 func (s *Service) ResolveKeys(ctx context.Context, q KeyQuery) (KeyResult, error) {
+	gen := s.keyGen.Load()
 	profile, hasProfile := s.keyProfileFor(q.Channel)
-	return s.resolveKeysInternal(ctx, profile, hasProfile, q, true)
+	return s.resolveKeysInternal(ctx, profile, hasProfile, q, true, gen)
 }
 
 func (s *Service) ResolveKeysWithProfile(ctx context.Context, profile config.ResolverProfile, q KeyQuery) (KeyResult, error) {
 	profile = config.NormalizeResolverProfile(profile)
-	return s.resolveKeysInternal(ctx, profile, profile.KeyURL != "", q, false)
+	return s.resolveKeysInternal(ctx, profile, profile.KeyURL != "", q, false, s.keyGen.Load())
 }
 
-func (s *Service) resolveKeysInternal(ctx context.Context, profile config.ResolverProfile, hasProfile bool, q KeyQuery, cacheable bool) (KeyResult, error) {
+func (s *Service) resolveKeysInternal(ctx context.Context, profile config.ResolverProfile, hasProfile bool, q KeyQuery, cacheable bool, gen uint64) (KeyResult, error) {
 	wanted := normalizeUniqueKIDs(q.KIDs)
 	if len(wanted) == 0 {
 		return KeyResult{Keys: s.AllKnownKeys()}, nil
@@ -703,6 +747,9 @@ func (s *Service) resolveKeysInternal(ctx context.Context, profile config.Resolv
 
 	staticSnap := s.staticSnap.Load()
 	dynMap := s.dynSnap.Load()
+	if !cacheable && hasProfile {
+		staticSnap, dynMap = nil, nil
+	}
 
 	for _, kid := range wanted {
 		if staticSnap != nil {
@@ -711,7 +758,7 @@ func (s *Service) resolveKeysInternal(ctx context.Context, profile config.Resolv
 				continue
 			}
 		}
-		if !q.ForceRefresh && dynMap != nil {
+		if dynMap != nil {
 			if entry, ok := (*dynMap)[kid]; ok && (entry.expiresAt.IsZero() || now.Before(entry.expiresAt)) {
 				found[kid] = entry.pair
 				continue
@@ -720,7 +767,7 @@ func (s *Service) resolveKeysInternal(ctx context.Context, profile config.Resolv
 		missing = append(missing, kid)
 	}
 
-	if len(missing) > 0 && s.keysFile != "" {
+	if len(missing) > 0 && s.keysFile != "" && staticSnap != nil {
 		s.maybeRefreshKeysFile()
 		if refreshed := s.staticSnap.Load(); refreshed != nil && refreshed != staticSnap {
 			rem := missing[:0]
@@ -745,57 +792,33 @@ func (s *Service) resolveKeysInternal(ctx context.Context, profile config.Resolv
 	}
 
 	if !hasProfile {
-		return KeyResult{}, apperr.New(apperr.CodeUpstream, http.StatusBadGateway,
-			fmt.Sprintf("missing decryption key for KID %s", missing[0]))
+		out := make([]config.KeyPair, 0, len(found))
+		for _, kid := range wanted {
+			if pair, ok := found[kid]; ok {
+				out = append(out, pair)
+			}
+		}
+		return KeyResult{Keys: out, FromCache: true}, nil
 	}
 
 	slices.Sort(missing)
-	sfKey := profile.ID + "\x00" + q.Channel.ID + "\x00" + strings.Join(missing, ",")
-	if !cacheable {
-		sfKey = "probe\x00" + sfKey
-	}
-
-	s.sfMu.Lock()
-	if call, inflight := s.keyFlights[sfKey]; inflight {
-		s.sfMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return KeyResult{}, ctx.Err()
-		case <-call.done:
-			if call.err != nil {
-				return KeyResult{}, call.err
+	var resolvedEntries map[string]dynamicKeyEntry
+	var err error
+	if cacheable {
+		sfKey := strconv.FormatUint(gen, 10) + "\x00" + profile.ID + "\x00" + q.Channel.ID + "\x00" + strings.Join(missing, ",")
+		resolvedEntries, err = joinFlight(ctx, &s.sfMu, s.keyFlights, sfKey, func(runCtx context.Context) (map[string]dynamicKeyEntry, error) {
+			if hit := s.cachedDynamicKeys(missing); hit != nil {
+				return hit, nil
 			}
-			for kid, entry := range call.val {
-				found[kid] = entry.pair
+			entries, err := s.executeKeyRequest(runCtx, profile, q, missing)
+			if err == nil && len(entries) > 0 {
+				s.storeDynamicKeys(entries, gen)
 			}
-			out := make([]config.KeyPair, 0, len(wanted))
-			for _, kid := range wanted {
-				pair, ok := found[kid]
-				if !ok {
-					return KeyResult{}, apperr.New(apperr.CodeUpstream, http.StatusBadGateway, fmt.Sprintf("missing decryption key for KID %s", kid))
-				}
-				out = append(out, pair)
-			}
-			return KeyResult{Keys: out, ResolverID: profile.ID}, nil
-		}
+			return entries, err
+		})
+	} else {
+		resolvedEntries, err = s.executeKeyRequest(ctx, profile, q, missing)
 	}
-	call := &inflightCall[map[string]dynamicKeyEntry]{done: make(chan struct{})}
-	s.keyFlights[sfKey] = call
-	s.sfMu.Unlock()
-
-	resolvedEntries, err := s.executeKeyRequest(ctx, profile, q, missing)
-	if err == nil && cacheable && len(resolvedEntries) > 0 {
-		s.storeDynamicKeys(resolvedEntries)
-	}
-
-	call.val = resolvedEntries
-	call.err = err
-	close(call.done)
-
-	s.sfMu.Lock()
-	delete(s.keyFlights, sfKey)
-	s.sfMu.Unlock()
-
 	if err != nil {
 		return KeyResult{}, err
 	}
@@ -813,9 +836,29 @@ func (s *Service) resolveKeysInternal(ctx context.Context, profile config.Resolv
 	return KeyResult{Keys: out, ResolverID: profile.ID}, nil
 }
 
-func (s *Service) storeDynamicKeys(entries map[string]dynamicKeyEntry) {
+func (s *Service) cachedDynamicKeys(kids []string) map[string]dynamicKeyEntry {
+	dyn := s.dynSnap.Load()
+	if dyn == nil {
+		return nil
+	}
+	now := s.now()
+	out := make(map[string]dynamicKeyEntry, len(kids))
+	for _, kid := range kids {
+		entry, ok := (*dyn)[kid]
+		if !ok || (!entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)) {
+			return nil
+		}
+		out[kid] = entry
+	}
+	return out
+}
+
+func (s *Service) storeDynamicKeys(entries map[string]dynamicKeyEntry, gen uint64) {
 	s.dynMu.Lock()
 	defer s.dynMu.Unlock()
+	if s.keyGen.Load() != gen {
+		return
+	}
 	now := s.now()
 	prev := s.dynSnap.Load()
 	next := make(map[string]dynamicKeyEntry, len(entries)+lenMap(prev))
@@ -918,7 +961,7 @@ func (s *Service) executeKeyRequest(ctx context.Context, profile config.Resolver
 				s.keyErrors.Add(1)
 				return nil, err
 			}
-			return out, nil
+			return requestedKIDs(out, missing), nil
 		}
 		s.keyErrors.Add(1)
 		return nil, apperr.Wrap(apperr.CodeUpstream, http.StatusBadGateway, "decode key resolver response", err)
@@ -1014,7 +1057,15 @@ func (s *Service) executeKeyRequest(ctx context.Context, profile config.Resolver
 		s.keyErrors.Add(1)
 		return nil, err
 	}
-	return out, nil
+	return requestedKIDs(out, missing), nil
+}
+
+func requestedKIDs(resolved map[string]dynamicKeyEntry, kids []string) map[string]dynamicKeyEntry {
+	out := make(map[string]dynamicKeyEntry, len(kids))
+	for _, kid := range kids {
+		out[kid] = resolved[kid]
+	}
+	return out
 }
 
 func verifyKIDCoverage(missing []string, resolved map[string]dynamicKeyEntry) error {
@@ -1169,20 +1220,21 @@ func (s *Service) buildHTTPClient(proxyMode string, trustProxyDNS bool) (*http.C
 			if len(via) >= 4 {
 				return errors.New("stopped after 4 redirects")
 			}
-			if len(via) > 0 && !sameOrigin(req.URL, via[0].URL) {
-				req.Header.Del("Authorization")
-				req.Header.Del("Cookie")
-				req.Header.Del("Proxy-Authorization")
-				for k := range req.Header {
-					lk := strings.ToLower(k)
-					if strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "key") {
-						req.Header.Del(k)
-					}
-				}
+			if len(via) > 0 && !redirectAllowed(req.URL, via[0].URL) {
+				return errors.New("resolver redirect to another origin refused")
 			}
 			return nil
 		},
 	}, nil
+}
+
+func redirectAllowed(next, first *url.URL) bool {
+	if sameOrigin(next, first) {
+		return true
+	}
+	return next != nil && first != nil &&
+		strings.EqualFold(first.Scheme, "http") && strings.EqualFold(next.Scheme, "https") &&
+		strings.EqualFold(next.Hostname(), first.Hostname()) && (next.Port() == "" || next.Port() == "443")
 }
 
 func sameOrigin(a, b *url.URL) bool {
