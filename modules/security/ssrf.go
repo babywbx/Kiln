@@ -15,6 +15,7 @@ const (
 	dnsPinCacheCap    = 512
 	dnsPinPositiveTTL = 30 * time.Second
 	dnsPinNegativeTTL = 2 * time.Second
+	dnsPinLookupLimit = 10 * time.Second
 )
 
 type dnsPinEntry struct {
@@ -78,50 +79,43 @@ func (c *dnsPinResolverCache) lookup(ctx context.Context, host string) ([]netip.
 	}
 
 	c.flightMu.Lock()
-	if inflight, busy := c.flights[host]; busy {
-		c.flightMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-inflight.done:
-			return inflight.addrs, inflight.err
+	flight, busy := c.flights[host]
+	if !busy {
+		c.mu.RLock()
+		cached, ok = c.entries[host]
+		c.mu.RUnlock()
+		if ok && time.Now().Before(cached.expiresAt) {
+			c.flightMu.Unlock()
+			return cached.addrs, cached.err
 		}
+		flight = &dnsPinFlight{done: make(chan struct{})}
+		c.flights[host] = flight
+		go c.resolveFlight(context.WithoutCancel(ctx), host, flight)
 	}
-	now = time.Now()
-	c.mu.RLock()
-	cached, ok = c.entries[host]
-	c.mu.RUnlock()
-	if ok && now.Before(cached.expiresAt) {
-		c.flightMu.Unlock()
-		return cached.addrs, cached.err
-	}
-	flight := &dnsPinFlight{done: make(chan struct{})}
-	c.flights[host] = flight
 	c.flightMu.Unlock()
-
-	parsed, storeErr := resolveProbeAddrsDirect(ctx, host)
-
-	if ctx.Err() == nil {
-		ttl := dnsPinPositiveTTL
-		if storeErr != nil {
-			ttl = dnsPinNegativeTTL
-		}
-		c.store(host, dnsPinEntry{
-			addrs:     parsed,
-			err:       storeErr,
-			expiresAt: time.Now().Add(ttl),
-		})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-flight.done:
+		return flight.addrs, flight.err
 	}
+}
 
+func (c *dnsPinResolverCache) resolveFlight(parent context.Context, host string, flight *dnsPinFlight) {
+	lookupCtx, cancel := context.WithTimeout(parent, dnsPinLookupLimit)
+	parsed, err := resolveProbeAddrsDirect(lookupCtx, host)
+	cancel()
+	ttl := dnsPinPositiveTTL
+	if err != nil {
+		ttl = dnsPinNegativeTTL
+	}
+	c.store(host, dnsPinEntry{addrs: parsed, err: err, expiresAt: time.Now().Add(ttl)})
 	flight.addrs = parsed
-	flight.err = storeErr
-	close(flight.done)
-
+	flight.err = err
 	c.flightMu.Lock()
 	delete(c.flights, host)
 	c.flightMu.Unlock()
-
-	return parsed, storeErr
+	close(flight.done)
 }
 
 func (c *dnsPinResolverCache) store(host string, entry dnsPinEntry) {
