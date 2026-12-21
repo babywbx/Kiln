@@ -43,6 +43,7 @@ type ManifestInspection struct {
 	PeriodCount         int                      `json:"period_count"`
 	Encrypted           bool                     `json:"encrypted"`
 	DefaultKIDs         []string                 `json:"default_kids,omitempty"`
+	Protections         []mpd.ProtectionInfo     `json:"protections,omitempty"`
 	KeyStatus           string                   `json:"key_status"`
 	MissingKeyKIDs      []string                 `json:"missing_key_kids,omitempty"`
 	Videos              []TrackInspection        `json:"videos"`
@@ -89,6 +90,7 @@ func InspectManifest(ctx context.Context, fetcher Fetcher, manifestURL string, p
 			}
 		}
 	}
+	_, result.Protections = presentation.CollectProtections()
 	for kid := range kids {
 		result.DefaultKIDs = append(result.DefaultKIDs, kid)
 	}

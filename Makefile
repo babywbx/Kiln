@@ -94,7 +94,7 @@ test-safety:
 		"fuzz cmaf::go test -tags=extended ./modules/packager/cmaf -run '^FuzzCMAF\$$' && go test -tags=extended ./modules/packager/cmaf -run '^\$$' -fuzz '^FuzzCMAF\$$' -fuzztime=30s"
 
 benchmark-performance:
-	go test -tags=extended ./modules/packager/... ./modules/epg ./modules/httpserver -run '^$$' -bench . -benchmem
+	go test -tags=extended ./modules/security ./modules/resolver ./modules/egress ./modules/playback ./modules/session ./modules/packager/... ./modules/epg ./modules/httpserver -run '^$$' -bench . -benchmem
 
 performance-live:
 	sh scripts/live-performance.sh

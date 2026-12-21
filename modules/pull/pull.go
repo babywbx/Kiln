@@ -200,7 +200,7 @@ func (c *Client) Do(ctx context.Context, method string, req Request) (result Res
 				FinalURL: resp.Request.URL.String(), ProxyID: proxyID, ProxyReason: reason,
 			}, nil
 		}
-		return Result{}, apperr.New(apperr.CodeUpstream, 502, fmt.Sprintf("upstream status %d", resp.StatusCode))
+		return Result{}, apperr.NewUpstreamStatus(resp.StatusCode, fmt.Sprintf("upstream status %d", resp.StatusCode))
 	}
 	return Result{
 		Body:          resp.Body,

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,8 +20,11 @@ import (
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/observe"
 	"github.com/babywbx/kiln/modules/packager"
+	"github.com/babywbx/kiln/modules/packager/mpd"
 	"github.com/babywbx/kiln/modules/proxyegress"
 	"github.com/babywbx/kiln/modules/pull"
+	"github.com/babywbx/kiln/modules/resolver"
+	"github.com/babywbx/kiln/modules/version"
 )
 
 var (
@@ -91,6 +95,7 @@ type Manager struct {
 	sessionDir      string
 	ffmpeg          config.FFmpeg
 	keys            []config.KeyPair
+	resolver        *resolver.Service
 	log             *slog.Logger
 	spawn           spawnGate
 	pack            packager.Packager
@@ -131,19 +136,23 @@ type Session struct {
 	Mode      string
 	StartedAt time.Time
 
-	mu             sync.RWMutex
-	workDir        string
-	errors         int
-	lastError      string
-	engine         string
-	packMode       string
-	fallbackReason string
-	state          string
-	job            packager.Job
-	publication    packager.Publication
-	generation     string
-	restarts       int
-	lastOK         time.Time
+	mu              sync.RWMutex
+	workDir         string
+	errors          int
+	lastError       string
+	failureStage    string
+	failureCategory string
+	upstreamStatus  int
+	sourceResolveMS int64
+	engine          string
+	packMode        string
+	fallbackReason  string
+	state           string
+	job             packager.Job
+	publication     packager.Publication
+	generation      string
+	restarts        int
+	lastOK          time.Time
 
 	cancel context.CancelFunc
 	ctx    context.Context
@@ -166,6 +175,15 @@ func (s *Session) PublicationSnapshot() (packager.Publication, string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.publication, s.generation
+}
+
+func (s *Session) LiveSnapshot() (packager.Publication, string, int) {
+	s.mu.RLock()
+	pub := s.publication
+	gen := s.generation
+	maxViewers := s.Channel.MaxViewers
+	s.mu.RUnlock()
+	return pub, gen, maxViewers
 }
 
 func (s *Session) State() string {
@@ -201,6 +219,31 @@ func newManager(cat Catalog, pullClient *pull.Client, obs *observe.Service, data
 	if sessionDir == "" {
 		sessionDir = filepath.Join(dataDir, "sessions")
 	}
+	cfg := cat.Config()
+	resSvc := resolver.New(resolver.Options{
+		Profiles:           cfg.Resolvers,
+		DefaultKeyResolver: cfg.Packager.KeyResolver,
+		StaticKeys:         keys,
+		KeysFile:           cfg.Packager.KeysFile,
+		Router:             egress,
+		AllowedHosts:       cfg.ExplicitAllowedHostSet(),
+		TrustProxyDNS:      cfg.Egress.TrustProxyDNS,
+		UserAgent:          version.UserAgent(""),
+	})
+	if obs != nil {
+		obs.SetResolverStats(func() observe.ResolverStat {
+			st := resSvc.Stats()
+			return observe.ResolverStat{
+				SourceRequests:   st.SourceRequests,
+				SourceCacheHits:  st.SourceCacheHits,
+				SourceErrors:     st.SourceErrors,
+				KeyRequests:      st.KeyRequests,
+				KeyCacheHits:     st.KeyCacheHits,
+				KeyErrors:        st.KeyErrors,
+				DynamicKeysTotal: st.DynamicKeysTotal,
+			}
+		})
+	}
 	m := &Manager{
 		cat:             cat,
 		pull:            pullClient,
@@ -210,6 +253,7 @@ func newManager(cat Catalog, pullClient *pull.Client, obs *observe.Service, data
 		sessionDir:      sessionDir,
 		ffmpeg:          ff,
 		keys:            append([]config.KeyPair(nil), keys...),
+		resolver:        resSvc,
 		log:             log,
 		spawn:           newSpawnGate(ff.MaxStarts),
 		sessions:        map[string]*Session{},
@@ -308,6 +352,7 @@ func (m *Manager) Start(ctx context.Context) {
 		m.mu.Unlock()
 		return
 	}
+	m.sweepStaleSessionDirsLocked()
 	m.watchers.Add(2)
 	m.mu.Unlock()
 	go func() {
@@ -320,7 +365,99 @@ func (m *Manager) Start(ctx context.Context) {
 	}()
 }
 
+func (m *Manager) sweepStaleSessionDirsLocked() {
+	rawDir := strings.TrimSpace(m.sessionDir)
+	if rawDir == "" {
+		return
+	}
+	cleanSession := filepath.Clean(rawDir)
+	if cleanSession == "." || cleanSession == string(filepath.Separator) || cleanSession == filepath.VolumeName(cleanSession)+string(filepath.Separator) {
+		return
+	}
+	if strings.TrimSpace(m.dataDir) != "" && cleanSession == filepath.Clean(m.dataDir) {
+		return
+	}
+	entries, err := os.ReadDir(cleanSession)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			m.log.Warn("session directory sweep skipped", "dir", cleanSession, "err", err)
+		}
+		return
+	}
+	activeDirs := make(map[string]struct{}, len(m.sessions))
+	for _, s := range m.sessions {
+		s.mu.RLock()
+		if s.workDir != "" {
+			activeDirs[filepath.Clean(s.workDir)] = struct{}{}
+		}
+		s.mu.RUnlock()
+	}
+	removed := 0
+	for _, chEntry := range entries {
+		if !chEntry.IsDir() {
+			continue
+		}
+		chDir := filepath.Join(cleanSession, chEntry.Name())
+		gens, gErr := os.ReadDir(chDir)
+		if gErr != nil {
+			continue
+		}
+		kept := 0
+		for _, genEntry := range gens {
+			genPath := filepath.Clean(filepath.Join(chDir, genEntry.Name()))
+			if _, active := activeDirs[genPath]; active {
+				kept++
+				continue
+			}
+			if err := os.RemoveAll(genPath); err == nil {
+				removed++
+			} else {
+				kept++
+				m.log.Warn("stale session workdir cleanup failed", "path", genPath, "err", err)
+			}
+		}
+		if kept == 0 {
+			_ = os.Remove(chDir)
+		}
+	}
+	if removed > 0 {
+		m.log.Info("swept stale session directories", "removed", removed)
+	}
+}
+
 func (m *Manager) Pull() *pull.Client { return m.pull }
+
+func (m *Manager) Resolver() *resolver.Service { return m.resolver }
+
+func (m *Manager) ReloadResolvers(profiles []config.ResolverProfile, defaultKeyResolver string, trustProxyDNS bool) {
+	if m.resolver != nil {
+		m.resolver.Reload(profiles, defaultKeyResolver, trustProxyDNS)
+	}
+}
+
+func (m *Manager) HasSourceResolver(ch config.Channel) bool {
+	return m.resolver != nil && m.resolver.HasSourceResolver(ch)
+}
+
+func (m *Manager) ResolveChannelSource(ctx context.Context, ch config.Channel, baseSourceURL, reason string, forceRefresh bool) (resolver.ResolvedSource, error) {
+	baseHeaders := m.HeadersFor(ch)
+	if m.resolver == nil {
+		return resolver.ResolvedSource{
+			SourceURL: baseSourceURL,
+			UserAgent: ch.UserAgent,
+			Headers:   baseHeaders,
+			Static:    true,
+		}, nil
+	}
+	return m.resolver.ResolveSource(ctx, resolver.SourceQuery{
+		Channel:       ch,
+		BaseSourceURL: baseSourceURL,
+		BaseUserAgent: ch.UserAgent,
+		BaseHeaders:   baseHeaders,
+		Reason:        reason,
+		ForceRefresh:  forceRefresh,
+	})
+}
 
 func (m *Manager) Warmup(channelID string) error {
 	m.mu.RLock()
@@ -382,9 +519,34 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 		return true
 	}
 	s.mu.RLock()
+	oldCh := s.Channel
+	oldSrc := s.SourceURL
+	oldUp := s.Upstream
+	oldState := s.state
 	oldJob := s.job
 	oldWorkDir := s.workDir
 	s.mu.RUnlock()
+	if ch.Ingress == "dash" && oldCh.Ingress == "dash" && oldJob != nil &&
+		(oldState == "running" || oldState == "starting") &&
+		m.dashMediaEqual(oldCh, oldSrc, oldUp, ch, src, up) {
+		s.mu.Lock()
+		needWatcher := ch.RestartOnFailure && !oldCh.RestartOnFailure && s.job != nil
+		watchTarget := s.job
+		s.Channel = ch
+		s.SourceURL = src
+		s.Upstream = up
+		s.Mode = ch.Ingress
+		s.mu.Unlock()
+		m.publish(s)
+		if needWatcher {
+			m.startWatcherLocked(channelID, s, watchTarget)
+		}
+		m.mu.Unlock()
+		return true
+	}
+	if m.resolver != nil && (oldCh.Resolver != ch.Resolver || oldSrc != src) {
+		m.resolver.InvalidateSource(channelID)
+	}
 	if ch.Ingress != "dash" {
 		s.mu.Lock()
 		s.Channel = ch
@@ -464,6 +626,43 @@ func (m *Manager) ReloadChannel(channelID string) bool {
 		}
 	}()
 	return true
+}
+
+func (m *Manager) dashMediaEqual(oldCh config.Channel, oldSrc string, oldUp config.Upstream, newCh config.Channel, newSrc string, newUp config.Upstream) bool {
+	cfg := m.cat.Config()
+	return oldCh.Ingress == newCh.Ingress &&
+		oldSrc == newSrc &&
+		oldCh.Upstream == newCh.Upstream &&
+		oldCh.Path == newCh.Path &&
+		oldCh.UserAgent == newCh.UserAgent &&
+		oldCh.PreferHeight == newCh.PreferHeight &&
+		cfg.EngineFor(oldCh) == cfg.EngineFor(newCh) &&
+		oldCh.Resolver == newCh.Resolver &&
+		cfg.UpgradeInsecureRedirectsFor(oldCh) == cfg.UpgradeInsecureRedirectsFor(newCh) &&
+		oldUp.ID == newUp.ID &&
+		oldUp.BaseURL == newUp.BaseURL &&
+		maps.Equal(oldUp.Headers, newUp.Headers) &&
+		maps.Equal(oldCh.Headers, newCh.Headers) &&
+		slices.Equal(oldCh.PreferredAudioLanguages, newCh.PreferredAudioLanguages) &&
+		trackSelectionEqual(oldCh.Selection, newCh.Selection)
+}
+
+func trackSelectionEqual(a, b config.TrackSelection) bool {
+	return a.Video == b.Video &&
+		a.Subtitles == b.Subtitles &&
+		a.Audio.Mode == b.Audio.Mode &&
+		a.Audio.Track == b.Audio.Track &&
+		slices.Equal(a.Audio.PreferredLanguages, b.Audio.PreferredLanguages)
+}
+
+func (m *Manager) recordFailureLocked(s *Session, defaultStage string, err error) {
+	stage, category, code := packager.ClassifyError(defaultStage, err)
+	s.failureStage = stage
+	s.failureCategory = category
+	s.upstreamStatus = code
+	if m.obs != nil {
+		m.obs.RecordFailure(stage, category)
+	}
 }
 
 func (m *Manager) Acquire(channelID string) (*Session, error) {
@@ -638,6 +837,7 @@ func (m *Manager) finishStart(channelID string, w *startWait, s *Session) (*Sess
 		w.cancel()
 		s.mu.Lock()
 		s.lastError = startErr.Error()
+		m.recordFailureLocked(s, packager.StageManifestFetch, startErr)
 		s.state = "failed"
 		s.mu.Unlock()
 		m.publish(s)
@@ -683,13 +883,14 @@ func (m *Manager) finishStart(channelID string, w *startWait, s *Session) (*Sess
 }
 
 type dashStart struct {
-	job            packager.Job
-	publication    packager.Publication
-	generation     string
-	workDir        string
-	engine         string
-	packMode       string
-	fallbackReason string
+	job             packager.Job
+	publication     packager.Publication
+	generation      string
+	workDir         string
+	engine          string
+	packMode        string
+	fallbackReason  string
+	sourceResolveMS int64
 }
 
 func (m *Manager) launchDash(s *Session) (*dashStart, error) {
@@ -697,17 +898,98 @@ func (m *Manager) launchDash(s *Session) (*dashStart, error) {
 	if err := config.ValidateChannelID(ch.ID); err != nil {
 		return nil, apperr.Wrap(apperr.CodeInvalid, 400, "invalid channel id", err)
 	}
-	if len(m.keys) == 0 {
+	cfg := m.cat.Config()
+	var knownKeys []config.KeyPair
+	hasKeyRes := false
+	if m.resolver != nil {
+		knownKeys = m.resolver.AllKnownKeys()
+		hasKeyRes = m.resolver.HasKeyResolver(ch)
+	} else {
+		knownKeys = append([]config.KeyPair(nil), m.keys...)
+	}
+	allowClear := cfg.Packager.AllowClearDASH
+	if len(knownKeys) == 0 && !hasKeyRes && !allowClear {
 		return nil, apperr.New(apperr.CodeInvalid, 400, "no global keys configured")
 	}
-	keys := append([]config.KeyPair(nil), m.keys...)
+
+	baseHeaders := maps.Clone(upstream.Headers)
+	if baseHeaders == nil {
+		baseHeaders = map[string]string{}
+	}
+	maps.Copy(baseHeaders, ch.Headers)
+
+	effectiveURL := sourceURL
+	effectiveUA := ch.UserAgent
+	effectiveHeaders := baseHeaders
+	var sourceResolveMS int64
+	var stageCtxMu sync.RWMutex
+	var stageCtx []byte
+
+	var refreshSourceFn packager.SourceRefreshFunc
+	var resolveKeysFn packager.KeyResolveFunc
+
+	if m.resolver != nil && m.resolver.HasSourceResolver(ch) {
+		t0 := time.Now()
+		resolved, rErr := m.resolver.ResolveSource(s.ctx, resolver.SourceQuery{
+			Channel:       ch,
+			BaseSourceURL: sourceURL,
+			BaseUserAgent: ch.UserAgent,
+			BaseHeaders:   baseHeaders,
+			Reason:        resolver.ReasonStartup,
+		})
+		sourceResolveMS = time.Since(t0).Milliseconds()
+		if rErr != nil {
+			return nil, packager.WrapStageError(packager.StageSourceResolve, rErr)
+		}
+		effectiveURL = resolved.SourceURL
+		effectiveUA = resolved.UserAgent
+		effectiveHeaders = resolved.Headers
+		stageCtx = slices.Clone(resolved.Context)
+
+		refreshSourceFn = func(rCtx context.Context, reason string) (packager.ResolvedAuth, error) {
+			ref, err := m.resolver.ResolveSource(rCtx, resolver.SourceQuery{
+				Channel:       ch,
+				BaseSourceURL: sourceURL,
+				BaseUserAgent: ch.UserAgent,
+				BaseHeaders:   baseHeaders,
+				Reason:        reason,
+				ForceRefresh:  true,
+			})
+			if err != nil {
+				return packager.ResolvedAuth{}, err
+			}
+			stageCtxMu.Lock()
+			stageCtx = slices.Clone(ref.Context)
+			stageCtxMu.Unlock()
+			return packager.ResolvedAuth{
+				SourceURL: ref.SourceURL,
+				UserAgent: ref.UserAgent,
+				Headers:   ref.Headers,
+			}, nil
+		}
+	}
+
+	if m.resolver != nil && (hasKeyRes || cfg.Packager.KeysFile != "") {
+		resolveKeysFn = func(kCtx context.Context, curSourceURL string, kids []string, protections []mpd.ProtectionInfo) ([]config.KeyPair, error) {
+			stageCtxMu.RLock()
+			curCtx := slices.Clone(stageCtx)
+			stageCtxMu.RUnlock()
+			res, err := m.resolver.ResolveKeys(kCtx, resolver.KeyQuery{
+				Channel:     ch,
+				SourceURL:   curSourceURL,
+				KIDs:        kids,
+				Protections: protections,
+				Context:     curCtx,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return res.Keys, nil
+		}
+	}
+
 	generation := newGeneration()
 	work := filepath.Join(m.sessionDir, ch.ID, generation)
-	headers := maps.Clone(upstream.Headers)
-	if headers == nil {
-		headers = map[string]string{}
-	}
-	maps.Copy(headers, ch.Headers)
 
 	prefer := m.ffmpeg.PreferHeight
 	if ch.PreferHeight > 0 {
@@ -718,37 +1000,44 @@ func (m *Manager) launchDash(s *Session) (*dashStart, error) {
 	m.mu.RUnlock()
 	job, err := engine.Start(s.ctx, packager.Request{
 		ChannelID:                ch.ID,
-		SourceURL:                sourceURL,
-		Keys:                     keys,
-		Headers:                  headers,
-		UserAgent:                ch.UserAgent,
+		SourceURL:                effectiveURL,
+		Keys:                     knownKeys,
+		AllowClear:               allowClear,
+		Headers:                  effectiveHeaders,
+		UserAgent:                effectiveUA,
 		WorkDir:                  work,
 		PreferHeight:             prefer,
 		PreferredAudioLanguages:  append([]string(nil), ch.PreferredAudioLanguages...),
 		Selection:                ch.Selection,
-		Engine:                   m.cat.Config().EngineFor(ch),
-		UpgradeInsecureRedirects: m.cat.Config().UpgradeInsecureRedirectsFor(ch),
+		Engine:                   cfg.EngineFor(ch),
+		UpgradeInsecureRedirects: cfg.UpgradeInsecureRedirectsFor(ch),
+		SourceResolveMS:          sourceResolveMS,
+		RefreshSource:            refreshSourceFn,
+		ResolveKeys:              resolveKeysFn,
 		Log:                      m.log.With("channel", ch.ID),
 	})
 	if err != nil {
 		_ = os.RemoveAll(work)
+		_ = os.Remove(filepath.Dir(work))
 		if _, ok := apperr.As(err); ok {
-			return nil, err
+			return nil, packager.WrapStageError("", err)
 		}
-		return nil, apperr.Wrap(apperr.CodeUpstream, 502, "dash packager failed", err)
+		return nil, packager.WrapStageError("", apperr.Wrap(apperr.CodeUpstream, 502, "dash packager failed", err))
 	}
 	if job == nil {
 		_ = os.RemoveAll(work)
+		_ = os.Remove(filepath.Dir(work))
 		return nil, apperr.New(apperr.CodeUpstream, 502, "dash packager returned no job")
 	}
 	return &dashStart{
-		job:            job,
-		publication:    job.Publication(),
-		generation:     generation,
-		workDir:        work,
-		engine:         job.Engine(),
-		packMode:       job.PackMode(),
-		fallbackReason: job.FallbackReason(),
+		job:             job,
+		publication:     job.Publication(),
+		generation:      generation,
+		workDir:         work,
+		engine:          job.Engine(),
+		packMode:        job.PackMode(),
+		fallbackReason:  job.FallbackReason(),
+		sourceResolveMS: sourceResolveMS,
 	}, nil
 }
 
@@ -766,7 +1055,11 @@ func (s *Session) installLocked(started *dashStart) {
 	s.engine = started.engine
 	s.packMode = started.packMode
 	s.fallbackReason = started.fallbackReason
+	s.sourceResolveMS = started.sourceResolveMS
 	s.lastError = ""
+	s.failureStage = ""
+	s.failureCategory = ""
+	s.upstreamStatus = 0
 	s.lastOK = time.Now()
 	s.state = "running"
 }
@@ -806,13 +1099,15 @@ func (m *Manager) watchJob(channelID string, s *Session, failedJob packager.Job)
 		}
 	}
 	policy := m.restart
-	failure := errString(failedJob.Err())
+	rawErr := failedJob.Err()
+	failure := errString(rawErr)
 	s.mu.Lock()
 	if !s.lastOK.IsZero() && time.Since(s.lastOK) >= policy.ResetAfter {
 		s.restarts = 0
 	}
 	s.errors++
 	s.lastError = failure
+	m.recordFailureLocked(s, packager.StageTimelineStall, rawErr)
 	s.state = "restarting"
 	s.mu.Unlock()
 	m.publish(s)
@@ -866,6 +1161,7 @@ func (m *Manager) watchJob(channelID string, s *Session, failedJob packager.Job)
 			s.mu.Lock()
 			s.errors++
 			s.lastError = err.Error()
+			m.recordFailureLocked(s, packager.StageManifestFetch, err)
 			s.mu.Unlock()
 			failure = err.Error()
 			m.publish(s)
@@ -1022,6 +1318,12 @@ func (m *Manager) Touch(channelID string) {
 	s, ok := m.sessions[channelID]
 	m.mu.RUnlock()
 	if ok {
+		m.touch(s)
+	}
+}
+
+func (m *Manager) TouchSession(s *Session) {
+	if s != nil {
 		m.touch(s)
 	}
 }
@@ -1220,6 +1522,9 @@ func (m *Manager) beginShutdown() {
 	}()
 	go func() {
 		shutdownGroup.Wait()
+		if m.resolver != nil {
+			m.resolver.Close()
+		}
 		close(m.shutdownDone)
 	}()
 }
@@ -1259,16 +1564,20 @@ func sessionStat(s *Session) observe.SessionStat {
 	lastTouch := s.lastTouchTime()
 	s.mu.RLock()
 	stat := observe.SessionStat{
-		ChannelID:      s.Channel.ID,
-		Mode:           s.Mode,
-		Engine:         s.engine,
-		PackMode:       s.packMode,
-		FallbackReason: s.fallbackReason,
-		StartedAt:      s.StartedAt,
-		LastTouch:      lastTouch,
-		State:          s.state,
-		Errors:         s.errors,
-		LastError:      s.lastError,
+		ChannelID:       s.Channel.ID,
+		Mode:            s.Mode,
+		Engine:          s.engine,
+		PackMode:        s.packMode,
+		FallbackReason:  s.fallbackReason,
+		StartedAt:       s.StartedAt,
+		LastTouch:       lastTouch,
+		State:           s.state,
+		Errors:          s.errors,
+		LastError:       s.lastError,
+		FailureStage:    s.failureStage,
+		FailureCategory: s.failureCategory,
+		UpstreamStatus:  s.upstreamStatus,
+		SourceResolveMS: s.sourceResolveMS,
 	}
 	job := s.job
 	s.mu.RUnlock()
@@ -1305,6 +1614,15 @@ func packagerStat(job packager.Job) *observe.PackagerStat {
 		AudioTracks:        st.AudioTracks,
 		TextTracks:         st.TextTracks,
 		ClockOffsetSeconds: st.ClockOffsetSeconds,
+		ManifestFetchMS:    st.ManifestFetchMS,
+		ClockSyncMS:        st.ClockSyncMS,
+		KeyResolveMS:       st.KeyResolveMS,
+		InitParseMS:        st.InitParseMS,
+		FirstSegmentMS:     st.FirstSegmentMS,
+		FirstPlayableMS:    st.FirstPlayableMS,
+		DynamicKeys:        st.DynamicKeys,
+		AuthRefreshes:      st.AuthRefreshes,
+		LastManifestError:  st.LastManifestError,
 	}
 }
 

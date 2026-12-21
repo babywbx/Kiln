@@ -243,7 +243,7 @@ func VerifyTrackSet(plan *Plan, videos, audios, texts []cmaf.Track, keys cmaf.Ke
 				pair.rep.DefaultKID, pair.track.KID, pair.rep.ID)
 		}
 		if _, ok := keys[pair.track.KID]; !ok {
-			plan.FallbackAllowed = true
+			plan.FallbackAllowed = false
 			plan.Reason = ReasonMissingKey
 			return fmt.Errorf("no key for kid %s (%s)", pair.track.KID, pair.rep.ID)
 		}

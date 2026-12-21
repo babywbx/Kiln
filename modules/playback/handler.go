@@ -31,17 +31,23 @@ import (
 	"github.com/babywbx/kiln/modules/packager"
 	"github.com/babywbx/kiln/modules/proxyegress"
 	"github.com/babywbx/kiln/modules/pull"
+	"github.com/babywbx/kiln/modules/resolver"
 	"github.com/babywbx/kiln/modules/security"
 	"github.com/babywbx/kiln/modules/session"
 	"github.com/babywbx/kiln/modules/version"
 )
 
 const (
-	llhlsWaitTimeout    = 15 * time.Second
-	viewerQuery         = "viewer"
-	hotAssetMaxItemSize = 512 << 10
-	hotAssetMaxTotal    = 4 << 20
-	hotAssetMaxEntries  = 16
+	llhlsWaitTimeout               = 15 * time.Second
+	viewerQuery                    = "viewer"
+	hotAssetConstrainedMaxItemSize = 512 << 10
+	hotAssetConstrainedMaxTotal    = 4 << 20
+	hotAssetConstrainedMaxEntries  = 16
+	hotAssetPerfMaxItemSize        = 4 << 20
+	hotAssetPerfMaxTotal           = 32 << 20
+	hotAssetPerfMaxEntries         = 32
+	rewrittenPlaylistCacheCap      = 64
+	activeFrontierPageCacheWindow  = 6 * time.Second
 )
 
 var (
@@ -105,12 +111,47 @@ type hotAssetEntry struct {
 	lastModified  []string
 }
 
+type hotAssetFlight struct {
+	done  chan struct{}
+	entry *hotAssetEntry
+}
+
 type hotAssetCache struct {
-	mu      sync.RWMutex
-	byPath  map[string]*hotAssetEntry
-	ring    [hotAssetMaxEntries]*hotAssetEntry
-	next    int
-	bytesIn int
+	mu          sync.RWMutex
+	byPath      map[string]*hotAssetEntry
+	ring        []*hotAssetEntry
+	next        int
+	bytesIn     int
+	maxItemSize int64
+	maxTotal    int
+
+	flightMu sync.Mutex
+	flights  map[string]*hotAssetFlight
+}
+
+func (c *hotAssetCache) init(constrained bool) {
+	if constrained {
+		c.maxItemSize = hotAssetConstrainedMaxItemSize
+		c.maxTotal = hotAssetConstrainedMaxTotal
+		c.ring = make([]*hotAssetEntry, hotAssetConstrainedMaxEntries)
+		c.byPath = make(map[string]*hotAssetEntry, hotAssetConstrainedMaxEntries)
+	} else {
+		c.maxItemSize = hotAssetPerfMaxItemSize
+		c.maxTotal = hotAssetPerfMaxTotal
+		c.ring = make([]*hotAssetEntry, hotAssetPerfMaxEntries)
+		c.byPath = make(map[string]*hotAssetEntry, hotAssetPerfMaxEntries)
+	}
+	c.flights = make(map[string]*hotAssetFlight, 8)
+}
+
+func (c *hotAssetCache) ensureInitLocked() {
+	if len(c.ring) == 0 {
+		c.maxItemSize = hotAssetPerfMaxItemSize
+		c.maxTotal = hotAssetPerfMaxTotal
+		c.ring = make([]*hotAssetEntry, hotAssetPerfMaxEntries)
+		c.byPath = make(map[string]*hotAssetEntry, hotAssetPerfMaxEntries)
+		c.flights = make(map[string]*hotAssetFlight, 8)
+	}
 }
 
 func (c *hotAssetCache) get(path string, modTime time.Time) (*hotAssetEntry, bool) {
@@ -124,12 +165,72 @@ func (c *hotAssetCache) get(path string, modTime time.Time) (*hotAssetEntry, boo
 	return entry, true
 }
 
+func (c *hotAssetCache) getOrLoad(path string, modTime time.Time) (*hotAssetEntry, bool) {
+	if cached, ok := c.get(path, modTime); ok {
+		return cached, true
+	}
+	c.flightMu.Lock()
+	if c.flights == nil {
+		c.flights = make(map[string]*hotAssetFlight, 8)
+	}
+	if inflight, busy := c.flights[path]; busy {
+		c.flightMu.Unlock()
+		<-inflight.done
+		if inflight.entry != nil && inflight.entry.modNano == modTime.UnixNano() {
+			return inflight.entry, true
+		}
+		return nil, false
+	}
+	if cached, ok := c.get(path, modTime); ok {
+		c.flightMu.Unlock()
+		return cached, true
+	}
+	flight := &hotAssetFlight{done: make(chan struct{})}
+	c.flights[path] = flight
+	c.flightMu.Unlock()
+
+	maxItem := c.maxItemSize
+	if maxItem <= 0 {
+		maxItem = hotAssetPerfMaxItemSize
+	}
+	var loaded *hotAssetEntry
+	if file, err := os.Open(path); err == nil {
+		if stat, sErr := file.Stat(); sErr == nil && !stat.IsDir() && stat.Size() >= 0 && stat.Size() <= maxItem {
+			data := make([]byte, int(stat.Size()))
+			if _, rErr := io.ReadFull(file, data); rErr == nil {
+				var lastMod []string
+				if !modTime.IsZero() && !modTime.Equal(unixEpochTime) {
+					lastMod = []string{modTime.UTC().Format(http.TimeFormat)}
+				}
+				loaded = &hotAssetEntry{
+					path:          path,
+					modTime:       modTime,
+					modNano:       modTime.UnixNano(),
+					data:          data,
+					contentLength: []string{strconv.Itoa(len(data))},
+					lastModified:  lastMod,
+				}
+				c.put(loaded)
+			}
+		}
+		_ = file.Close()
+	}
+
+	flight.entry = loaded
+	close(flight.done)
+
+	c.flightMu.Lock()
+	delete(c.flights, path)
+	c.flightMu.Unlock()
+
+	return loaded, loaded != nil
+}
+
 func (c *hotAssetCache) put(entry *hotAssetEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.byPath == nil {
-		c.byPath = make(map[string]*hotAssetEntry, hotAssetMaxEntries)
-	}
+	c.ensureInitLocked()
+	ringLen := len(c.ring)
 	if prev := c.byPath[entry.path]; prev != nil {
 		if prev.modNano == entry.modNano {
 			return
@@ -143,24 +244,24 @@ func (c *hotAssetCache) put(entry *hotAssetEntry) {
 			}
 		}
 	}
-	for steps := 0; steps < hotAssetMaxEntries && (c.ring[c.next] != nil || c.bytesIn+len(entry.data) > hotAssetMaxTotal); steps++ {
+	for steps := 0; steps < ringLen && (c.ring[c.next] != nil || c.bytesIn+len(entry.data) > c.maxTotal); steps++ {
 		if victim := c.ring[c.next]; victim != nil {
 			delete(c.byPath, victim.path)
 			c.bytesIn -= len(victim.data)
 			c.ring[c.next] = nil
 		}
-		if c.bytesIn+len(entry.data) <= hotAssetMaxTotal && c.ring[c.next] == nil {
+		if c.bytesIn+len(entry.data) <= c.maxTotal && c.ring[c.next] == nil {
 			break
 		}
-		c.next = (c.next + 1) % hotAssetMaxEntries
+		c.next = (c.next + 1) % ringLen
 	}
-	if c.bytesIn+len(entry.data) > hotAssetMaxTotal {
+	if c.bytesIn+len(entry.data) > c.maxTotal {
 		for idx := range c.ring {
 			if victim := c.ring[idx]; victim != nil {
 				delete(c.byPath, victim.path)
 				c.bytesIn -= len(victim.data)
 				c.ring[idx] = nil
-				if c.bytesIn+len(entry.data) <= hotAssetMaxTotal {
+				if c.bytesIn+len(entry.data) <= c.maxTotal {
 					c.next = idx
 					break
 				}
@@ -174,15 +275,97 @@ func (c *hotAssetCache) put(entry *hotAssetEntry) {
 	c.ring[c.next] = entry
 	c.byPath[entry.path] = entry
 	c.bytesIn += len(entry.data)
-	c.next = (c.next + 1) % hotAssetMaxEntries
+	c.next = (c.next + 1) % ringLen
+}
+
+type playlistCacheKey struct {
+	channelID  string
+	pathToken  string
+	token      string
+	generation string
+	viewer     string
+	bodyLen    int
+	digest     uint64
+}
+
+type rewrittenPlaylistEntry struct {
+	key       playlistCacheKey
+	src       []byte
+	rewritten []byte
+}
+
+type rewrittenPlaylistCache struct {
+	mu    sync.RWMutex
+	byKey map[playlistCacheKey]*rewrittenPlaylistEntry
+	ring  [rewrittenPlaylistCacheCap]*rewrittenPlaylistEntry
+	next  int
+}
+
+func quickBytesDigest(b []byte) uint64 {
+	const offset64 = 14695981039346656037
+	const prime64 = 1099511628211
+	h := uint64(offset64) ^ uint64(len(b))
+	n := len(b)
+	if n <= 128 {
+		for i := 0; i < n; i++ {
+			h ^= uint64(b[i])
+			h *= prime64
+		}
+		return h
+	}
+	for i := 0; i < 64; i++ {
+		h ^= uint64(b[i])
+		h *= prime64
+	}
+	for i := n - 64; i < n; i++ {
+		h ^= uint64(b[i])
+		h *= prime64
+	}
+	return h
+}
+
+func (c *rewrittenPlaylistCache) get(key playlistCacheKey, body []byte) ([]byte, bool) {
+	c.mu.RLock()
+	entry := c.byKey[key]
+	c.mu.RUnlock()
+	if entry == nil || !bytes.Equal(entry.src, body) {
+		return nil, false
+	}
+	return entry.rewritten, true
+}
+
+func (c *rewrittenPlaylistCache) put(key playlistCacheKey, body, rewritten []byte) {
+	if len(body) > 256<<10 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byKey == nil {
+		c.byKey = make(map[playlistCacheKey]*rewrittenPlaylistEntry, rewrittenPlaylistCacheCap)
+	}
+	if prev := c.byKey[key]; prev != nil && bytes.Equal(prev.src, body) {
+		return
+	}
+	if victim := c.ring[c.next]; victim != nil {
+		delete(c.byKey, victim.key)
+	}
+	entry := &rewrittenPlaylistEntry{
+		key:       key,
+		src:       body,
+		rewritten: rewritten,
+	}
+	c.ring[c.next] = entry
+	c.byKey[key] = entry
+	c.next = (c.next + 1) % rewrittenPlaylistCacheCap
 }
 
 type Handler struct {
-	deps           Deps
-	allowedPrivate map[string]struct{}
-	signKey        [sha256.Size]byte
-	macPool        sync.Pool
-	hotAssets      hotAssetCache
+	deps               Deps
+	allowedPrivate     map[string]struct{}
+	signKey            [sha256.Size]byte
+	macPool            sync.Pool
+	hotAssets          hotAssetCache
+	rewrittenPlaylists rewrittenPlaylistCache
 }
 
 func New(deps Deps) *Handler {
@@ -202,6 +385,8 @@ func New(deps Deps) *Handler {
 		deps:           deps,
 		allowedPrivate: deps.Cfg.ExplicitAllowedHostSet(),
 	}
+	constrained := filecache.Enabled() || strings.EqualFold(strings.TrimSpace(deps.Cfg.Server.ResourceMode), "constrained")
+	handler.hotAssets.init(constrained)
 	if _, err := rand.Read(handler.signKey[:]); err != nil {
 		panic("generate playback signing key: " + err.Error())
 	}
@@ -238,7 +423,7 @@ func (h *Handler) HandleIndex(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		h.deps.Sessions.Touch(id)
+		h.deps.Sessions.TouchSession(existing)
 		active = existing
 	} else {
 		var leaseOK bool
@@ -267,14 +452,33 @@ func (h *Handler) HandleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) serveHLSIndex(w http.ResponseWriter, r *http.Request, channel config.Channel, sourceURL, viewerID string) {
+	resolved, err := h.deps.Sessions.ResolveChannelSource(r.Context(), channel, sourceURL, resolver.ReasonStartup, false)
+	if err != nil {
+		h.deps.Observe.IncError()
+		writeAppError(w, err)
+		return
+	}
 	body, finalURL, err := h.deps.Sessions.Pull().GetBytes(r.Context(), pull.Request{
-		URL:                      mergeHLSDeliveryDirectivesRaw(sourceURL, r.URL.RawQuery),
-		UserAgent:                version.UserAgent(channel.UserAgent),
-		Headers:                  h.deps.Sessions.HeadersFor(channel),
-		HeaderOrigin:             sourceURL,
+		URL:                      mergeHLSDeliveryDirectivesRaw(resolved.SourceURL, r.URL.RawQuery),
+		UserAgent:                version.UserAgent(resolved.UserAgent),
+		Headers:                  resolved.Headers,
+		HeaderOrigin:             resolved.SourceURL,
 		ChannelID:                channel.ID,
 		UpgradeInsecureRedirects: h.deps.Cfg.UpgradeInsecureRedirectsFor(channel),
 	})
+	if err != nil && apperr.IsAuthRejected(err) && h.deps.Sessions.HasSourceResolver(channel) {
+		if refreshed, rErr := h.deps.Sessions.ResolveChannelSource(r.Context(), channel, sourceURL, resolver.ReasonAuthRejected, true); rErr == nil {
+			resolved = refreshed
+			body, finalURL, err = h.deps.Sessions.Pull().GetBytes(r.Context(), pull.Request{
+				URL:                      mergeHLSDeliveryDirectivesRaw(resolved.SourceURL, r.URL.RawQuery),
+				UserAgent:                version.UserAgent(resolved.UserAgent),
+				Headers:                  resolved.Headers,
+				HeaderOrigin:             resolved.SourceURL,
+				ChannelID:                channel.ID,
+				UpgradeInsecureRedirects: h.deps.Cfg.UpgradeInsecureRedirectsFor(channel),
+			})
+		}
+	}
 	if err != nil {
 		h.deps.Observe.IncError()
 		writeAppError(w, err)
@@ -289,9 +493,9 @@ func (h *Handler) serveHLSIndex(w http.ResponseWriter, r *http.Request, channel 
 	}
 	var qbuf [256]byte
 	querySuffix := formatUpstreamQuerySuffix(&qbuf, token, rawQueryGet(r.URL.RawQuery, viewerQuery))
-	rewritten, err := egress.RewritePlaylistBytes(
+	rewritten, err := egress.RewritePlaylistBytesAppend(
 		body, finalURL, prefix, querySuffix, h.deps.Allowed, h.shouldRewriteChannel(channel),
-		h.signUpstream(channel.ID),
+		h.appendUpstreamSignature(channel.ID),
 	)
 	if err != nil {
 		h.deps.Observe.IncError()
@@ -315,7 +519,7 @@ func (h *Handler) shouldRewrite(channelID string) egress.RewriteDecision {
 }
 
 func (h *Handler) shouldRewriteChannel(channel config.Channel) egress.RewriteDecision {
-	requiresUpstreamConfiguration := strings.TrimSpace(channel.UserAgent) != ""
+	requiresUpstreamConfiguration := strings.TrimSpace(channel.UserAgent) != "" || h.deps.Sessions.HasSourceResolver(channel)
 	if !requiresUpstreamConfiguration {
 		for name, value := range h.deps.Sessions.HeadersFor(channel) {
 			if strings.TrimSpace(name) != "" && strings.TrimSpace(value) != "" {
@@ -357,12 +561,12 @@ func (h *Handler) serveDASHIndex(w http.ResponseWriter, r *http.Request, active 
 }
 
 func (h *Handler) writePlaylist(w http.ResponseWriter, r *http.Request, channelID string, body []byte, generation string) {
-	pathToken := r.PathValue("token")
-	prefix := "/v1/play/" + channelID + "/live/"
+	rawPathToken := r.PathValue("token")
+	effPathToken := ""
 	token := ""
-	if pathToken != "" {
-		if accesstoken.Valid(pathToken) {
-			prefix = "/p/" + pathToken + "/play/" + channelID + "/live/"
+	if rawPathToken != "" {
+		if accesstoken.Valid(rawPathToken) {
+			effPathToken = rawPathToken
 		} else {
 			token = h.deps.Token(r)
 		}
@@ -370,7 +574,24 @@ func (h *Handler) writePlaylist(w http.ResponseWriter, r *http.Request, channelI
 		token = h.deps.Token(r)
 	}
 	viewer := rawQueryGet(r.URL.RawQuery, viewerQuery)
-	out := rewriteLocalPlaylistWithQuery(body, prefix, token, generation, viewer)
+	cacheKey := playlistCacheKey{
+		channelID:  channelID,
+		pathToken:  effPathToken,
+		token:      token,
+		generation: generation,
+		viewer:     viewer,
+		bodyLen:    len(body),
+		digest:     quickBytesDigest(body),
+	}
+	out, ok := h.rewrittenPlaylists.get(cacheKey, body)
+	if !ok {
+		prefix := "/v1/play/" + channelID + "/live/"
+		if effPathToken != "" {
+			prefix = "/p/" + effPathToken + "/play/" + channelID + "/live/"
+		}
+		out = rewriteLocalPlaylistWithQuery(body, prefix, token, generation, viewer)
+		h.rewrittenPlaylists.put(cacheKey, body, out)
+	}
 	h.deps.Observe.AddBytesOut(int64(len(out)))
 	hdr := w.Header()
 	hdr["Content-Type"] = hdrM3U8
@@ -399,12 +620,12 @@ func (h *Handler) HandleLiveFile(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, apperr.New(apperr.CodeNotFound, http.StatusGone, "session is not running"))
 		return
 	}
-	if ch, _, _, _ := active.SourceSnapshot(); ch.MaxViewers > 0 {
+	publication, generation, maxViewers := active.LiveSnapshot()
+	if maxViewers > 0 {
 		if !h.refreshViewerLease(w, r, id) {
 			return
 		}
 	}
-	publication, generation := active.PublicationSnapshot()
 	requested := rawQueryGet(r.URL.RawQuery, "g")
 	isPlaylist := strings.HasSuffix(fileName, ".m3u8")
 	if generation != "" && (requested == "" || requested != generation && isPlaylist) {
@@ -416,7 +637,7 @@ func (h *Handler) HandleLiveFile(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, apperr.New(apperr.CodeNotFound, http.StatusGone, "publication generation is gone"))
 		return
 	}
-	h.deps.Sessions.Touch(id)
+	h.deps.Sessions.TouchSession(active)
 	if publication == nil {
 		writeAppError(w, apperr.ErrNotFound)
 		return
@@ -461,7 +682,7 @@ func (h *Handler) HandleLiveFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if asset.Immutable && !filecache.Enabled() {
-		if cached, ok := h.hotAssets.get(asset.Path, asset.ModTime); ok {
+		if cached, ok := h.hotAssets.getOrLoad(asset.Path, asset.ModTime); ok {
 			h.serveCachedAsset(w, r, fileName, cached)
 			return
 		}
@@ -477,26 +698,6 @@ func (h *Handler) HandleLiveFile(w http.ResponseWriter, r *http.Request) {
 		writeAppError(w, apperr.ErrNotFound)
 		return
 	}
-	if asset.Immutable && !filecache.Enabled() && stat.Size() >= 0 && stat.Size() <= hotAssetMaxItemSize {
-		data := make([]byte, int(stat.Size()))
-		if _, readErr := io.ReadFull(file, data); readErr == nil {
-			var lastMod []string
-			if !asset.ModTime.IsZero() && !asset.ModTime.Equal(unixEpochTime) {
-				lastMod = []string{asset.ModTime.UTC().Format(http.TimeFormat)}
-			}
-			entry := &hotAssetEntry{
-				path:          asset.Path,
-				modTime:       asset.ModTime,
-				modNano:       asset.ModTime.UnixNano(),
-				data:          data,
-				contentLength: []string{strconv.Itoa(len(data))},
-				lastModified:  lastMod,
-			}
-			h.hotAssets.put(entry)
-			h.serveCachedAsset(w, r, fileName, entry)
-			return
-		}
-	}
 	hdr := w.Header()
 	hdr["Content-Type"] = contentTypeHeaderFor(fileName)
 	delete(hdr, "Pragma")
@@ -507,7 +708,9 @@ func (h *Handler) HandleLiveFile(w http.ResponseWriter, r *http.Request) {
 	}
 	counter := &bodyCountWriter{ResponseWriter: w}
 	http.ServeContent(counter, r, fileName, asset.ModTime, file)
-	filecache.DropAfterRead(file)
+	if !asset.Immutable || asset.ModTime.IsZero() || time.Since(asset.ModTime) > activeFrontierPageCacheWindow {
+		filecache.DropAfterRead(file)
+	}
 	h.deps.Observe.AddBytesOut(counter.written)
 }
 
@@ -572,6 +775,12 @@ func (h *Handler) HandleUpstream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, sourceURL, _, _ := active.SourceSnapshot()
+	resolved, err := h.deps.Sessions.ResolveChannelSource(r.Context(), channel, sourceURL, resolver.ReasonStartup, false)
+	if err != nil {
+		h.deps.Observe.IncError()
+		writeAppError(w, err)
+		return
+	}
 	var forwardHeaders http.Header
 	for _, name := range [...]string{"Range", "If-Range"} {
 		values := r.Header.Values(name)
@@ -586,12 +795,24 @@ func (h *Handler) HandleUpstream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	response, err := h.deps.Sessions.Pull().Get(r.Context(), pull.Request{
-		URL: absolute, UserAgent: version.UserAgent(channel.UserAgent),
-		Headers: h.deps.Sessions.HeadersFor(channel), HeaderOrigin: sourceURL, ChannelID: id,
+		URL: absolute, UserAgent: version.UserAgent(resolved.UserAgent),
+		Headers: resolved.Headers, HeaderOrigin: resolved.SourceURL, ChannelID: id,
 		ForwardHeaders:           forwardHeaders,
 		PreserveMediaErrors:      true,
 		UpgradeInsecureRedirects: h.deps.Cfg.UpgradeInsecureRedirectsFor(channel),
 	})
+	if err != nil && apperr.IsAuthRejected(err) && h.deps.Sessions.HasSourceResolver(channel) {
+		if refreshed, rErr := h.deps.Sessions.ResolveChannelSource(r.Context(), channel, sourceURL, resolver.ReasonAuthRejected, true); rErr == nil {
+			resolved = refreshed
+			response, err = h.deps.Sessions.Pull().Get(r.Context(), pull.Request{
+				URL: absolute, UserAgent: version.UserAgent(resolved.UserAgent),
+				Headers: resolved.Headers, HeaderOrigin: resolved.SourceURL, ChannelID: id,
+				ForwardHeaders:           forwardHeaders,
+				PreserveMediaErrors:      true,
+				UpgradeInsecureRedirects: h.deps.Cfg.UpgradeInsecureRedirectsFor(channel),
+			})
+		}
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "probe target") {
 			writeAppError(w, apperr.New(apperr.CodeForbidden, http.StatusForbidden, "upstream host not allowed"))
@@ -646,9 +867,9 @@ func (h *Handler) HandleUpstream(w http.ResponseWriter, r *http.Request) {
 		}
 		var qbuf [256]byte
 		querySuffix := formatUpstreamQuerySuffix(&qbuf, token, rawQueryGet(r.URL.RawQuery, viewerQuery))
-		out, err := egress.RewritePlaylistBytes(
+		out, err := egress.RewritePlaylistBytesAppend(
 			body, response.FinalURL, prefix, querySuffix, h.deps.Allowed, h.shouldRewriteChannel(channel),
-			h.signUpstream(id),
+			h.appendUpstreamSignature(id),
 		)
 		if err != nil {
 			writeAppError(w, apperr.Wrap(apperr.CodeUpstream, http.StatusBadGateway, "invalid upstream playlist", err))
@@ -826,6 +1047,13 @@ func (h *Handler) signature(namespace, channelID, value string) string {
 func (h *Handler) signUpstream(channelID string) egress.UpstreamSigner {
 	return func(absolute string) string {
 		return h.upstreamSignature(channelID, absolute)
+	}
+}
+
+func (h *Handler) appendUpstreamSignature(channelID string) egress.UpstreamSignerAppend {
+	return func(dst []byte, absolute string) []byte {
+		sum := h.computeMAC("upstream", channelID, absolute)
+		return hex.AppendEncode(dst, sum[:])
 	}
 }
 

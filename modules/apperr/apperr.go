@@ -22,11 +22,12 @@ const (
 )
 
 type Error struct {
-	Code       Code
-	Message    string
-	HTTPStatus int
-	Cause      error
-	Public     bool
+	Code           Code
+	Message        string
+	HTTPStatus     int
+	UpstreamStatus int
+	Cause          error
+	Public         bool
 }
 
 func (e *Error) Error() string {
@@ -40,6 +41,34 @@ func (e *Error) Unwrap() error { return e.Cause }
 
 func New(code Code, status int, message string) *Error {
 	return &Error{Code: code, HTTPStatus: status, Message: message, Public: true}
+}
+
+func NewUpstreamStatus(upstreamStatus int, message string) *Error {
+	return &Error{
+		Code:           CodeUpstream,
+		HTTPStatus:     http.StatusBadGateway,
+		UpstreamStatus: upstreamStatus,
+		Message:        message,
+		Public:         true,
+	}
+}
+
+func UpstreamStatusOf(err error) int {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if e, ok := cur.(*Error); ok && e.UpstreamStatus > 0 {
+			return e.UpstreamStatus
+		}
+	}
+	var e *Error
+	if errors.As(err, &e) && e.UpstreamStatus > 0 {
+		return e.UpstreamStatus
+	}
+	return 0
+}
+
+func IsAuthRejected(err error) bool {
+	code := UpstreamStatusOf(err)
+	return code == http.StatusUnauthorized || code == http.StatusForbidden
 }
 
 func Wrap(code Code, status int, message string, cause error) *Error {

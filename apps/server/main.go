@@ -154,6 +154,15 @@ func runServer(cfgPath string) int {
 		StallTimeout: time.Duration(cfg.Packager.FetchStallSec) * time.Second,
 	})
 	sessions := session.NewManager(cat, puller, obs, cfg.Server.DataDir, cfg.FFmpeg, cfg.GlobalKeys(), log, egressRouter)
+	if db != nil {
+		if profiles, rErr := db.ListResolverProfiles(); rErr == nil {
+			defKeyResolver := cfg.Packager.KeyResolver
+			if val, ok, sErr := db.GetSetting("default_key_resolver"); sErr == nil && ok && strings.TrimSpace(val) != "" {
+				defKeyResolver = strings.TrimSpace(val)
+			}
+			sessions.ReloadResolvers(profiles, defKeyResolver, cfg.Egress.TrustProxyDNS)
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

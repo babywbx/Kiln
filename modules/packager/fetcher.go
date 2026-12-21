@@ -5,11 +5,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"sync/atomic"
 
 	"github.com/babywbx/kiln/modules/pull"
 	"github.com/babywbx/kiln/modules/version"
 )
+
+type CredUpdater interface {
+	UpdateCredentials(sourceURL, userAgent string, headers map[string]string)
+}
+
+type pullCreds struct {
+	userAgent    string
+	headers      map[string]string
+	headerOrigin string
+}
 
 type PullFetcher struct {
 	Client                   *pull.Client
@@ -19,15 +31,32 @@ type PullFetcher struct {
 	HeaderOrigin             string
 	MaxBytes                 int64
 	UpgradeInsecureRedirects bool
+	creds                    atomic.Pointer[pullCreds]
+}
+
+func (f *PullFetcher) UpdateCredentials(sourceURL, userAgent string, headers map[string]string) {
+	f.creds.Store(&pullCreds{
+		userAgent:    userAgent,
+		headers:      maps.Clone(headers),
+		headerOrigin: sourceURL,
+	})
+}
+
+func (f *PullFetcher) activeCreds() (string, map[string]string, string) {
+	if c := f.creds.Load(); c != nil {
+		return version.UserAgent(c.userAgent), c.headers, c.headerOrigin
+	}
+	return version.UserAgent(f.UserAgent), f.Headers, f.HeaderOrigin
 }
 
 func (f *PullFetcher) FetchClock(ctx context.Context, url, method string) ([]byte, string, error) {
 	if f.Client == nil {
 		return nil, "", errors.New("packager: no upstream client")
 	}
+	ua, hdrs, origin := f.activeCreds()
 	res, err := f.Client.Do(ctx, method, pull.Request{
-		URL: url, UserAgent: version.UserAgent(f.UserAgent), Headers: f.Headers,
-		HeaderOrigin: f.HeaderOrigin, ChannelID: f.ChannelID,
+		URL: url, UserAgent: ua, Headers: hdrs,
+		HeaderOrigin: origin, ChannelID: f.ChannelID,
 		UpgradeInsecureRedirects: f.UpgradeInsecureRedirects,
 	})
 	if err != nil {
@@ -51,11 +80,12 @@ func (f *PullFetcher) Fetch(ctx context.Context, url string) ([]byte, string, er
 	if f.Client == nil {
 		return nil, "", errors.New("packager: no upstream client")
 	}
+	ua, hdrs, origin := f.activeCreds()
 	return f.Client.GetBytes(ctx, pull.Request{
 		URL:                      url,
-		UserAgent:                version.UserAgent(f.UserAgent),
-		Headers:                  f.Headers,
-		HeaderOrigin:             f.HeaderOrigin,
+		UserAgent:                ua,
+		Headers:                  hdrs,
+		HeaderOrigin:             origin,
 		ChannelID:                f.ChannelID,
 		UpgradeInsecureRedirects: f.UpgradeInsecureRedirects,
 	})
@@ -65,11 +95,12 @@ func (f *PullFetcher) FetchManifestReserved(ctx context.Context, url string, res
 	if f.Client == nil {
 		return nil, "", errors.New("packager: no upstream client")
 	}
+	ua, hdrs, origin := f.activeCreds()
 	return f.Client.GetBytesReserve(ctx, pull.Request{
 		URL:                      url,
-		UserAgent:                version.UserAgent(f.UserAgent),
-		Headers:                  f.Headers,
-		HeaderOrigin:             f.HeaderOrigin,
+		UserAgent:                ua,
+		Headers:                  hdrs,
+		HeaderOrigin:             origin,
 		ChannelID:                f.ChannelID,
 		UpgradeInsecureRedirects: f.UpgradeInsecureRedirects,
 	}, reserve)
@@ -79,11 +110,12 @@ func (f *PullFetcher) FetchReserved(ctx context.Context, url string, reserve fun
 	if f.Client == nil {
 		return nil, "", errors.New("packager: no upstream client")
 	}
+	ua, hdrs, origin := f.activeCreds()
 	return f.Client.GetBytesLimitReserve(ctx, pull.Request{
 		URL:                      url,
-		UserAgent:                version.UserAgent(f.UserAgent),
-		Headers:                  f.Headers,
-		HeaderOrigin:             f.HeaderOrigin,
+		UserAgent:                ua,
+		Headers:                  hdrs,
+		HeaderOrigin:             origin,
 		ChannelID:                f.ChannelID,
 		UpgradeInsecureRedirects: f.UpgradeInsecureRedirects,
 	}, f.MaxBytes, reserve)

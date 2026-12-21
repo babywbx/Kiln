@@ -6,12 +6,24 @@ import (
 	"time"
 
 	"github.com/babywbx/kiln/modules/config"
+	"github.com/babywbx/kiln/modules/packager/mpd"
 )
+
+type ResolvedAuth struct {
+	SourceURL string
+	UserAgent string
+	Headers   map[string]string
+}
+
+type SourceRefreshFunc func(ctx context.Context, reason string) (ResolvedAuth, error)
+
+type KeyResolveFunc func(ctx context.Context, sourceURL string, kids []string, protections []mpd.ProtectionInfo) ([]config.KeyPair, error)
 
 type Request struct {
 	ChannelID                string
 	SourceURL                string
 	Keys                     []config.KeyPair
+	AllowClear               bool
 	Headers                  map[string]string
 	UserAgent                string
 	WorkDir                  string
@@ -20,6 +32,9 @@ type Request struct {
 	Selection                config.TrackSelection
 	Engine                   string
 	UpgradeInsecureRedirects bool
+	SourceResolveMS          int64
+	RefreshSource            SourceRefreshFunc
+	ResolveKeys              KeyResolveFunc
 	Log                      *slog.Logger
 }
 
@@ -82,6 +97,16 @@ type Stats struct {
 	AudioTracks        int     `json:"audio_tracks,omitempty"`
 	TextTracks         int     `json:"text_tracks,omitempty"`
 	ClockOffsetSeconds float64 `json:"clock_offset_seconds,omitempty"`
+
+	ManifestFetchMS   int64  `json:"manifest_fetch_ms,omitempty"`
+	ClockSyncMS       int64  `json:"clock_sync_ms,omitempty"`
+	KeyResolveMS      int64  `json:"key_resolve_ms,omitempty"`
+	InitParseMS       int64  `json:"init_parse_ms,omitempty"`
+	FirstSegmentMS    int64  `json:"first_segment_ms,omitempty"`
+	FirstPlayableMS   int64  `json:"first_playable_ms,omitempty"`
+	DynamicKeys       int    `json:"dynamic_keys,omitempty"`
+	AuthRefreshes     uint64 `json:"auth_refreshes,omitempty"`
+	LastManifestError string `json:"last_manifest_error,omitempty"`
 }
 
 type Publication interface {

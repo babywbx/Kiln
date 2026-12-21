@@ -67,8 +67,58 @@ func (s *Service) WritePrometheus(w io.Writer) error {
 		}
 		writePackagerMetrics(buf, session.ChannelID, *session.Packager)
 	}
+	if snapshot.Resolver != nil {
+		writeResolverMetrics(buf, *snapshot.Resolver)
+	}
+	if len(snapshot.Failures) > 0 {
+		sort.Slice(snapshot.Failures, func(i, j int) bool {
+			if snapshot.Failures[i].Stage != snapshot.Failures[j].Stage {
+				return snapshot.Failures[i].Stage < snapshot.Failures[j].Stage
+			}
+			return snapshot.Failures[i].Category < snapshot.Failures[j].Category
+		})
+		buf.WriteString("# TYPE kiln_session_failures_total counter\n")
+		for _, f := range snapshot.Failures {
+			buf.WriteString("kiln_session_failures_total{stage=")
+			writePromLabel(buf, f.Stage)
+			buf.WriteString(",category=")
+			writePromLabel(buf, f.Category)
+			buf.WriteString("} ")
+			appendUint(buf, f.Count)
+			buf.WriteByte('\n')
+		}
+	}
 	_, err := w.Write(buf.Bytes())
 	return err
+}
+
+func writeResolverMetrics(buf *bytes.Buffer, st ResolverStat) {
+	buf.WriteString("# TYPE kiln_resolver_requests_total counter\n")
+	rows := [...]struct {
+		stage   string
+		outcome string
+		val     uint64
+	}{
+		{"source", "request", st.SourceRequests},
+		{"source", "cache_hit", st.SourceCacheHits},
+		{"source", "error", st.SourceErrors},
+		{"key", "request", st.KeyRequests},
+		{"key", "cache_hit", st.KeyCacheHits},
+		{"key", "error", st.KeyErrors},
+	}
+	for _, r := range rows {
+		buf.WriteString("kiln_resolver_requests_total{stage=")
+		writePromLabel(buf, r.stage)
+		buf.WriteString(",outcome=")
+		writePromLabel(buf, r.outcome)
+		buf.WriteString("} ")
+		appendUint(buf, r.val)
+		buf.WriteByte('\n')
+	}
+	buf.WriteString("# TYPE kiln_resolver_dynamic_keys gauge\nkiln_resolver_dynamic_keys ")
+	b := strconv.AppendInt(buf.AvailableBuffer(), int64(st.DynamicKeysTotal), 10)
+	buf.Write(b)
+	buf.WriteByte('\n')
 }
 
 func writePackagerMetrics(buf *bytes.Buffer, channel string, stat PackagerStat) {
@@ -87,6 +137,7 @@ func writePackagerMetrics(buf *bytes.Buffer, channel string, stat PackagerStat) 
 		{"reresolves", stat.Reresolves},
 		{"track_holds", stat.TrackHolds},
 		{"key_mismatches", stat.KeyMismatches},
+		{"auth_refreshes", stat.AuthRefreshes},
 	}
 	for _, metric := range counters {
 		buf.WriteString("kiln_packager_")
@@ -107,6 +158,10 @@ func writePackagerMetrics(buf *bytes.Buffer, channel string, stat PackagerStat) 
 	writePackagerIntGauge(buf, channel, "audio_tracks", int64(stat.AudioTracks))
 	writePackagerIntGauge(buf, channel, "text_tracks", int64(stat.TextTracks))
 	writePackagerFloatGauge(buf, channel, "clock_offset_seconds", stat.ClockOffsetSeconds)
+	writePackagerIntGauge(buf, channel, "first_playable_ms", stat.FirstPlayableMS)
+	writePackagerIntGauge(buf, channel, "manifest_fetch_ms", stat.ManifestFetchMS)
+	writePackagerIntGauge(buf, channel, "key_resolve_ms", stat.KeyResolveMS)
+	writePackagerIntGauge(buf, channel, "dynamic_keys", int64(stat.DynamicKeys))
 }
 
 func writePackagerGaugePrefix(buf *bytes.Buffer, channel, name string) {

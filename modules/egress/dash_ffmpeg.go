@@ -98,9 +98,6 @@ func StartDashHLS(parent context.Context, opt DashOptions) (*DashJob, error) {
 	if opt.LogLevel == "" {
 		opt.LogLevel = "error"
 	}
-	if len(opt.Keys) == 0 {
-		return nil, fmt.Errorf("dash job requires keys")
-	}
 	log := opt.Logger
 	if log == nil {
 		log = slog.Default()
@@ -112,9 +109,9 @@ func StartDashHLS(parent context.Context, opt DashOptions) (*DashJob, error) {
 		return nil, err
 	}
 	mpdMS := time.Since(t0).Milliseconds()
-	key := selectKey(opt.Keys, mpdBody)
-	if key == "" {
-		return nil, fmt.Errorf("no matching decryption key for mpd")
+	key, err := selectKey(opt.Keys, mpdBody)
+	if err != nil {
+		return nil, err
 	}
 
 	filtered, note, err := FilterMPDForPackWithSelection(mpdBody, resolvedURL, opt.PreferHeight, opt.VideoRepresentationID, opt.AudioRepresentationID)
@@ -385,8 +382,10 @@ func buildPackagerArgs(opt DashOptions, att packAttempt, key, indexPath, segPatt
 			}
 		}
 	}
+	if key != "" {
+		args = append(args, "-cenc_decryption_key", normalizeKey(key))
+	}
 	args = append(args,
-		"-cenc_decryption_key", normalizeKey(key),
 		"-i", att.input,
 		"-map", att.vMap,
 		"-map", att.aMap,
@@ -772,21 +771,31 @@ func readLocalMPD(rawURL string) (string, string, error) {
 	return (&url.URL{Scheme: "file", Path: absPath}).String(), string(body), nil
 }
 
-func selectKey(keys []config.KeyPair, mpd string) string {
-	if len(keys) == 0 {
-		return ""
-	}
+func selectKey(keys []config.KeyPair, mpd string) (string, error) {
 	matches := kidRe.FindAllStringSubmatch(mpd, -1)
-	want := map[string]struct{}{}
-	for _, m := range matches {
-		want[normalizeKid(m[1])] = struct{}{}
-	}
-	for _, k := range keys {
-		if _, ok := want[normalizeKid(k.KID)]; ok {
-			return k.Key
+	if len(matches) > 0 {
+		if len(keys) == 0 {
+			return "", fmt.Errorf("dash job requires keys")
 		}
+		want := make(map[string]struct{}, len(matches))
+		for _, m := range matches {
+			want[normalizeKid(m[1])] = struct{}{}
+		}
+		for _, k := range keys {
+			if _, ok := want[normalizeKid(k.KID)]; ok {
+				return k.Key, nil
+			}
+		}
+		return "", fmt.Errorf("no matching decryption key for mpd")
 	}
-	return keys[0].Key
+	lower := strings.ToLower(mpd)
+	if strings.Contains(lower, "<contentprotection") {
+		if len(keys) == 0 {
+			return "", fmt.Errorf("dash job requires keys")
+		}
+		return keys[0].Key, nil
+	}
+	return "", nil
 }
 
 func normalizeKid(s string) string {

@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"math/bits"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -20,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/babywbx/kiln/modules/apperr"
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/packager/cmaf"
 	"github.com/babywbx/kiln/modules/packager/hls"
@@ -125,12 +128,15 @@ type Options struct {
 
 	StallTimeout time.Duration
 
-	Gate         *byteGate
-	InitPool     chan struct{}
-	DownloadPool chan struct{}
-	DecryptPool  chan struct{}
-	Now          func() time.Time
-	Log          *slog.Logger
+	Gate            *byteGate
+	InitPool        chan struct{}
+	DownloadPool    chan struct{}
+	DecryptPool     chan struct{}
+	SourceResolveMS int64
+	RefreshSource   SourceRefreshFunc
+	ResolveKeys     KeyResolveFunc
+	Now             func() time.Time
+	Log             *slog.Logger
 }
 
 const (
@@ -219,8 +225,13 @@ type trackState struct {
 	nextMSN          uint64
 	nextPartSequence uint64
 
-	lastTime uint64
-	hasLast  bool
+	lastTime             uint64
+	hasLast              bool
+	maxSeenTime          uint64
+	hasMaxSeen           bool
+	reanchoredFrozenTime uint64
+	hasReanchoredFrozen  bool
+	noProgressReanchor   bool
 
 	expectedDTS uint64
 	hasExpected bool
@@ -228,6 +239,7 @@ type trackState struct {
 	forceDiscontinuity bool
 	lastProgress       time.Time
 	lastHeld           time.Time
+	lastReanchorAt     time.Time
 	idle               bool
 
 	lastWanted atomic.Int64
@@ -299,6 +311,23 @@ type Native struct {
 	budgetObserved func(string, int64)
 	stagePrepare   func() error
 
+	keysMu        sync.Mutex
+	keys          atomic.Pointer[cmaf.KeySet]
+	dynamicKeys   atomic.Int32
+	authMu        sync.Mutex
+	lastAuthAt    time.Time
+	authRefreshes atomic.Uint64
+	entryMu       sync.RWMutex
+	entryURL      string
+
+	manifestFetchMS int64
+	clockSyncMS     int64
+	keyResolveMS    int64
+	initParseMS     int64
+	firstSegmentMS  int64
+	firstPlayableMS int64
+	lastManifestErr atomic.Pointer[string]
+
 	refresh string
 
 	epoch time.Time
@@ -339,6 +368,10 @@ type Native struct {
 func (n *Native) Stats() Stats {
 	bytes, items := n.pub.CacheUsage()
 	frontier := n.pub.Frontier()
+	lastErr := ""
+	if p := n.lastManifestErr.Load(); p != nil {
+		lastErr = *p
+	}
 	return Stats{
 		VideoTracks:        len(n.videos),
 		AudioTracks:        len(n.audios),
@@ -360,7 +393,113 @@ func (n *Native) Stats() Stats {
 		CacheItems:         items,
 		VideoFrontier:      frontier[trackVideo],
 		AudioFrontier:      frontier[trackAudio],
+		ManifestFetchMS:    n.manifestFetchMS,
+		ClockSyncMS:        n.clockSyncMS,
+		KeyResolveMS:       n.keyResolveMS,
+		InitParseMS:        n.initParseMS,
+		FirstSegmentMS:     n.firstSegmentMS,
+		FirstPlayableMS:    n.firstPlayableMS,
+		DynamicKeys:        int(n.dynamicKeys.Load()),
+		AuthRefreshes:      n.authRefreshes.Load(),
+		LastManifestError:  lastErr,
 	}
+}
+
+func (n *Native) currentKeys() cmaf.KeySet {
+	if p := n.keys.Load(); p != nil {
+		return *p
+	}
+	return n.opts.Keys
+}
+
+func (n *Native) currentEntryURL() string {
+	n.entryMu.RLock()
+	u := n.entryURL
+	n.entryMu.RUnlock()
+	if u != "" {
+		return u
+	}
+	return n.opts.ManifestURL
+}
+
+func (n *Native) mergeResolvedKeys(pairs []config.KeyPair) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	addMap := make(map[string]string, len(pairs))
+	for _, p := range pairs {
+		addMap[p.KID] = p.Key
+	}
+	parsed, err := cmaf.NewKeySet(addMap)
+	if err != nil {
+		return err
+	}
+	n.keysMu.Lock()
+	defer n.keysMu.Unlock()
+	cur := n.currentKeys()
+	merged := make(cmaf.KeySet, len(cur)+len(parsed))
+	maps.Copy(merged, cur)
+	added := 0
+	for k, v := range parsed {
+		if _, exists := merged[k]; !exists {
+			added++
+		}
+		merged[k] = v
+	}
+	n.keys.Store(&merged)
+	if added > 0 {
+		n.dynamicKeys.Add(int32(added))
+	}
+	return nil
+}
+
+func (n *Native) ensureKIDs(ctx context.Context, kids []string, protections []mpd.ProtectionInfo) error {
+	cur := n.currentKeys()
+	var missing []string
+	for _, kid := range kids {
+		nk := config.NormalizeKID(kid)
+		if nk == "" {
+			continue
+		}
+		if _, ok := cur[nk]; !ok {
+			missing = append(missing, nk)
+		}
+	}
+	if len(missing) == 0 || n.opts.ResolveKeys == nil {
+		return nil
+	}
+	pairs, err := n.opts.ResolveKeys(ctx, n.currentEntryURL(), missing, protections)
+	if err != nil {
+		return WrapStageError(StageKeyResolve, err)
+	}
+	return n.mergeResolvedKeys(pairs)
+}
+
+func (n *Native) refreshUpstreamAuth(ctx context.Context) (bool, error) {
+	if n.opts.RefreshSource == nil {
+		return false, nil
+	}
+	n.authMu.Lock()
+	defer n.authMu.Unlock()
+	now := n.now()
+	if !n.lastAuthAt.IsZero() && now.Sub(n.lastAuthAt) < time.Second {
+		return true, nil
+	}
+	auth, err := n.opts.RefreshSource(ctx, "auth_rejected")
+	if err != nil {
+		return false, WrapStageError(StageSourceResolve, err)
+	}
+	n.lastAuthAt = n.now()
+	n.authRefreshes.Add(1)
+	if auth.SourceURL != "" {
+		n.entryMu.Lock()
+		n.entryURL = auth.SourceURL
+		n.entryMu.Unlock()
+	}
+	if updater, ok := n.opts.Fetcher.(CredUpdater); ok {
+		updater.UpdateCredentials(n.currentEntryURL(), auth.UserAgent, auth.Headers)
+	}
+	return true, nil
 }
 
 type FallbackError struct {
@@ -379,23 +518,72 @@ func StartNative(ctx context.Context, opts Options) (*Native, error) {
 		return nil, errors.New("packager: no fetcher")
 	}
 	opts.applyDefaults()
+	totalStart := time.Now()
 
+	tManifest := time.Now()
 	pres, err := fetchManifest(ctx, opts, opts.ManifestURL)
+	if err != nil && apperr.IsAuthRejected(err) && opts.RefreshSource != nil {
+		auth, rErr := opts.RefreshSource(ctx, "auth_rejected")
+		if rErr != nil {
+			return nil, WrapStageError(StageSourceResolve, rErr)
+		}
+		if auth.SourceURL != "" {
+			opts.ManifestURL = auth.SourceURL
+		}
+		if updater, ok := opts.Fetcher.(CredUpdater); ok {
+			updater.UpdateCredentials(opts.ManifestURL, auth.UserAgent, auth.Headers)
+		}
+		pres, err = fetchManifest(ctx, opts, opts.ManifestURL)
+	}
+	manifestFetchMS := time.Since(tManifest).Milliseconds()
 	if err != nil {
-		return nil, err
+		var fb *FallbackError
+		if errors.As(err, &fb) {
+			return nil, WrapStageError(StageManifestParse, err)
+		}
+		return nil, WrapStageError(StageManifestFetch, err)
 	}
 	if len(opts.Selection.Audio.PreferredLanguages) == 0 {
 		opts.Selection.Audio.PreferredLanguages = append([]string(nil), opts.PreferredAudioLanguages...)
 	}
+
+	var keyResolveDur time.Duration
+	var resolvedDynamicCount int32
+	activeKeys := make(cmaf.KeySet, len(opts.Keys))
+	maps.Copy(activeKeys, opts.Keys)
+
+	manifestKIDs, protections := pres.CollectProtections()
+	if opts.ResolveKeys != nil && len(manifestKIDs) > 0 {
+		var missing []string
+		for _, kid := range manifestKIDs {
+			if _, ok := activeKeys[kid]; !ok {
+				missing = append(missing, kid)
+			}
+		}
+		if len(missing) > 0 {
+			tKey := time.Now()
+			pairs, kErr := opts.ResolveKeys(ctx, opts.ManifestURL, missing, protections)
+			keyResolveDur += time.Since(tKey)
+			if kErr != nil {
+				return nil, WrapStageError(StageKeyResolve, kErr)
+			}
+			if err := mergePairsIntoKeySet(activeKeys, pairs, &resolvedDynamicCount); err != nil {
+				return nil, WrapStageError(StageKeyResolve, err)
+			}
+		}
+	}
+
 	plan, err := PlanFromManifestWithSelection(pres, opts.PreferHeight, opts.Selection)
 	if err != nil {
-		return nil, err
+		return nil, WrapStageError(StageManifestParse, err)
 	}
 	if !plan.Native() {
 		return nil, &FallbackError{Reason: plan.Reason, Allowed: plan.FallbackAllowed,
 			Err: errors.New("manifest is outside the native support matrix")}
 	}
+	tClock := time.Now()
 	clockOffset, clockSource, clockErr := resolveClockOffset(ctx, pres.UTCTimings, opts.Fetcher, opts.Now, pres.BaseURL)
+	clockSyncMS := time.Since(tClock).Milliseconds()
 	if clockErr != nil {
 		opts.Log.Warn("DASH UTC timing failed; using the local clock", "err", clockErr)
 	}
@@ -415,9 +603,11 @@ func StartNative(ctx context.Context, opts Options) (*Native, error) {
 		}
 	}()
 
+	tInit := time.Now()
 	videoInits, audioInits, textInits, initReservations, err := fetchInits(ctx, opts, plan)
+	initParseMS := time.Since(tInit).Milliseconds()
 	if err != nil {
-		return nil, err
+		return nil, WrapStageError(StageInitFetch, err)
 	}
 	defer releaseReservations(initReservations)
 	videoTracks := make([]cmaf.Track, len(videoInits))
@@ -432,7 +622,36 @@ func StartNative(ctx context.Context, opts Options) (*Native, error) {
 	for i, init := range textInits {
 		textTracks[i] = init.Track
 	}
-	if err := VerifyTrackSet(&plan, videoTracks, audioTracks, textTracks, opts.Keys); err != nil {
+	if opts.ResolveKeys != nil {
+		var missingInitKIDs []string
+		seenMissing := make(map[string]struct{})
+		for _, list := range [][]cmaf.Track{videoTracks, audioTracks, textTracks} {
+			for _, tr := range list {
+				if !tr.Encrypted || tr.KID == "" {
+					continue
+				}
+				if _, ok := activeKeys[tr.KID]; !ok {
+					if _, seen := seenMissing[tr.KID]; !seen {
+						seenMissing[tr.KID] = struct{}{}
+						missingInitKIDs = append(missingInitKIDs, tr.KID)
+					}
+				}
+			}
+		}
+		if len(missingInitKIDs) > 0 {
+			tKey := time.Now()
+			pairs, kErr := opts.ResolveKeys(ctx, opts.ManifestURL, missingInitKIDs, protections)
+			keyResolveDur += time.Since(tKey)
+			if kErr != nil {
+				return nil, WrapStageError(StageKeyResolve, kErr)
+			}
+			if err := mergePairsIntoKeySet(activeKeys, pairs, &resolvedDynamicCount); err != nil {
+				return nil, WrapStageError(StageKeyResolve, err)
+			}
+		}
+	}
+	opts.Keys = activeKeys
+	if err := VerifyTrackSet(&plan, videoTracks, audioTracks, textTracks, activeKeys); err != nil {
 		return nil, &FallbackError{Reason: plan.Reason, Allowed: plan.FallbackAllowed, Err: err}
 	}
 	if len(plan.SkippedAudios) > 0 {
@@ -475,23 +694,32 @@ func StartNative(ctx context.Context, opts Options) (*Native, error) {
 
 	now := opts.Now()
 	n := &Native{
-		opts:           opts,
-		now:            opts.Now,
-		sourceNow:      sourceNow,
-		clockOffset:    clockOffset,
-		log:            opts.Log,
-		pub:            pub,
-		plan:           plan,
-		packMode:       packMode(pres, plan),
-		gate:           opts.Gate,
-		download:       opts.DownloadPool,
-		decrypt:        opts.DecryptPool,
-		fetchCap:       fetchCap,
-		refresh:        pres.Refresh,
-		done:           make(chan struct{}),
-		epoch:          presentationEpoch(pres),
-		lastManifestOK: now,
+		opts:            opts,
+		now:             opts.Now,
+		sourceNow:       sourceNow,
+		clockOffset:     clockOffset,
+		log:             opts.Log,
+		pub:             pub,
+		plan:            plan,
+		packMode:        packMode(pres, plan),
+		gate:            opts.Gate,
+		download:        opts.DownloadPool,
+		decrypt:         opts.DecryptPool,
+		fetchCap:        fetchCap,
+		entryURL:        opts.ManifestURL,
+		manifestFetchMS: manifestFetchMS,
+		clockSyncMS:     clockSyncMS,
+		keyResolveMS:    keyResolveDur.Milliseconds(),
+		initParseMS:     initParseMS,
+		refresh:         pres.Refresh,
+		done:            make(chan struct{}),
+		epoch:           presentationEpoch(pres),
+		lastManifestOK:  now,
 	}
+	initialKeyCopy := make(cmaf.KeySet, len(activeKeys))
+	maps.Copy(initialKeyCopy, activeKeys)
+	n.keys.Store(&initialKeyCopy)
+	n.dynamicKeys.Store(resolvedDynamicCount)
 	taken := map[string]struct{}{}
 	for i, rep := range plan.Videos {
 		name := videoTrackName(i, rep, plan.Video, taken)
@@ -534,16 +762,40 @@ func StartNative(ctx context.Context, opts Options) (*Native, error) {
 	runCtx, cancel := context.WithCancel(context.Background())
 	n.cancel = cancel
 
+	tFirstSeg := time.Now()
 	if err := n.publishFirst(ctx, pres); err != nil {
 		cancel()
-		return nil, noFallback(plan, err)
+		return nil, WrapStageError(StageFirstSegment, noFallback(plan, err))
 	}
+	n.firstSegmentMS = time.Since(tFirstSeg).Milliseconds()
+	n.firstPlayableMS = opts.SourceResolveMS + time.Since(totalStart).Milliseconds()
 
 	for _, ts := range n.tracks() {
 		ts.lastProgress = n.now()
 	}
 	go n.run(runCtx, pres)
 	return n, nil
+}
+
+func mergePairsIntoKeySet(dst cmaf.KeySet, pairs []config.KeyPair, added *int32) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+	m := make(map[string]string, len(pairs))
+	for _, p := range pairs {
+		m[p.KID] = p.Key
+	}
+	parsed, err := cmaf.NewKeySet(m)
+	if err != nil {
+		return err
+	}
+	for k, v := range parsed {
+		if _, exists := dst[k]; !exists && added != nil {
+			*added++
+		}
+		dst[k] = v
+	}
+	return nil
 }
 
 func fetchManifest(ctx context.Context, opts Options, manifestURL string) (*mpd.Presentation, error) {
@@ -579,6 +831,10 @@ func transientManifestFetchError(err error) bool {
 	var fallback *FallbackError
 	if errors.As(err, &fallback) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
+	}
+	switch apperr.UpstreamStatusOf(err) {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
@@ -1096,10 +1352,18 @@ func (n *Native) commit(ts *trackState, seg mpd.Segment, p prepared) error {
 	ts.nextSeq++
 	ts.lastTime = seg.Time
 	ts.hasLast = true
+	advanced := !ts.hasMaxSeen || seg.Time > ts.maxSeenTime
+	if advanced {
+		ts.maxSeenTime = seg.Time
+		ts.hasMaxSeen = true
+		ts.hasReanchoredFrozen = false
+	}
 	ts.expectedDTS = expectedDTS
 	ts.hasExpected = true
 	ts.forceDiscontinuity = false
-	ts.lastProgress = n.now()
+	if advanced || !ts.noProgressReanchor {
+		ts.lastProgress = n.now()
+	}
 	ts.readyMillis.Store(readyMillis)
 	return nil
 }
@@ -1291,6 +1555,17 @@ func (n *Native) downloadPool() chan struct{} {
 }
 
 func (n *Native) fetchSegment(ctx context.Context, url string) ([]byte, *byteReservation, error) {
+	raw, reservation, err := n.fetchSegmentAttempt(ctx, url)
+	if err != nil && apperr.IsAuthRejected(err) && n.opts.RefreshSource != nil {
+		if refreshed, rErr := n.refreshUpstreamAuth(ctx); rErr == nil && refreshed {
+			n.forceResolve.Store(true)
+			raw, reservation, err = n.fetchSegmentAttempt(ctx, url)
+		}
+	}
+	return raw, reservation, err
+}
+
+func (n *Native) fetchSegmentAttempt(ctx context.Context, url string) ([]byte, *byteReservation, error) {
 	if n.fetchCap <= 0 {
 		raw, _, reservation, err := fetchBounded(ctx, n.opts.Fetcher, n.gate, n.downloadPool(),
 			n.opts.MaxSegmentBytes, url)
@@ -1424,8 +1699,15 @@ func (n *Native) prepare(ctx context.Context, ts *trackState, seg mpd.Segment) (
 		}
 		var clear *cmaf.Segment
 		var decryptErr error
+		activeKeys := n.currentKeys()
+		if ts.init.Track.Encrypted && ts.init.Track.KID != "" {
+			if _, ok := activeKeys[ts.init.Track.KID]; !ok && n.opts.ResolveKeys != nil {
+				_ = n.ensureKIDs(ctx, []string{ts.init.Track.KID}, ts.rep.Protections)
+				activeKeys = n.currentKeys()
+			}
+		}
 		res.staged, err = n.pub.StageWrite(func(dst io.Writer) error {
-			clear, decryptErr = ts.init.DecryptOwnedTo(raw, n.opts.Keys, dst)
+			clear, decryptErr = ts.init.DecryptOwnedTo(raw, activeKeys, dst)
 			if decryptErr != nil {
 				return decryptErr
 			}
@@ -1461,7 +1743,14 @@ func (n *Native) prepare(ctx context.Context, ts *trackState, seg mpd.Segment) (
 		n.observeBudget("staged")
 		return res
 	}
-	clear, err := ts.init.DecryptOwnedReserved(raw, n.opts.Keys, func(clearCapacity int64) error {
+	activeKeys := n.currentKeys()
+	if ts.init.Track.Encrypted && ts.init.Track.KID != "" {
+		if _, ok := activeKeys[ts.init.Track.KID]; !ok && n.opts.ResolveKeys != nil {
+			_ = n.ensureKIDs(ctx, []string{ts.init.Track.KID}, ts.rep.Protections)
+			activeKeys = n.currentKeys()
+		}
+	}
+	clear, err := ts.init.DecryptOwnedReserved(raw, activeKeys, func(clearCapacity int64) error {
 		if !reservation.resizeContext(ctx, addBytes(int64(cap(raw)), clearCapacity)) {
 			return errors.New("segment memory budget exhausted")
 		}
@@ -1568,7 +1857,7 @@ func (n *Native) prepareText(ctx context.Context, ts *trackState, seg mpd.Segmen
 		return res
 	}
 	started := time.Now()
-	decoded, err := ts.init.DecodeTextOwned(raw, n.opts.Keys)
+	decoded, err := ts.init.DecodeTextOwned(raw, n.currentKeys())
 	<-pool
 	n.decryptNanos.Add(int64(time.Since(started)))
 	if err != nil {
@@ -1686,10 +1975,13 @@ func (n *Native) run(ctx context.Context, pres *mpd.Presentation) {
 				return
 			}
 			n.manifestErrs.Add(1)
-			n.log.Warn("mpd refresh failed", "err", safeLogError(err))
+			safeMsg := safeLogError(err)
+			n.lastManifestErr.Store(&safeMsg)
+			n.log.Warn("mpd refresh failed", "err", safeMsg)
 			timer.Reset(interval)
 			continue
 		}
+		n.lastManifestErr.Store(nil)
 		n.lastManifestOK = n.now()
 		advanceErr := n.advance(ctx, next)
 		if advanceErr != nil {
@@ -1721,7 +2013,8 @@ func (n *Native) run(ctx context.Context, pres *mpd.Presentation) {
 }
 
 func (n *Native) refreshManifest(ctx context.Context) (*mpd.Presentation, error) {
-	if n.forceResolve.Swap(false) && n.refresh != n.opts.ManifestURL {
+	entry := n.currentEntryURL()
+	if n.forceResolve.Swap(false) && n.refresh != entry {
 		n.log.Warn("media stalled on the pinned session, re-resolving from the entry url",
 			"pinned", safeLogURL(n.refresh))
 		return n.resolveEntry(ctx)
@@ -1732,12 +2025,23 @@ func (n *Native) refreshManifest(ctx context.Context) (*mpd.Presentation, error)
 		n.refresh = pres.Refresh
 		return pres, nil
 	}
-	if ctx.Err() != nil || n.refresh == n.opts.ManifestURL {
+	if ctx.Err() != nil {
 		return nil, err
 	}
-	n.log.Warn("pinned manifest failed, re-resolving from the entry url",
-		"pinned", safeLogURL(n.refresh), "err", safeLogError(err))
-	return n.resolveEntry(ctx)
+	if n.refresh != entry {
+		n.log.Warn("pinned manifest failed, re-resolving from the entry url",
+			"pinned", safeLogURL(n.refresh), "err", safeLogError(err))
+		pres, err = n.resolveEntry(ctx)
+		if err == nil {
+			return pres, nil
+		}
+	}
+	if apperr.IsAuthRejected(err) && n.opts.RefreshSource != nil {
+		if refreshed, rErr := n.refreshUpstreamAuth(ctx); rErr == nil && refreshed {
+			return n.resolveEntry(ctx)
+		}
+	}
+	return nil, err
 }
 
 func safeLogURL(raw string) string {
@@ -1763,19 +2067,33 @@ func (n *Native) checkStalled() error {
 	if now.Sub(n.lastManifestOK) > n.opts.StallTimeout {
 		return nil
 	}
+	if n.video != nil && now.Sub(n.video.lastProgress) > n.opts.StallTimeout {
+		return &fatalError{WrapStageError(StageTimelineStall,
+			fmt.Errorf("no segment published for %s while the manifest kept updating", n.opts.StallTimeout))}
+	}
 	for _, ts := range n.tracks() {
+		if ts.idle || ts.init.Track.Kind == cmaf.KindText {
+			continue
+		}
 		if now.Sub(ts.lastProgress) <= n.opts.StallTimeout {
 			return nil
 		}
 	}
-	return &fatalError{fmt.Errorf("no segment published for %s while the manifest kept updating",
-		n.opts.StallTimeout)}
+	return &fatalError{WrapStageError(StageTimelineStall,
+		fmt.Errorf("no segment published for %s while the manifest kept updating", n.opts.StallTimeout))}
 }
 
 func (n *Native) resolveEntry(ctx context.Context) (*mpd.Presentation, error) {
-	pres, err := fetchManifest(ctx, n.opts, n.opts.ManifestURL)
+	pres, err := fetchManifest(ctx, n.opts, n.currentEntryURL())
 	if err != nil {
-		return nil, err
+		if apperr.IsAuthRejected(err) && n.opts.RefreshSource != nil {
+			if refreshed, rErr := n.refreshUpstreamAuth(ctx); rErr == nil && refreshed {
+				pres, err = fetchManifest(ctx, n.opts, n.currentEntryURL())
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	n.reresolves.Add(1)
 	n.refresh = pres.Refresh
@@ -1905,7 +2223,50 @@ func (n *Native) advanceTrack(ctx context.Context, pres *mpd.Presentation, ts *t
 		}
 		return nil
 	}
-	segs, err := pres.AvailableSegments(0, ts.rep, n.sourceNow())
+	sourceNow := n.sourceNow()
+	if pres.Dynamic && ts.hasLast && !ts.idle {
+		pending, newestTime, hasAny, err := pres.AvailableSegmentsAfter(0, ts.rep, sourceNow, ts.lastTime)
+		if err != nil {
+			return err
+		}
+		if !hasAny {
+			return nil
+		}
+		if reason, ok := n.needsReanchorTime(ts, newestTime); ok {
+			if reason == reasonNoProgress {
+				n.forceResolve.Store(true)
+				if ts.hasReanchoredFrozen && newestTime == ts.reanchoredFrozenTime {
+					ts.lastReanchorAt = n.now()
+					return nil
+				}
+			}
+			segs, fullErr := pres.AvailableSegments(0, ts.rep, sourceNow)
+			if fullErr != nil || len(segs) == 0 {
+				return fullErr
+			}
+			if err := n.reanchor(ctx, ts, reason); err != nil {
+				return err
+			}
+			if reason == reasonNoProgress && ts.hasMaxSeen && newestTime <= ts.maxSeenTime {
+				ts.noProgressReanchor = true
+				ts.hasReanchoredFrozen = true
+				ts.reanchoredFrozenTime = newestTime
+			} else {
+				ts.noProgressReanchor = false
+				ts.hasMaxSeen = false
+				ts.hasReanchoredFrozen = false
+			}
+			err := n.publishSegments(ctx, ts, n.startWindow(pres, segs))
+			ts.noProgressReanchor = false
+			return err
+		}
+		if ts != n.video {
+			pending = n.holdBehindVideo(ts, pending)
+		}
+		return n.publishSegments(ctx, ts, pending)
+	}
+
+	segs, err := pres.AvailableSegments(0, ts.rep, sourceNow)
 	if err != nil {
 		return err
 	}
@@ -1929,19 +2290,6 @@ func (n *Native) advanceTrack(ctx context.Context, pres *mpd.Presentation, ts *t
 			pending = n.holdBehindVideo(ts, pending)
 		}
 		return n.publishSegments(ctx, ts, pending)
-	}
-
-	if pres.Dynamic {
-		if reason, ok := n.needsReanchor(ts, segs); ok {
-
-			if reason == reasonNoProgress {
-				n.forceResolve.Store(true)
-			}
-			if err := n.reanchor(ctx, ts, reason); err != nil {
-				return err
-			}
-			return n.publishSegments(ctx, ts, n.startWindow(pres, segs))
-		}
 	}
 
 	pending := make([]mpd.Segment, 0, len(segs))
@@ -1988,18 +2336,26 @@ const (
 )
 
 func (n *Native) needsReanchor(ts *trackState, segs []mpd.Segment) (string, bool) {
+	if !ts.hasLast || len(segs) == 0 {
+		return "", false
+	}
+	return n.needsReanchorTime(ts, segs[len(segs)-1].Time)
+}
+
+func (n *Native) needsReanchorTime(ts *trackState, newestTime uint64) (string, bool) {
 	if !ts.hasLast {
 		return "", false
 	}
-
-	newest := segs[len(segs)-1]
-	if newest.Time < ts.lastTime {
+	if newestTime < ts.lastTime {
 		return reasonRollback, true
 	}
 
 	reference := ts.lastProgress
 	if ts.lastHeld.After(reference) {
 		reference = ts.lastHeld
+	}
+	if ts.lastReanchorAt.After(reference) {
+		reference = ts.lastReanchorAt
 	}
 	if n.opts.ReanchorAfter > 0 && n.now().Sub(reference) > n.opts.ReanchorAfter {
 		return reasonNoProgress, true
@@ -2009,6 +2365,7 @@ func (n *Native) needsReanchor(ts *trackState, segs []mpd.Segment) (string, bool
 
 func (n *Native) reanchor(ctx context.Context, ts *trackState, reason string) error {
 	count := n.reanchors.Add(1)
+	ts.lastReanchorAt = n.now()
 	n.log.Warn("live re-anchor", "track", ts.name, "reason", reason, "count", count)
 
 	limit := min(n.opts.MaxSegmentBytes, int64(defaultMaxInitBytes))
@@ -2019,12 +2376,19 @@ func (n *Native) reanchor(ctx context.Context, ts *trackState, reason string) er
 	defer reservation.release()
 
 	if init.Track.Codec != ts.init.Track.Codec {
-		return &fatalError{fmt.Errorf("codec changed from %s to %s on %s; cannot continue natively",
-			ts.init.Track.Codec, init.Track.Codec, ts.rep.ID)}
+		return &fatalError{WrapStageError(StageTrackChange,
+			fmt.Errorf("codec changed from %s to %s on %s; cannot continue natively",
+				ts.init.Track.Codec, init.Track.Codec, ts.rep.ID))}
 	}
-	if init.Track.KID != ts.init.Track.KID {
-		if _, ok := n.opts.Keys[init.Track.KID]; !ok {
-			return fmt.Errorf("no key for the new kid %s on %s", init.Track.KID, ts.rep.ID)
+	if init.Track.Encrypted && init.Track.KID != "" && init.Track.KID != ts.init.Track.KID {
+		if _, ok := n.currentKeys()[init.Track.KID]; !ok {
+			if err := n.ensureKIDs(ctx, []string{init.Track.KID}, ts.rep.Protections); err != nil {
+				return &fatalError{err}
+			}
+			if _, ok := n.currentKeys()[init.Track.KID]; !ok {
+				return &fatalError{WrapStageError(StageKeyResolve,
+					fmt.Errorf("no key for the new kid %s on %s", init.Track.KID, ts.rep.ID))}
+			}
 		}
 	}
 
@@ -2041,7 +2405,6 @@ func (n *Native) reanchor(ctx context.Context, ts *trackState, reason string) er
 	ts.hasLast = false
 	ts.hasExpected = false
 	ts.forceDiscontinuity = true
-	ts.lastProgress = n.now()
 	return nil
 }
 

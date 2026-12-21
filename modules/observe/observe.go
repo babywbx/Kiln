@@ -7,28 +7,55 @@ import (
 	"time"
 )
 
+type failureKey struct {
+	stage    string
+	category string
+}
+
+type ResolverStat struct {
+	SourceRequests   uint64 `json:"source_requests"`
+	SourceCacheHits  uint64 `json:"source_cache_hits"`
+	SourceErrors     uint64 `json:"source_errors"`
+	KeyRequests      uint64 `json:"key_requests"`
+	KeyCacheHits     uint64 `json:"key_cache_hits"`
+	KeyErrors        uint64 `json:"key_errors"`
+	DynamicKeysTotal int    `json:"dynamic_keys_total"`
+}
+
+type FailureCount struct {
+	Stage    string `json:"stage"`
+	Category string `json:"category"`
+	Count    uint64 `json:"count"`
+}
+
 type Service struct {
-	startedAt time.Time
-	bytesIn   atomic.Uint64
-	bytesOut  atomic.Uint64
-	requests  atomic.Uint64
-	errors    atomic.Uint64
-	mu        sync.RWMutex
-	sessions  map[string]SessionStat
+	startedAt    time.Time
+	bytesIn      atomic.Uint64
+	bytesOut     atomic.Uint64
+	requests     atomic.Uint64
+	errors       atomic.Uint64
+	mu           sync.RWMutex
+	sessions     map[string]SessionStat
+	failures     map[failureKey]uint64
+	resolverFunc func() ResolverStat
 }
 
 type SessionStat struct {
-	ChannelID      string        `json:"channel_id"`
-	Mode           string        `json:"mode"`
-	Engine         string        `json:"engine,omitempty"`
-	PackMode       string        `json:"pack_mode,omitempty"`
-	FallbackReason string        `json:"fallback_reason,omitempty"`
-	StartedAt      time.Time     `json:"started_at"`
-	LastTouch      time.Time     `json:"last_touch"`
-	State          string        `json:"state"`
-	Errors         int           `json:"errors"`
-	LastError      string        `json:"last_error,omitempty"`
-	Packager       *PackagerStat `json:"packager,omitempty"`
+	ChannelID       string        `json:"channel_id"`
+	Mode            string        `json:"mode"`
+	Engine          string        `json:"engine,omitempty"`
+	PackMode        string        `json:"pack_mode,omitempty"`
+	FallbackReason  string        `json:"fallback_reason,omitempty"`
+	StartedAt       time.Time     `json:"started_at"`
+	LastTouch       time.Time     `json:"last_touch"`
+	State           string        `json:"state"`
+	Errors          int           `json:"errors"`
+	LastError       string        `json:"last_error,omitempty"`
+	FailureStage    string        `json:"failure_stage,omitempty"`
+	FailureCategory string        `json:"failure_category,omitempty"`
+	UpstreamStatus  int           `json:"upstream_status,omitempty"`
+	SourceResolveMS int64         `json:"source_resolve_ms,omitempty"`
+	Packager        *PackagerStat `json:"packager,omitempty"`
 }
 
 type PackagerStat struct {
@@ -52,24 +79,55 @@ type PackagerStat struct {
 	AudioTracks        int     `json:"audio_tracks,omitempty"`
 	TextTracks         int     `json:"text_tracks,omitempty"`
 	ClockOffsetSeconds float64 `json:"clock_offset_seconds,omitempty"`
+	ManifestFetchMS    int64   `json:"manifest_fetch_ms,omitempty"`
+	ClockSyncMS        int64   `json:"clock_sync_ms,omitempty"`
+	KeyResolveMS       int64   `json:"key_resolve_ms,omitempty"`
+	InitParseMS        int64   `json:"init_parse_ms,omitempty"`
+	FirstSegmentMS     int64   `json:"first_segment_ms,omitempty"`
+	FirstPlayableMS    int64   `json:"first_playable_ms,omitempty"`
+	DynamicKeys        int     `json:"dynamic_keys,omitempty"`
+	AuthRefreshes      uint64  `json:"auth_refreshes,omitempty"`
+	LastManifestError  string  `json:"last_manifest_error,omitempty"`
 }
 
 type Snapshot struct {
-	UptimeSec    uint64        `json:"uptime_sec"`
-	BytesIn      uint64        `json:"bytes_in"`
-	BytesOut     uint64        `json:"bytes_out"`
-	Requests     uint64        `json:"requests"`
-	Errors       uint64        `json:"errors"`
-	Goroutines   int           `json:"goroutines"`
-	Sessions     []SessionStat `json:"sessions"`
-	SessionCount int           `json:"session_count"`
+	UptimeSec    uint64         `json:"uptime_sec"`
+	BytesIn      uint64         `json:"bytes_in"`
+	BytesOut     uint64         `json:"bytes_out"`
+	Requests     uint64         `json:"requests"`
+	Errors       uint64         `json:"errors"`
+	Goroutines   int            `json:"goroutines"`
+	Sessions     []SessionStat  `json:"sessions"`
+	SessionCount int            `json:"session_count"`
+	Resolver     *ResolverStat  `json:"resolver,omitempty"`
+	Failures     []FailureCount `json:"failures,omitempty"`
 }
 
 func New() *Service {
 	return &Service{
 		startedAt: time.Now(),
 		sessions:  map[string]SessionStat{},
+		failures:  map[failureKey]uint64{},
 	}
+}
+
+func (s *Service) SetResolverStats(fn func() ResolverStat) {
+	s.mu.Lock()
+	s.resolverFunc = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) RecordFailure(stage, category string) {
+	if stage == "" || category == "" {
+		return
+	}
+	s.mu.Lock()
+	if len(s.failures) < 256 {
+		s.failures[failureKey{stage: stage, category: category}]++
+	} else if _, ok := s.failures[failureKey{stage: stage, category: category}]; ok {
+		s.failures[failureKey{stage: stage, category: category}]++
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) AddBytesIn(n int64) {
@@ -116,7 +174,20 @@ func (s *Service) Snapshot() Snapshot {
 		list = append(list, v)
 	}
 	n := len(s.sessions)
+	var failures []FailureCount
+	if len(s.failures) > 0 {
+		failures = make([]FailureCount, 0, len(s.failures))
+		for k, count := range s.failures {
+			failures = append(failures, FailureCount{Stage: k.stage, Category: k.category, Count: count})
+		}
+	}
+	resFn := s.resolverFunc
 	s.mu.RUnlock()
+	var resStat *ResolverStat
+	if resFn != nil {
+		st := resFn()
+		resStat = &st
+	}
 	return Snapshot{
 		UptimeSec:    uint64(time.Since(s.startedAt).Seconds()),
 		BytesIn:      s.bytesIn.Load(),
@@ -126,5 +197,7 @@ func (s *Service) Snapshot() Snapshot {
 		Goroutines:   runtime.NumGoroutine(),
 		Sessions:     list,
 		SessionCount: n,
+		Resolver:     resStat,
+		Failures:     failures,
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/babywbx/kiln/modules/config"
 	"github.com/babywbx/kiln/modules/packager/cmaf"
 	"github.com/babywbx/kiln/modules/packager/hls"
+	"github.com/babywbx/kiln/modules/packager/mpd"
 )
 
 type NativeAdapter struct {
@@ -63,9 +64,9 @@ func (a *NativeAdapter) SetInflightBytes(limit int64) {
 }
 
 func (a *NativeAdapter) Start(ctx context.Context, req Request) (Job, error) {
-	keys, err := keySet(req.Keys)
+	keys, err := keySet(req.Keys, req.AllowClear || req.ResolveKeys != nil)
 	if err != nil {
-		return nil, &FallbackError{Reason: ReasonMissingKey, Allowed: true, Err: err}
+		return nil, &FallbackError{Reason: ReasonMissingKey, Allowed: false, Err: err}
 	}
 	native, err := StartNative(ctx, Options{
 		ManifestURL:             req.SourceURL,
@@ -92,6 +93,9 @@ func (a *NativeAdapter) Start(ctx context.Context, req Request) (Job, error) {
 		DownloadPool:            a.download,
 		DecryptPool:             a.decrypt,
 		Grace:                   a.grace,
+		SourceResolveMS:         req.SourceResolveMS,
+		RefreshSource:           req.RefreshSource,
+		ResolveKeys:             req.ResolveKeys,
 		Now:                     a.now,
 		Log:                     req.Log,
 	})
@@ -101,8 +105,11 @@ func (a *NativeAdapter) Start(ctx context.Context, req Request) (Job, error) {
 	return &nativeJob{native: native, pub: &nativePublication{pub: native.Publication(), native: native, dir: req.WorkDir}}, nil
 }
 
-func keySet(pairs []config.KeyPair) (cmaf.KeySet, error) {
+func keySet(pairs []config.KeyPair, allowEmpty bool) (cmaf.KeySet, error) {
 	if len(pairs) == 0 {
+		if allowEmpty {
+			return cmaf.KeySet{}, nil
+		}
 		return nil, errors.New("no decryption keys configured")
 	}
 	m := make(map[string]string, len(pairs))
@@ -196,6 +203,18 @@ func (a *AdaptivePackager) Start(ctx context.Context, req Request) (Job, error) 
 		return a.startFFmpeg(ctx, req, "")
 	}
 
+	var dynamicKeys []config.KeyPair
+	origResolveKeys := req.ResolveKeys
+	if origResolveKeys != nil {
+		req.ResolveKeys = func(kCtx context.Context, src string, kids []string, prots []mpd.ProtectionInfo) ([]config.KeyPair, error) {
+			pairs, kErr := origResolveKeys(kCtx, src, kids, prots)
+			if kErr == nil && len(pairs) > 0 {
+				dynamicKeys = append(dynamicKeys, pairs...)
+			}
+			return pairs, kErr
+		}
+	}
+
 	job, err := a.native.Start(ctx, cleanWorkDir(req, "native"))
 	if err == nil {
 		return job, nil
@@ -210,18 +229,43 @@ func (a *AdaptivePackager) Start(ctx context.Context, req Request) (Job, error) 
 	if errors.As(err, &fb) {
 		reason = fb.Reason
 		if !fb.Allowed {
-
-			return nil, apperr.Wrap(apperr.CodeUpstream, 502,
-				"native cannot handle this source and ffmpeg would decode it incorrectly", err)
+			return nil, WrapStageError("", apperr.Wrap(apperr.CodeUpstream, 502,
+				"native cannot handle this source and ffmpeg would decode it incorrectly", err))
 		}
 	}
 	if strategy == StrategyNative {
-		return nil, apperr.Wrap(apperr.CodeUpstream, 502,
-			"engine=native but the source cannot be served natively", err)
+		return nil, WrapStageError("", apperr.Wrap(apperr.CodeUpstream, 502,
+			"engine=native but the source cannot be served natively", err))
+	}
+	if ShouldPreventFFmpegFallback(err) {
+		return nil, WrapStageError("", err)
+	}
+	if len(dynamicKeys) > 0 {
+		req.Keys = mergeKeyPairs(req.Keys, dynamicKeys)
 	}
 
 	a.log.Info("falling back to ffmpeg", "channel", req.ChannelID, "reason", reason, "err", err)
 	return a.startFFmpeg(ctx, req, reason)
+}
+
+func mergeKeyPairs(base, extra []config.KeyPair) []config.KeyPair {
+	out := make([]config.KeyPair, 0, len(base)+len(extra))
+	seen := make(map[string]int, len(base)+len(extra))
+	for _, p := range base {
+		nk := config.NormalizeKID(p.KID)
+		seen[nk] = len(out)
+		out = append(out, p)
+	}
+	for _, p := range extra {
+		nk := config.NormalizeKID(p.KID)
+		if idx, ok := seen[nk]; ok {
+			out[idx] = p
+		} else {
+			seen[nk] = len(out)
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (a *AdaptivePackager) startFFmpeg(ctx context.Context, req Request, reason string) (Job, error) {
