@@ -25,7 +25,7 @@ export function resolversCard(ctx, data, egressData) {
       toast(vt("resolver.defaultKeySaved"));
       await ctx.reload();
     } catch (error) {
-      toastError(error, vt("resolver.defaultKeyFailed"));
+      toastError(error, vt("resolver.defaultKeyFailed"), { serverDetail: true });
       defaultSelect.value = defaultKeyID;
       defaultSelect.disabled = false;
     }
@@ -71,9 +71,9 @@ function resolverRow(ctx, item, defaultKeyID, proxies) {
       item.name ? h("div", { class: "muted", text: item.name }) : null,
     ),
     h("td", {}, h("div", { class: "badge-row" }, ...stages)),
-    h("td", { class: "mono muted", text: item.proxy || "auto" }),
+    h("td", { class: "mono muted", text: item.proxy || "direct" }),
     h("td", { class: "mono muted", text: `${item.timeout_ms || 5000} ms` }),
-    h("td", {}, item.disabled ? badge(vt("state.disabled"), "neutral") : badge(vt("common.enable"), "success")),
+    h("td", {}, item.disabled ? badge(vt("state.disabled"), "neutral") : badge(vt("state.enabled"), "success")),
     h(
       "td",
       {},
@@ -123,7 +123,7 @@ function openResolverEditor(ctx, existing, proxies) {
   if (existing?.proxy && !proxyChoices.some(([val]) => val === existing.proxy)) {
     proxyChoices.push([existing.proxy, existing.proxy]);
   }
-  const proxySelect = select("resolver_proxy", proxyChoices, existing?.proxy || "auto");
+  const proxySelect = select("resolver_proxy", proxyChoices, existing?.proxy || "direct");
   const timeoutInput = input("resolver_timeout_ms", String(existing?.timeout_ms || 5000), {
     type: "number",
     min: 100,
@@ -133,8 +133,8 @@ function openResolverEditor(ctx, existing, proxies) {
     name: "resolver_headers",
     rows: 3,
     placeholder: "Authorization: Bearer …",
-    value: Object.entries(existing?.headers || {}).map(([k, v]) => `${k}: ${v}`).join("\n"),
   });
+  headersInput.value = Object.entries(existing?.headers || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
   const disabledInput = h("input", { type: "checkbox", checked: Boolean(existing?.disabled) });
 
   const buildProfile = () => ({
@@ -166,7 +166,7 @@ function openResolverEditor(ctx, existing, proxies) {
         toast(vt(existing ? "resolver.saved" : "resolver.created"));
         await ctx.reload();
       } catch (error) {
-        toastError(error, vt("resolver.saveFailed"));
+        toastError(error, vt("resolver.saveFailed"), { serverDetail: true });
         setBusy(saveBtn, false);
       }
     },
@@ -201,9 +201,7 @@ function openResolverEditor(ctx, existing, proxies) {
 
 function openResolverTest(item) {
   const sampleURL = input("test_source_url", "https://example.com/live/manifest.mpd", { type: "url" });
-  const sampleKIDs = input("test_kids", item.key_url ? "0123456789abcdef0123456789abcdef" : "", {
-    placeholder: "0123456789abcdef0123456789abcdef",
-  });
+  const sampleKIDs = input("test_kids", "", { placeholder: "00112233445566778899aabbccddeeff" });
   const runBtn = button(vt("resolver.testRun"), {
     kind: "primary",
     iconName: "activity",
@@ -216,6 +214,10 @@ function openResolverTest(item) {
           test_source_url: sampleURL.value.trim(),
           test_kids: kids,
         });
+        if (!res.source_tested && !res.key_tested) {
+          toast(vt("resolver.testNothing"), vt("resolver.testNothingHint"), "info");
+          return;
+        }
         toast(
           vt("resolver.testOK"),
           vt("resolver.testOKDetail", {
@@ -226,7 +228,7 @@ function openResolverTest(item) {
         );
         closeModal();
       } catch (error) {
-        toastError(error, vt("resolver.testFailed"));
+        toastError(error, vt("resolver.testFailed"), { serverDetail: true });
       } finally {
         setBusy(runBtn, false);
       }
@@ -259,6 +261,6 @@ async function removeResolver(ctx, item) {
     toast(vt("resolver.deleted"));
     await ctx.reload();
   } catch (error) {
-    toastError(error, vt("resolver.deleteFailed"));
+    toastError(error, vt("resolver.deleteFailed"), { serverDetail: true });
   }
 }

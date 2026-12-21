@@ -98,6 +98,35 @@ test("admin session tolerates blocked web storage", (t) => {
   assert.doesNotThrow(clearSession);
 });
 
+test("a new tab waits for a shared session only when another tab signed in", (t) => {
+  FakeBroadcastChannel.reset();
+  withBrowserGlobals(t, { BroadcastChannel: FakeBroadcastChannel, fetch: async () => new Response("{}", { status: 401 }) });
+  const sharedLocalStorage = createMemoryStorage();
+  const tabs = [];
+  t.after(() => {
+    for (const tab of tabs) tab.dispose();
+    FakeBroadcastChannel.reset();
+  });
+  const openTab = () => {
+    const tab = createSessionClient({
+      window: { BroadcastChannel: FakeBroadcastChannel, localStorage: sharedLocalStorage, sessionStorage: createMemoryStorage() },
+    });
+    tabs.push(tab);
+    return tab;
+  };
+
+  const first = openTab();
+  assert.equal(openTab().mayShareSession(), false);
+  first.saveSession("tab-only", "2999-01-01T00:00:00Z", false);
+  assert.equal(first.mayShareSession(), false);
+  assert.equal(openTab().mayShareSession(), true);
+  first.clearSession();
+  assert.equal(openTab().mayShareSession(), false);
+  first.saveSession("expired", "2000-01-01T00:00:00Z", false);
+  assert.equal(openTab().mayShareSession(), false);
+  assert.equal(createSessionClient({ window: { localStorage: sharedLocalStorage, sessionStorage: createMemoryStorage() }, channel: null }).mayShareSession(), false);
+});
+
 function jwt(iat, label) {
   return `header.${Buffer.from(JSON.stringify({ iat, label })).toString("base64url")}.signature`;
 }

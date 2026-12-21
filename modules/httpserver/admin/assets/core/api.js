@@ -3,6 +3,7 @@ import { i18n } from "./i18n.js";
 const TOKEN_KEY = "kiln.admin.token";
 const EXPIRES_KEY = "kiln.admin.expires";
 const ISSUED_KEY = "kiln.admin.issued";
+const SHARED_HINT_KEY = "kiln.admin.shared";
 
 export class ApiError extends Error {
   constructor(message, details = {}) {
@@ -136,6 +137,12 @@ export function createSessionClient(options = {}) {
       removeStorage(storage, EXPIRES_KEY);
       removeStorage(storage, ISSUED_KEY);
     }
+    removeStorage(browserStorage("localStorage"), SHARED_HINT_KEY);
+  }
+
+  function markSharedSession(expiresAt) {
+    const expires = Date.parse(expiresAt || "");
+    writeStorage(browserStorage("localStorage"), SHARED_HINT_KEY, String(Number.isFinite(expires) ? expires : 0));
   }
 
   function cancelSessionWaiters() {
@@ -162,6 +169,7 @@ export function createSessionClient(options = {}) {
     writeStorage(storage, TOKEN_KEY, message.token);
     writeStorage(storage, EXPIRES_KEY, message.expiresAt || "");
     writeStorage(storage, ISSUED_KEY, String(issuedAt));
+    markSharedSession(message.expiresAt);
     session.token = message.token;
     session.expiresAt = message.expiresAt || "";
     session.issuedAt = issuedAt;
@@ -292,6 +300,7 @@ export function createSessionClient(options = {}) {
       writeStorage(storage, TOKEN_KEY, token);
       writeStorage(storage, EXPIRES_KEY, expiresAt || "");
       writeStorage(storage, ISSUED_KEY, String(issuedAt));
+      markSharedSession(expiresAt);
       session.token = token;
       session.expiresAt = expiresAt || "";
       session.issuedAt = issuedAt;
@@ -305,6 +314,13 @@ export function createSessionClient(options = {}) {
     },
     remembersSession() {
       return Boolean(readStorage(browserStorage("localStorage"), TOKEN_KEY));
+    },
+    mayShareSession() {
+      if (session.authenticated || !sessionChannel) return false;
+      const raw = readStorage(browserStorage("localStorage"), SHARED_HINT_KEY);
+      if (!raw) return false;
+      const expires = Number(raw);
+      return !(expires > 0 && expires <= Date.now());
     },
     requestSharedSession(timeoutMs = 200) {
       if (session.authenticated || !sessionChannel) return Promise.resolve(session.authenticated);
@@ -379,6 +395,7 @@ export const saveSession = (token, expiresAt, remember) => defaultClient.saveSes
 export const clearSession = (options) => defaultClient.clearSession(options);
 export const hasSession = () => defaultClient.hasSession();
 export const remembersSession = () => defaultClient.remembersSession();
+export const mayShareSession = () => defaultClient.mayShareSession();
 export const requestSharedSession = (timeoutMs) => defaultClient.requestSharedSession(timeoutMs);
 export const api = (path, options) => defaultClient.api(path, options);
 

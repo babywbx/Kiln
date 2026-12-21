@@ -299,7 +299,7 @@ export async function renderEgress(ctx) {
       toast(i18n.t("egress.applied"));
       await ctx.reload();
     } catch (error) {
-      toastError(error, i18n.t("egress.applyFailed"));
+      toastError(error, i18n.t("egress.applyFailed"), { serverDetail: true });
       setBusy(applyButton, false);
     }
   });

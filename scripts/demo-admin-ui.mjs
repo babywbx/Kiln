@@ -16,13 +16,13 @@ const types = {
 
 const sessions = [
   {
-    channel_id: "tvb-news",
+    channel_id: "channel-news",
     state: "failed",
     mode: "dash",
     engine: "",
     pack_mode: "",
     last_error:
-      'engine=native but the source cannot be served natively: fetch manifest: upstream request failed: Get "https://edge.example.com/__cl/slocalr43/__c/ott_C_hevc/__op/cenc_m/__f/index.mpd?sig=5241963c03e54b6021936e73c95378a4&ext_start_limit=1786593137&ts=1786593137": remote error: tls: handshake failure',
+      'engine=native but the source cannot be served natively: fetch manifest: upstream request failed: Get "https://edge.example.com/live/channel-news/hevc/cenc/index.mpd?sig=0123456789abcdef0123456789abcdef&expires=1786593137": remote error: tls: handshake failure',
   },
   {
     channel_id: "news-24",

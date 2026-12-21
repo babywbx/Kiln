@@ -1,11 +1,11 @@
-import { frag, h, icon } from "/admin/assets/core/dom.js";
+import { formatBytes, frag, h, icon } from "/admin/assets/core/dom.js";
 import { endpoints, remembersSession, saveSession } from "/admin/assets/core/api.js";
 import { LOCALE_OPTIONS, i18n, localeLabel } from "/admin/assets/core/i18n.js";
 import { invalidateCatalog, store } from "/admin/assets/core/store.js";
 import { expectedPublicBaseScheme } from "/admin/assets/core/tls-settings.js";
-import { apiErrorMessage, vt } from "/admin/assets/core/view-i18n.js";
+import { apiErrorDetail, vt } from "/admin/assets/core/view-i18n.js";
 import { badge, button, card, field, input, notice, pageHead, select, setBusy } from "/admin/assets/ui/kit.js";
-import { closeModal, openModal, toast, toastError } from "/admin/assets/ui/overlay.js";
+import { closeModal, confirmDialog, openModal, toast, toastError } from "/admin/assets/ui/overlay.js";
 import { adminAPITokensCard } from "/admin/assets/views/api-tokens.js";
 import { resolversCard } from "/admin/assets/views/resolvers.js";
 
@@ -476,6 +476,9 @@ function runtimeRow(label, value, node = null) {
   );
 }
 
+const MAX_BACKUP_FILE_BYTES = 32 * 1024 * 1024;
+const RELOAD_SECTIONS = { egress: "backup.reloadEgress", resolvers: "backup.reloadResolvers", epg_sources: "backup.reloadEPG" };
+
 function backupCard(ctx) {
   const exportBtn = button(vt("backup.export"), {
     size: "small",
@@ -489,7 +492,7 @@ function backupCard(ctx) {
         const anchor = h("a", { href: url, download: `kiln-backup-${stamp}.json` });
         anchor.click();
         setTimeout(() => URL.revokeObjectURL(url), 0);
-        toast(vt("backup.exported"));
+        toast(vt("backup.exported"), vt("backup.privacyNotice"));
       } catch (error) {
         toastError(error, vt("backup.exportFailed"));
       } finally {
@@ -513,12 +516,60 @@ function backupCard(ctx) {
       { class: "stack" },
       stackedRow(vt("backup.scopeRow"), vt("backup.scopeValue")),
       notice(vt("backup.securityNotice"), "info", "shield-check"),
+      notice(vt("backup.privacyNotice"), "warning", "triangle-alert"),
     ),
+  });
+}
+
+function restoreErrorText(error) {
+  if (error?.status === 413) {
+    const server = String(error?.message || "").trim();
+    return server ? vt("error.withDetail", { summary: vt("backup.tooLargeServer"), detail: server }) : vt("backup.tooLargeServer");
+  }
+  return apiErrorDetail(error) || error?.message || vt("backup.restoreFailed");
+}
+
+function restoreWarnings(warnings) {
+  if (!warnings?.length) return null;
+  return h(
+    "div",
+    { class: "notice notice-warning notice-block" },
+    icon("triangle-alert", 18),
+    h(
+      "div",
+      { class: "notice-list" },
+      h("strong", { text: vt("backup.warningsTitle", { count: warnings.length }) }),
+      h("span", { text: vt("backup.warningsHint") }),
+      h("ul", {}, warnings.map((warning) => h("li", { class: "mono", text: warning }))),
+    ),
+  );
+}
+
+function restoreReloadErrors(sections) {
+  if (!sections?.length) return null;
+  const names = sections.map((section) => (RELOAD_SECTIONS[section] ? vt(RELOAD_SECTIONS[section]) : section));
+  return notice(vt("backup.reloadFailed", { sections: names.join(vt("common.listSeparator")) }), "danger", "circle-alert");
+}
+
+function openRestoreResult(res) {
+  const reloadErrors = res.reload_errors || [];
+  openModal({
+    title: vt("backup.restored"),
+    description: reloadErrors.length ? "" : vt("backup.restoredHint"),
+    body: h(
+      "div",
+      { class: "stack" },
+      restoreReloadErrors(reloadErrors),
+      restoreWarnings(res.warnings),
+      res.tls_restart_required ? notice(i18n.t("settings.httpsRestartHint"), "warning", "info") : null,
+    ),
+    actions: [button(vt("common.close"), { kind: "primary", onClick: closeModal })],
   });
 }
 
 function openRestoreBackupModal(ctx) {
   let parsedBundle = null;
+  let preview = null;
   let previewToken = 0;
 
   const modeSelect = select("restore_mode", [
@@ -532,32 +583,9 @@ function openRestoreBackupModal(ctx) {
   const picker = h("input", { type: "file", accept: ".json,application/json", class: "sr-only" });
   const previewBox = h("div", { class: "stack" });
 
-  const applyBtn = button(vt("backup.apply"), {
-    kind: "primary",
-    iconName: "check",
-    disabled: true,
-    onClick: async () => {
-      if (!parsedBundle) return;
-      setBusy(applyBtn, true);
-      try {
-        const res = await endpoints.restoreBackup({
-          bundle: parsedBundle,
-          mode: modeSelect.value,
-          apply: true,
-        });
-        invalidateCatalog();
-        closeModal();
-        toast(vt("backup.restored"), res.tls_restart_required ? i18n.t("settings.httpsRestartHint") : vt("backup.restoredHint"));
-        await ctx.reload();
-      } catch (error) {
-        toastError(error, vt("backup.restoreFailed"));
-        setBusy(applyBtn, false);
-      }
-    },
-  });
-
   const runPreview = async () => {
     const token = (previewToken += 1);
+    preview = null;
     applyBtn.disabled = true;
     if (!parsedBundle) {
       previewBox.replaceChildren();
@@ -594,22 +622,97 @@ function openRestoreBackupModal(ctx) {
           sectionRow("backup.sectionEPG", sum.epg_sources),
           runtimeRow(vt("backup.sectionSettings"), vt("backup.settingsCount", { count: sum.settings_changed || 0 })),
         ),
+        restoreWarnings(res.warnings),
         res.preserved_secrets > 0 ? notice(vt("backup.secretsPreserved", { count: res.preserved_secrets }), "info", "shield-check") : null,
         res.missing_secrets > 0 ? notice(vt("backup.secretsMissing", { count: res.missing_secrets }), "warning", "triangle-alert") : null,
         res.tls_restart_required ? notice(i18n.t("settings.httpsRestartHint"), "warning", "info") : null,
       );
+      preview = { mode: modeSelect.value, summary: sum };
       applyBtn.disabled = false;
     } catch (error) {
       if (token !== previewToken) return;
-      previewBox.replaceChildren(notice(apiErrorMessage(error) || error?.message || vt("backup.restoreFailed"), "danger", "circle-alert"));
+      previewBox.replaceChildren(notice(restoreErrorText(error), "danger", "circle-alert"));
     }
   };
+
+  const showConflict = () => {
+    preview = null;
+    previewToken += 1;
+    applyBtn.disabled = true;
+    previewBox.replaceChildren(
+      notice(vt("backup.conflict"), "warning", "triangle-alert"),
+      h("div", { class: "row-actions" }, button(vt("backup.previewAgain"), { iconName: "refresh-cw", onClick: runPreview })),
+    );
+  };
+
+  const confirmReplace = () => {
+    const deleted = (section) => preview?.summary?.[section]?.deleted || 0;
+    return confirmDialog({
+      title: vt("backup.replaceConfirmTitle"),
+      description: vt("backup.replaceConfirmDescription", {
+        channels: deleted("channels"),
+        resolvers: deleted("resolvers"),
+        proxies: deleted("proxies"),
+        rules: deleted("rules"),
+        epg: deleted("epg_sources"),
+      }),
+      warning: vt("backup.replaceConfirmWarning"),
+      confirmLabel: vt("backup.replaceConfirm"),
+    });
+  };
+
+  const applyBtn = button(vt("backup.apply"), {
+    kind: "primary",
+    iconName: "check",
+    disabled: true,
+    onClick: async () => {
+      if (!parsedBundle || !preview || preview.mode !== modeSelect.value) return;
+      const mode = preview.mode;
+      if (mode === "replace") {
+        const accepted = await confirmReplace();
+        showRestoreModal();
+        if (!accepted) return;
+      }
+      setBusy(applyBtn, true);
+      let res;
+      try {
+        res = await endpoints.restoreBackup({ bundle: parsedBundle, mode, apply: true });
+      } catch (error) {
+        setBusy(applyBtn, false);
+        if (error?.status === 409) {
+          showConflict();
+          return;
+        }
+        if (error?.status === 413) {
+          applyBtn.disabled = true;
+          previewBox.replaceChildren(notice(restoreErrorText(error), "danger", "circle-alert"));
+          return;
+        }
+        toastError(error, vt("backup.restoreFailed"), { serverDetail: true });
+        return;
+      }
+      invalidateCatalog();
+      closeModal();
+      await ctx.reload().catch((error) => toastError(error, i18n.t("error.pageLoadTitle")));
+      if (res.warnings?.length || res.reload_errors?.length) {
+        openRestoreResult(res);
+        return;
+      }
+      toast(vt("backup.restored"), res.tls_restart_required ? i18n.t("settings.httpsRestartHint") : vt("backup.restoredHint"));
+    },
+  });
 
   const selectFile = async (file) => {
     if (!file) return;
     filename.textContent = file.name;
     parsedBundle = null;
+    preview = null;
+    previewToken += 1;
     applyBtn.disabled = true;
+    if (file.size > MAX_BACKUP_FILE_BYTES) {
+      previewBox.replaceChildren(notice(vt("backup.tooLarge", { size: formatBytes(file.size) }), "danger", "circle-alert"));
+      return;
+    }
     try {
       const data = JSON.parse(await file.text());
       if (data?.kiln === "configuration-backup" && typeof data?.version === "number") {
@@ -652,17 +755,21 @@ function openRestoreBackupModal(ctx) {
     h("span", { class: "file-dropzone-copy" }, filename, h("span", { text: vt("backup.dropHint") })),
   );
 
-  openModal({
+  const body = h(
+    "div",
+    { class: "stack" },
+    field(vt("backup.mode"), modeSelect),
+    replaceWarning,
+    dropzone,
+    previewBox,
+  );
+  const cancelBtn = button(i18n.t("shared.cancel"), { onClick: closeModal });
+
+  const showRestoreModal = () => openModal({
     title: vt("backup.restoreTitle"),
     description: vt("backup.restoreDescription"),
-    body: h(
-      "div",
-      { class: "stack" },
-      field(vt("backup.mode"), modeSelect),
-      replaceWarning,
-      dropzone,
-      previewBox,
-    ),
-    actions: [button(i18n.t("shared.cancel"), { onClick: closeModal }), applyBtn],
+    body,
+    actions: [cancelBtn, applyBtn],
   });
+  showRestoreModal();
 }

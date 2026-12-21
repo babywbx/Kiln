@@ -4,6 +4,7 @@ import {
   endpoints,
   hasSession,
   loadSession,
+  mayShareSession,
   requestSharedSession,
   setExternalLogoutHandler,
   setSessionAvailableHandler,
@@ -13,13 +14,14 @@ import { i18n } from "/admin/assets/core/i18n.js";
 import { resetStore, startPolling, stopPolling, store, subscribe } from "/admin/assets/core/store.js";
 import { SECTIONS, configureRouter, isDirty, markDirty, navigate, registerRoute, renderRoute, startRouter } from "/admin/assets/core/router.js";
 import { button, emptyState, pageHead } from "/admin/assets/ui/kit.js";
-import { attachMenu, closeModal, confirmDialog, toast } from "/admin/assets/ui/overlay.js";
+import { attachMenu, closeModal, confirmDialog, toast, toastError } from "/admin/assets/ui/overlay.js";
 import { brandMark, renderLogin } from "/admin/assets/views/login.js";
 
 const root = document.getElementById("root");
 const skipLink = document.querySelector(".skip-link");
 const compactMedia = matchMedia("(max-width: 1080px)");
 const LOGOUT_EVENT_KEY = "kiln.admin.logout";
+const SHARED_SESSION_WAIT_MS = 1500;
 let shell = null;
 let settingsViewPromise = null;
 
@@ -40,8 +42,17 @@ function loadSettingsView() {
       },
     });
     return mod;
+  }).catch((error) => {
+    settingsViewPromise = null;
+    throw error;
   });
   return settingsViewPromise;
+}
+
+function openSettingsDialog(name) {
+  loadSettingsView()
+    .then((mod) => mod[name]())
+    .catch((error) => toastError(error, i18n.t("error.pageLoadTitle")));
 }
 
 registerRoute("overview", (ctx) => import("/admin/assets/views/overview.js").then((m) => m.renderOverview(ctx)));
@@ -167,8 +178,8 @@ function buildShell() {
   const node = h("div", { class: "shell" }, scrim, sidebar, h("div", { class: "column" }, topbar, main));
 
   const accountMenu = attachMenu(accountButton, [
-    { label: i18n.t("shell.accountSettings"), icon: "user-round-cog", onSelect: () => loadSettingsView().then((m) => m.openAccountSettings()) },
-    { label: i18n.t("shell.language"), icon: "languages", onSelect: () => loadSettingsView().then((m) => m.openLanguageSettings()) },
+    { label: i18n.t("shell.accountSettings"), icon: "user-round-cog", onSelect: () => openSettingsDialog("openAccountSettings") },
+    { label: i18n.t("shell.language"), icon: "languages", onSelect: () => openSettingsDialog("openLanguageSettings") },
     { label: i18n.t("shell.signOut"), icon: "log-out", tone: "danger", onSelect: () => logout(true) },
   ]);
 
@@ -353,17 +364,27 @@ async function bootstrap() {
   };
 
   if (!hasSession()) {
-    showLogin();
+    const waitForShared = mayShareSession();
+    if (!waitForShared) showLogin();
     setTimeout(fetchVersion, 0);
-    requestSharedSession().then(async (adopted) => {
-      if (!adopted || shell || !hasSession()) return;
+    const shared = requestSharedSession().then(async (adopted) => {
+      if (!adopted || shell || !hasSession()) return false;
       try {
         store.me = await endpoints.me();
-        if (store.me?.role === "admin" && !shell) await showApp();
+        if (store.me?.role === "admin" && !shell) {
+          await showApp();
+          return true;
+        }
       } catch {
         clearSession({ broadcast: false });
       }
+      return false;
     });
+    if (!waitForShared) return;
+    root.setAttribute("aria-busy", "true");
+    const opened = await Promise.race([shared, new Promise((resolve) => setTimeout(resolve, SHARED_SESSION_WAIT_MS, false))]);
+    root.removeAttribute("aria-busy");
+    if (!opened && !shell) showLogin();
     return;
   }
 

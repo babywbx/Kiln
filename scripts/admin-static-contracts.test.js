@@ -403,3 +403,68 @@ test("bulk run-mode switcher and single-file configuration backup/restore are wi
     assert.equal([...viewI18n.matchAll(new RegExp(`"${key.replaceAll(".", "\\.")}":`, "g"))].length, 3, `${key} must exist in all three locales`);
   }
 });
+
+test("textarea values are assigned as properties so stored headers round-trip", () => {
+  const offenders = jsFiles
+    .filter(({ source }) => /h\(\s*"textarea",\s*\{[^}]*\bvalue\s*:/.test(source))
+    .map(({ relPath }) => relPath);
+  assert.deepEqual(offenders, [], "h() sets value as an attribute, which a textarea ignores");
+  assert.match(resolversView, /headersInput\.value = Object\.entries\(existing\?\.headers \|\| \{\}\)/);
+  assert.match(detail, /headersInput\.value = Object\.entries\(channel\.headers \|\| \{\}\)/);
+});
+
+test("new resolvers default to a direct connection and report state, not a verb", () => {
+  assert.match(resolversView, /select\("resolver_proxy",\s*proxyChoices,\s*existing\?\.proxy \|\| "direct"\)/);
+  assert.match(resolversView, /text:\s*item\.proxy \|\| "direct"/);
+  assert.match(resolversView, /badge\(vt\("state\.enabled"\),\s*"success"\)/);
+  assert.doesNotMatch(resolversView, /input\("test_kids",\s*item\.key_url/);
+  assert.match(resolversView, /!res\.source_tested && !res\.key_tested/);
+});
+
+test("validation failures surface the server explanation as supplementary detail", () => {
+  assert.match(overlay, /export function toastError\(error, fallback = "", \{ serverDetail = false \} = \{\}\)/);
+  for (const [source, fallback] of [
+    [resolversView, "resolver.saveFailed"], [resolversView, "resolver.deleteFailed"], [resolversView, "resolver.defaultKeyFailed"],
+    [egressView, "egress.applyFailed"], [settings, "backup.restoreFailed"],
+  ]) {
+    assert.match(source, new RegExp(`toastError\\(error, (vt|i18n\\.t)\\("${fallback.replaceAll(".", "\\.")}"\\), \\{ serverDetail: true \\}\\)`), fallback);
+  }
+  assert.match(settings, /apiErrorDetail\(error\)/);
+});
+
+test("a selective M3U export never sends an empty channel list", () => {
+  assert.match(channels, /if \(!ids\.length\) \{\s*toast\(vt\("export\.emptySelection"\)[\s\S]*?return;\s*\}\s*payload = \{ channel_ids: ids \};/);
+  assert.match(channels, /scopeSelect\.value === "all" \? "export\.securityNoticeAll" : "export\.securityNotice"/);
+});
+
+test("backup restore confirms replace deletions and explains conflicts, limits, and warnings", () => {
+  assert.match(settings, /const MAX_BACKUP_FILE_BYTES = 32 \* 1024 \* 1024;/);
+  assert.match(settings, /if \(file\.size > MAX_BACKUP_FILE_BYTES\)/);
+  assert.match(settings, /if \(mode === "replace"\) \{\s*const accepted = await confirmReplace\(\);/);
+  for (const section of ["channels", "resolvers", "proxies", "rules", "epg_sources"]) assert.match(settings, new RegExp(`deleted\\("${section}"\\)`));
+  assert.match(settings, /error\?\.status === 409/);
+  assert.match(settings, /error\?\.status === 413/);
+  assert.match(settings, /restoreWarnings\(res\.warnings\)/);
+  assert.match(settings, /res\.reload_errors/);
+  for (const key of ["backup.replaceConfirmTitle", "backup.conflict", "backup.tooLarge", "backup.warningsTitle", "backup.reloadFailed", "backup.privacyNotice"]) {
+    assert.equal([...viewI18n.matchAll(new RegExp(`"${key.replaceAll(".", "\\.")}":`, "g"))].length, 3, `${key} must exist in all three locales`);
+  }
+});
+
+test("a failed lazy settings import can be retried and is reported", () => {
+  assert.match(app, /\.catch\(\(error\) => \{\s*settingsViewPromise = null;\s*throw error;\s*\}\)/);
+  assert.match(app, /toastError\(error, i18n\.t\("error\.pageLoadTitle"\)\)/);
+  assert.doesNotMatch(app, /loadSettingsView\(\)\.then\(\(m\) => m\.open/);
+});
+
+test("view code leaves locale punctuation to translations", () => {
+  const offenders = jsFiles
+    .filter(({ relPath }) => relPath === "app.js" || relPath.startsWith("views/") || relPath.startsWith("ui/"))
+    .filter(({ source }) => /[（）：；，。]/.test(source))
+    .map(({ relPath }) => relPath);
+  assert.deepEqual(offenders, []);
+});
+
+test("the demo fixture uses neutral channel names", () => {
+  assert.doesNotMatch(demo, /tvb|cctv|bbc/i);
+});

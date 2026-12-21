@@ -1,6 +1,6 @@
 import { h, icon } from "/admin/assets/core/dom.js";
 import { modalLifecycle } from "/admin/assets/core/modal-lifecycle.js";
-import { apiErrorMessage, vt } from "/admin/assets/core/ui-copy.js";
+import { apiErrorDetail, apiErrorMessage, vt } from "/admin/assets/core/ui-copy.js";
 import { button } from "/admin/assets/ui/kit.js";
 
 const TOAST_MS = 4200;
@@ -24,8 +24,9 @@ export function toast(title, message = "", tone = "success") {
   item.addEventListener("click", remove);
 }
 
-export function toastError(error, fallback = "") {
-  const detail = [apiErrorMessage(error), error?.detail].filter(Boolean).join(" · ");
+export function toastError(error, fallback = "", { serverDetail = false } = {}) {
+  const summary = serverDetail ? apiErrorDetail(error) : apiErrorMessage(error);
+  const detail = [summary, error?.detail].filter(Boolean).join(" · ");
   toast(fallback || vt("common.actionFailed"), detail, "danger");
 }
 

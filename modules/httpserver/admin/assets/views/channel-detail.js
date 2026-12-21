@@ -133,7 +133,7 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress, resolvers = [])
   });
   const resolverSelect = select("resolver", resolverChoices(resolvers, channel.resolver), channel.resolver || "");
 
-  const ingressSelect = select("ingress", [["hls", "HLS（.m3u8）"], ["dash", "DASH（.mpd）"]], channel.ingress);
+  const ingressSelect = select("ingress", [["hls", vt("channel.ingressHLS")], ["dash", vt("channel.ingressDASH")]], channel.ingress);
   const strategy = channel.autostart ? (channel.on_demand ? "prewarm" : "persistent") : "ondemand";
   const strategySelect = select("strategy", [
     ["ondemand", vt("run.ondemand")],
@@ -157,8 +157,8 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress, resolvers = [])
     name: "headers",
     rows: 4,
     placeholder: "Header-Name: value",
-    value: Object.entries(channel.headers || {}).map(([key, value]) => `${key}: ${value}`).join("\n"),
   });
+  headersInput.value = Object.entries(channel.headers || {}).map(([key, value]) => `${key}: ${value}`).join("\n");
 
   const initialEgressValue = egress.mode === "direct"
     ? "direct"
@@ -532,7 +532,7 @@ function buildEditor(ctx, channel, revision, isNew, epg, egress, resolvers = [])
       await ctx.navigate(`/admin/channels/${encodeURIComponent(body.id)}`);
       if (!isNew) await ctx.reload();
     } catch (error) {
-      toastError(error, vt("channel.saveFailed"));
+      toastError(error, vt("channel.saveFailed"), { serverDetail: true });
       setBusy(saveButton, false);
     }
   });
@@ -666,7 +666,7 @@ function resolverChoices(resolvers, current) {
     ...active.map((item) => {
       const stages = [item.source_url ? vt("resolver.stageSource") : "", item.key_url ? vt("resolver.stageKey") : ""].filter(Boolean).join(" + ");
       const title = item.name ? `${item.id} · ${item.name}` : item.id;
-      return [item.id, stages ? `${title}（${stages}）` : title];
+      return [item.id, stages ? vt("channel.resolverChoice", { title, stages }) : title];
     }),
   ];
   if (current && !active.some((item) => item.id === current)) {

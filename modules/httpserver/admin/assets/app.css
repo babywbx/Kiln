@@ -745,6 +745,9 @@ input:not([type="checkbox"]):disabled, select:disabled { color: var(--muted); ba
 .notice-danger { color: var(--danger); background: var(--danger-bg); }
 .notice-warning { color: var(--warning); background: var(--warning-bg); }
 .notice-success { color: var(--success); background: var(--success-bg); }
+.notice-block { align-items: flex-start; }
+.notice-list { display: grid; gap: 4px; min-width: 0; }
+.notice-list ul { margin: 0; padding-inline-start: 18px; }
 
 .empty-state {
   display: grid;

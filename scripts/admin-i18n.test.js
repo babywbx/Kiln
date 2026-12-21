@@ -179,3 +179,34 @@ test("admin copy does not reintroduce retired or misleading terms", async () => 
     assert.doesNotMatch(await readAsset(relPath), /[\u3400-\u9fff]/, `${relPath} contains hard-coded Chinese UI copy`);
   }
 });
+
+test("validation errors keep the localized summary and add the server explanation", async () => {
+  const { apiErrorDetail } = await import("../modules/httpserver/admin/assets/core/ui-copy.js");
+  const previous = i18n.locale;
+  try {
+    i18n.setLocale("en");
+    const invalid = { code: "invalid_request", message: 'channel "a": resolver "r" is disabled' };
+    assert.equal(apiErrorDetail(invalid), 'The request was not valid: channel "a": resolver "r" is disabled');
+    i18n.setLocale("zh-Hans");
+    assert.equal(apiErrorDetail(invalid), '请求参数有误：channel "a": resolver "r" is disabled');
+    assert.equal(apiErrorDetail({ code: "conflict", message: "resolver was updated elsewhere" }), vt("error.code.conflict"));
+    assert.equal(apiErrorDetail({ message: "network down" }), "network down");
+  } finally {
+    i18n.setLocale(previous);
+  }
+});
+
+test("resolver and run-mode copy stays factual in every locale", () => {
+  const previous = i18n.locale;
+  try {
+    for (const locale of LOCALES) {
+      i18n.setLocale(locale);
+      assert.match(vt("resolver.idHint"), /default/);
+      assert.match(vt("resolver.idHint"), /test/);
+      assert.doesNotMatch(vt("runMode.hintPersistent"), /零等待|instant/i);
+      assert.match(vt("state.enabled"), /已启用|已啟用|Enabled/);
+    }
+  } finally {
+    i18n.setLocale(previous);
+  }
+});

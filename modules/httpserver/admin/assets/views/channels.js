@@ -439,9 +439,11 @@ export async function renderChannels(ctx) {
       h("div", { class: "check-list" }, ...channelRows),
     );
 
+    const securityNotice = notice("", "info", "shield-check");
     const syncExportMode = () => {
       groupField.hidden = scopeSelect.value !== "group";
       pickerPanel.hidden = scopeSelect.value !== "selected";
+      securityNotice.lastElementChild.textContent = vt(scopeSelect.value === "all" ? "export.securityNoticeAll" : "export.securityNotice");
     };
     scopeSelect.addEventListener("change", syncExportMode);
     syncExportMode();
@@ -468,7 +470,7 @@ export async function renderChannels(ctx) {
           closeModal();
           toast(vt("channels.exportedM3U"), vt("channels.exportedM3UHint"));
         } catch (error) {
-          toastError(error, vt("channels.exportFailed"));
+          toastError(error, vt("channels.exportFailed"), { serverDetail: true });
           setBusy(downloadBtn, false);
         }
       },
@@ -483,7 +485,7 @@ export async function renderChannels(ctx) {
         field(vt("export.scope"), scopeSelect),
         groupField,
         pickerPanel,
-        notice(vt("export.securityNotice"), "info", "shield-check"),
+        securityNotice,
       ),
       actions: [button(vt("common.cancel"), { onClick: closeModal }), downloadBtn],
     });
