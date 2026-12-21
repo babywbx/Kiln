@@ -7,7 +7,135 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 )
+
+const (
+	dnsPinCacheCap    = 512
+	dnsPinPositiveTTL = 30 * time.Second
+	dnsPinNegativeTTL = 2 * time.Second
+)
+
+type dnsPinEntry struct {
+	addrs     []netip.Addr
+	err       error
+	expiresAt time.Time
+}
+
+type dnsPinFlight struct {
+	done  chan struct{}
+	addrs []netip.Addr
+	err   error
+}
+
+var initialDefaultResolver = net.DefaultResolver
+
+var defaultDNSPinCache = &dnsPinResolverCache{
+	entries: make(map[string]dnsPinEntry, 64),
+	flights: make(map[string]*dnsPinFlight, 16),
+}
+
+type dnsPinResolverCache struct {
+	mu      sync.RWMutex
+	entries map[string]dnsPinEntry
+	ring    [dnsPinCacheCap]string
+	next    int
+
+	flightMu sync.Mutex
+	flights  map[string]*dnsPinFlight
+}
+
+func resolveProbeAddrsDirect(ctx context.Context, host string) ([]netip.Addr, error) {
+	rawAddrs, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if lookupErr != nil {
+		return nil, fmt.Errorf("probe target dns lookup failed: %w", lookupErr)
+	}
+	if len(rawAddrs) == 0 {
+		return nil, fmt.Errorf("probe target dns lookup failed")
+	}
+	parsed := make([]netip.Addr, 0, len(rawAddrs))
+	for _, item := range rawAddrs {
+		addr, valid := canonicalIP(item.IP)
+		if !valid {
+			return nil, fmt.Errorf("probe target resolved to a non-public address")
+		}
+		parsed = append(parsed, addr)
+	}
+	return parsed, nil
+}
+
+func (c *dnsPinResolverCache) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
+	if net.DefaultResolver != initialDefaultResolver || (net.DefaultResolver != nil && net.DefaultResolver.Dial != nil) {
+		return resolveProbeAddrsDirect(ctx, host)
+	}
+	now := time.Now()
+	c.mu.RLock()
+	cached, ok := c.entries[host]
+	c.mu.RUnlock()
+	if ok && now.Before(cached.expiresAt) {
+		return cached.addrs, cached.err
+	}
+
+	c.flightMu.Lock()
+	if inflight, busy := c.flights[host]; busy {
+		c.flightMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-inflight.done:
+			return inflight.addrs, inflight.err
+		}
+	}
+	now = time.Now()
+	c.mu.RLock()
+	cached, ok = c.entries[host]
+	c.mu.RUnlock()
+	if ok && now.Before(cached.expiresAt) {
+		c.flightMu.Unlock()
+		return cached.addrs, cached.err
+	}
+	flight := &dnsPinFlight{done: make(chan struct{})}
+	c.flights[host] = flight
+	c.flightMu.Unlock()
+
+	parsed, storeErr := resolveProbeAddrsDirect(ctx, host)
+
+	if ctx.Err() == nil {
+		ttl := dnsPinPositiveTTL
+		if storeErr != nil {
+			ttl = dnsPinNegativeTTL
+		}
+		c.store(host, dnsPinEntry{
+			addrs:     parsed,
+			err:       storeErr,
+			expiresAt: time.Now().Add(ttl),
+		})
+	}
+
+	flight.addrs = parsed
+	flight.err = storeErr
+	close(flight.done)
+
+	c.flightMu.Lock()
+	delete(c.flights, host)
+	c.flightMu.Unlock()
+
+	return parsed, storeErr
+}
+
+func (c *dnsPinResolverCache) store(host string, entry dnsPinEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[host]; !exists {
+		if victim := c.ring[c.next]; victim != "" {
+			delete(c.entries, victim)
+		}
+		c.ring[c.next] = host
+		c.next = (c.next + 1) % dnsPinCacheCap
+	}
+	c.entries[host] = entry
+}
 
 var fixedSpecialUsePrefixes4 = [...]netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
@@ -89,16 +217,12 @@ func PinPublicProbeURL(ctx context.Context, rawURL string, allowedPrivate map[st
 		}
 		selected = address
 	} else {
-		addresses, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		addresses, lookupErr := defaultDNSPinCache.lookup(ctx, host)
 		if lookupErr != nil {
-			return nil, fmt.Errorf("probe target dns lookup failed: %w", lookupErr)
+			return nil, lookupErr
 		}
-		if len(addresses) == 0 {
-			return nil, fmt.Errorf("probe target dns lookup failed")
-		}
-		for _, address := range addresses {
-			addr, ok := canonicalIP(address.IP)
-			if !ok || !probeAddrAllowed(addr, explicitlyAllowed) {
+		for _, addr := range addresses {
+			if !probeAddrAllowed(addr, explicitlyAllowed) {
 				return nil, fmt.Errorf("probe target resolved to a non-public address")
 			}
 			if !selected.IsValid() {

@@ -1,6 +1,7 @@
 package cmaf
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
@@ -14,6 +15,7 @@ import (
 const (
 	fourccStyp = 0x73747970
 	fourccSidx = 0x73696478
+	fourccEmsg = 0x656d7367
 	fourccMoof = 0x6d6f6f66
 	fourccMdat = 0x6d646174
 	fourccMfhd = 0x6d666864
@@ -48,6 +50,8 @@ type rawBoxSpan struct {
 type fastSegmentPlan struct {
 	hasStyp          bool
 	styp             rawBoxSpan
+	emsgs            []rawBoxSpan
+	events           []EventMessage
 	moof             rawBoxSpan
 	mdat             rawBoxSpan
 	mfhd             rawBoxSpan
@@ -130,6 +134,16 @@ func (i *Init) tryFastPlan(raw []byte, keys KeySet) (fastSegmentPlan, bool, erro
 			if sawMoof {
 				return plan, false, nil
 			}
+		case fourccEmsg:
+			if sawMoof {
+				return plan, false, nil
+			}
+			ev, ok := parseRawEmsg(raw[pos+8 : end])
+			if !ok {
+				return plan, false, nil
+			}
+			plan.emsgs = append(plan.emsgs, rawBoxSpan{start: pos, end: end, typ: typ})
+			plan.events = append(plan.events, ev)
 		case fourccMoof:
 			if sawMoof {
 				return plan, false, nil
@@ -195,6 +209,8 @@ func (i *Init) tryFastPlan(raw []byte, keys KeySet) (fastSegmentPlan, bool, erro
 	sawTfhd := false
 	sawTfdt := false
 	sawTrun := false
+	sawSdtp := false
+	var sdtpSamples uint32
 	var oldDataOffset int32
 	var sencEnd int
 
@@ -377,7 +393,17 @@ func (i *Init) tryFastPlan(raw []byte, keys KeySet) (fastSegmentPlan, bool, erro
 			}
 			return plan, false, nil
 
-		case fourccSdtp, fourccSubs:
+		case fourccSdtp:
+			if sawSdtp || len(body) < 4 || body[0] != 0 || body[1] != 0 || body[2] != 0 || body[3] != 0 ||
+				plan.keptTrafCount >= len(plan.keptTraf) {
+				return plan, false, nil
+			}
+			sawSdtp = true
+			sdtpSamples = uint32(len(body) - 4)
+			plan.keptTraf[plan.keptTrafCount] = rawBoxSpan{start: pos, end: end, typ: typ}
+			plan.keptTrafCount++
+
+		case fourccSubs:
 			return plan, false, nil
 
 		default:
@@ -387,6 +413,9 @@ func (i *Init) tryFastPlan(raw []byte, keys KeySet) (fastSegmentPlan, bool, erro
 	}
 
 	if !sawTfhd || !sawTfdt || !sawTrun {
+		return plan, false, nil
+	}
+	if sawSdtp && sdtpSamples != plan.sampleCount {
 		return plan, false, nil
 	}
 
@@ -486,7 +515,11 @@ func (i *Init) tryFastPlan(raw []byte, keys KeySet) (fastSegmentPlan, bool, erro
 	if plan.hasStyp {
 		stypLen = plan.styp.end - plan.styp.start
 	}
-	plan.clearSize = stypLen + plan.newMoofSize + (plan.mdat.end - plan.mdat.start)
+	emsgLen := 0
+	for _, span := range plan.emsgs {
+		emsgLen += span.end - span.start
+	}
+	plan.clearSize = stypLen + emsgLen + plan.newMoofSize + (plan.mdat.end - plan.mdat.start)
 	return plan, true, nil
 }
 
@@ -517,6 +550,8 @@ func (i *Init) executeFastDecryptInPlace(raw []byte, plan *fastSegmentPlan) erro
 		var ctrResidue int
 		var ivBuf [aes.BlockSize]byte
 		var scratch [aes.BlockSize]byte
+		var fallbackStream cencStream
+		fallbackStream.block = block
 
 		for sampleIdx := uint32(0); sampleIdx < plan.sampleCount; sampleIdx++ {
 			entryPos := trunCursor
@@ -599,9 +634,11 @@ func (i *Init) executeFastDecryptInPlace(raw []byte, plan *fastSegmentPlan) erro
 				continue
 			}
 
-			stream := cencStream{block: block, counter: iv}
+			fallbackStream.counter = iv
+			fallbackStream.used = 0
+			fallbackStream.avail = 0
 			if !plan.sencHasSub {
-				stream.xor(sampleData)
+				fallbackStream.xor(sampleData)
 				continue
 			}
 			var offset uint64
@@ -611,7 +648,7 @@ func (i *Init) executeFastDecryptInPlace(raw []byte, plan *fastSegmentPlan) erro
 				prot := uint64(binary.BigEndian.Uint32(raw[pos+2 : pos+6]))
 				pos += 6
 				if prot > 0 {
-					stream.xor(sampleData[offset : offset+prot])
+					fallbackStream.xor(sampleData[offset : offset+prot])
 					offset += prot
 				}
 			}
@@ -683,10 +720,68 @@ func peekNextFastIV(raw []byte, pos int, size int) [aes.BlockSize]byte {
 	return iv
 }
 
+func parseRawEmsg(body []byte) (EventMessage, bool) {
+	if len(body) < 4 || body[1] != 0 || body[2] != 0 || body[3] != 0 {
+		return EventMessage{}, false
+	}
+	ver := body[0]
+	var ev EventMessage
+	ev.Version = ver
+	switch ver {
+	case 0:
+		rest := body[4:]
+		nul1 := bytes.IndexByte(rest, 0)
+		if nul1 < 0 {
+			return EventMessage{}, false
+		}
+		ev.SchemeIDURI = string(rest[:nul1])
+		rest = rest[nul1+1:]
+		nul2 := bytes.IndexByte(rest, 0)
+		if nul2 < 0 || len(rest[nul2+1:]) < 16 {
+			return EventMessage{}, false
+		}
+		ev.Value = string(rest[:nul2])
+		rest = rest[nul2+1:]
+		ev.Timescale = binary.BigEndian.Uint32(rest[0:4])
+		ev.PresentationTimeDelta = binary.BigEndian.Uint32(rest[4:8])
+		ev.EventDuration = binary.BigEndian.Uint32(rest[8:12])
+		ev.ID = binary.BigEndian.Uint32(rest[12:16])
+		ev.MessageData = bytes.Clone(rest[16:])
+		return ev, true
+	case 1:
+		if len(body) < 24 {
+			return EventMessage{}, false
+		}
+		ev.Timescale = binary.BigEndian.Uint32(body[4:8])
+		ev.PresentationTime = binary.BigEndian.Uint64(body[8:16])
+		ev.EventDuration = binary.BigEndian.Uint32(body[16:20])
+		ev.ID = binary.BigEndian.Uint32(body[20:24])
+		rest := body[24:]
+		nul1 := bytes.IndexByte(rest, 0)
+		if nul1 < 0 {
+			return EventMessage{}, false
+		}
+		ev.SchemeIDURI = string(rest[:nul1])
+		rest = rest[nul1+1:]
+		nul2 := bytes.IndexByte(rest, 0)
+		if nul2 < 0 {
+			return EventMessage{}, false
+		}
+		ev.Value = string(rest[:nul2])
+		ev.MessageData = bytes.Clone(rest[nul2+1:])
+		return ev, true
+	default:
+		return EventMessage{}, false
+	}
+}
+
 func writeFastClearHeader(dst []byte, raw []byte, plan *fastSegmentPlan) int {
 	out := 0
 	if plan.hasStyp {
 		out += copy(dst[out:], raw[plan.styp.start:plan.styp.end])
+	}
+	for _, span := range plan.emsgs {
+		out += copy(dst[out:], raw[span.start:span.end])
 	}
 	binary.BigEndian.PutUint32(dst[out:out+4], uint32(plan.newMoofSize))
 	binary.BigEndian.PutUint32(dst[out+4:out+8], fourccMoof)
@@ -752,6 +847,7 @@ func (i *Init) tryFastDecryptReserved(raw []byte, keys KeySet, reserve func(int6
 		Clear:           out,
 		BaseTime:        plan.baseTime,
 		Duration:        plan.totalDuration,
+		Events:          plan.events,
 		DecryptDuration: decryptDuration,
 	}, true, nil
 }
@@ -788,6 +884,7 @@ func (i *Init) tryFastDecryptTo(raw []byte, keys KeySet, dst io.Writer) (*Segmen
 	return &Segment{
 		BaseTime:        plan.baseTime,
 		Duration:        plan.totalDuration,
+		Events:          plan.events,
 		DecryptDuration: decryptDuration,
 	}, true, nil
 }

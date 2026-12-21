@@ -290,19 +290,26 @@ type Publisher struct {
 	stagedMu    sync.Mutex
 	stagedSizes map[string]int64
 
-	mu         sync.RWMutex
-	order      []string
-	tracks     map[string]*track
-	playlists  map[string][]byte
-	revisions  map[string]uint64
-	assets     map[string]publishedAsset
-	cacheBytes int64
-	dateRanges map[string]timedmeta.DateRange
-	playable   bool
-	encoder    playlistEncoder
+	mu            sync.RWMutex
+	order         []string
+	tracks        map[string]*track
+	playlists     map[string][]byte
+	revisions     map[string]uint64
+	assets        map[string]publishedAsset
+	cacheBytes    int64
+	dateRanges    map[string]timedmeta.DateRange
+	playable      bool
+	encoder       playlistEncoder
+	skipMu        sync.RWMutex
+	skipPlaylists map[string]cachedSkipView
 
 	changeMu sync.Mutex
 	changed  chan struct{}
+}
+
+type cachedSkipView struct {
+	revision uint64
+	body     []byte
 }
 
 func New(cfg Config) (*Publisher, error) {
@@ -335,6 +342,7 @@ func New(cfg Config) (*Publisher, error) {
 		revisions:      map[string]uint64{},
 		assets:         map[string]publishedAsset{},
 		dateRanges:     map[string]timedmeta.DateRange{},
+		skipPlaylists:  map[string]cachedSkipView{},
 		encoder: playlistEncoder{
 			media:  mediaPlaylist,
 			master: masterPlaylist,
@@ -839,6 +847,9 @@ func (p *Publisher) refreshMedia(t *track) {
 	}
 	p.playlists[name] = next
 	p.revisions[name]++
+	p.skipMu.Lock()
+	delete(p.skipPlaylists, name)
+	p.skipMu.Unlock()
 }
 
 func (p *Publisher) appendStaticPlaylist(t *track, current []byte) []byte {
@@ -1053,12 +1064,24 @@ func (p *Publisher) playlistViewLocked(name string, options PlaylistOptions) (Pl
 	if !ok {
 		return PlaylistView{}, false
 	}
+	rev := p.revisions[name]
 	if options.Skip {
 		if t := p.trackForPlaylistLocked(name); t != nil && !t.complete && t.hasParts() {
-			pl = mediaPlaylistWithOptions(t, false, options)
+			p.skipMu.RLock()
+			cached, hit := p.skipPlaylists[name]
+			p.skipMu.RUnlock()
+			if hit && cached.revision == rev {
+				pl = cached.body
+			} else {
+				encoded := mediaPlaylistWithOptions(t, false, options)
+				p.skipMu.Lock()
+				p.skipPlaylists[name] = cachedSkipView{revision: rev, body: encoded}
+				p.skipMu.Unlock()
+				pl = encoded
+			}
 		}
 	}
-	return PlaylistView{Body: pl, Revision: p.revisions[name]}, true
+	return PlaylistView{Body: pl, Revision: rev}, true
 }
 
 func (p *Publisher) PlaylistContext(ctx context.Context, name string, request PlaylistRequest) (PlaylistView, bool, error) {

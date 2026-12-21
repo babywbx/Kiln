@@ -159,6 +159,8 @@ func decryptCENCSamples(block cipher.Block, samples []mp4.FullSample, tenc *mp4.
 	var ctrResidue int
 	var ivBuf [aes.BlockSize]byte
 	var scratch [aes.BlockSize]byte
+	var fallbackStream cencStream
+	fallbackStream.block = block
 
 	for index := range samples {
 		iv := sampleIV(index, len(samples), defaultIV, senc)
@@ -214,9 +216,11 @@ func decryptCENCSamples(block cipher.Block, samples []mp4.FullSample, tenc *mp4.
 			continue
 		}
 
-		stream := cencStream{block: block, counter: iv}
+		fallbackStream.counter = iv
+		fallbackStream.used = 0
+		fallbackStream.avail = 0
 		if len(patterns) == 0 {
-			stream.xor(data)
+			fallbackStream.xor(data)
 			continue
 		}
 		var offset uint64
@@ -224,7 +228,7 @@ func decryptCENCSamples(block cipher.Block, samples []mp4.FullSample, tenc *mp4.
 			offset += uint64(pattern.BytesOfClearData)
 			prot := uint64(pattern.BytesOfProtectedData)
 			if prot > 0 {
-				stream.xor(data[offset : offset+prot])
+				fallbackStream.xor(data[offset : offset+prot])
 				offset += prot
 			}
 		}

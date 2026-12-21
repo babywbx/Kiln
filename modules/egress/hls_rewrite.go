@@ -14,6 +14,8 @@ type RewriteDecision func(absURL string) bool
 
 type UpstreamSigner func(absURL string) string
 
+type UpstreamSignerAppend func(dst []byte, absURL string) []byte
+
 type playlistRewriter struct {
 	playlistURL      string
 	proxyPrefix      string
@@ -21,6 +23,7 @@ type playlistRewriter struct {
 	allowedPrivate   map[string]struct{}
 	shouldRewrite    RewriteDecision
 	sign             UpstreamSigner
+	signAppend       UpstreamSignerAppend
 	base             mediaurl.Base
 	baseParsed       bool
 	verifiedOrigin   string
@@ -89,6 +92,22 @@ func (r *playlistRewriter) appendMappedURLBytes(dst []byte, abs string) ([]byte,
 	}
 	if err := r.checkHost(abs); err != nil {
 		return nil, err
+	}
+	if r.signAppend != nil {
+		var sigBuf [128]byte
+		sigBytes := r.signAppend(sigBuf[:0], abs)
+		if len(sigBytes) == 0 {
+			return append(dst, abs...), nil
+		}
+		dst = append(dst, r.proxyPrefix...)
+		dst = base64.RawURLEncoding.AppendEncode(dst, []byte(abs))
+		dst = append(dst, mediaExtension(abs)...)
+		dst = append(dst, "?sig="...)
+		dst = append(dst, sigBytes...)
+		if r.localQuerySuffix != "" {
+			dst = append(dst, r.localQuerySuffix...)
+		}
+		return dst, nil
 	}
 	if r.sign == nil {
 		return append(dst, abs...), nil
@@ -216,6 +235,27 @@ func RewritePlaylistBytes(
 	shouldRewrite RewriteDecision,
 	sign UpstreamSigner,
 ) ([]byte, error) {
+	return rewritePlaylistBytesInternal(playlist, playlistURL, proxyPrefix, localQuerySuffix, allowedPrivate, shouldRewrite, sign, nil)
+}
+
+func RewritePlaylistBytesAppend(
+	playlist []byte,
+	playlistURL, proxyPrefix, localQuerySuffix string,
+	allowedPrivate map[string]struct{},
+	shouldRewrite RewriteDecision,
+	signAppend UpstreamSignerAppend,
+) ([]byte, error) {
+	return rewritePlaylistBytesInternal(playlist, playlistURL, proxyPrefix, localQuerySuffix, allowedPrivate, shouldRewrite, nil, signAppend)
+}
+
+func rewritePlaylistBytesInternal(
+	playlist []byte,
+	playlistURL, proxyPrefix, localQuerySuffix string,
+	allowedPrivate map[string]struct{},
+	shouldRewrite RewriteDecision,
+	sign UpstreamSigner,
+	signAppend UpstreamSignerAppend,
+) ([]byte, error) {
 	if !strings.HasPrefix(proxyPrefix, "/") || strings.HasPrefix(proxyPrefix, "//") {
 		localQuerySuffix = ""
 	}
@@ -226,6 +266,7 @@ func RewritePlaylistBytes(
 		allowedPrivate:   allowedPrivate,
 		shouldRewrite:    shouldRewrite,
 		sign:             sign,
+		signAppend:       signAppend,
 	}
 	out := make([]byte, 0, len(playlist)+len(playlist)/2+64)
 	for rest := playlist; ; {
