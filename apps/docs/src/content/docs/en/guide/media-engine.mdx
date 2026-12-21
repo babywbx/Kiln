@@ -36,10 +36,12 @@ A channel's `packager` field overrides the global `[packager].engine`, and `auto
 
 ### auto does not always fall back
 
-When native planning fails, `auto` first decides whether that particular failure can be handed to FFmpeg safely. When it cannot, Kiln returns an error rather than switching engines:
+When native planning fails, `auto` first decides whether that particular failure can be handed to FFmpeg safely. A reason that planning marks as fallback-eligible (see the reason table below, for example `manifest_kid_conflicts_with_tenc`) is handed to FFmpeg. In the following cases Kiln does not fall back; it returns an error with a structured failure category instead of starting a doomed FFmpeg process:
 
 - A source with more than one KID cannot fall back. The FFmpeg path accepts a single CENC key, so handing it a multi-KID source would decode the wrong picture. The request fails with `502`.
-- Upstream authentication rejections (`401` / `403`), missing origins (`404`), SSRF blocks, dynamic resolver errors, and missing decryption keys fail immediately with a structured failure category instead of wasting CPU on a doomed FFmpeg launch.
+- A selected track has no decryption key for its KID.
+- The upstream rejects authentication (`401` / `403`) or reports a missing origin (`404`) while the source URL is resolved or the manifest is fetched. A `404` on an init segment or the first segment still falls back to FFmpeg.
+- The target is blocked by SSRF protection, or a dynamic resolver call fails.
 - If a channel selects a subtitle track explicitly (`subtitles.mode` set to `prefer` or `only`), the compatibility engine cannot honor that selection and the request is rejected with `400`.
 - If a fallback is needed but FFmpeg is unavailable, the request fails with `503`. The Lite and Core images ship without FFmpeg; see [Lite, Core & Full](/en/guide/variants/).
 
@@ -70,7 +72,7 @@ The native engine reads the MPD, plans the tracks, then downloads, decrypts, and
     Fetch and normalize the MPD, then derive the ABR ladder, the audio renditions, and the subtitle tracks from `prefer_height` and the channel's track selection.
   </Step>
   <Step title="Verify">
-    Read each track's init segment, cross-check the manifest's `default_KID` against the KID in `tenc`, and confirm the key catalog has a matching key.
+    Read each selected track's init segment, cross-check the manifest's `default_KID` against the KID in `tenc`, and confirm the key catalog has a matching key. At startup, keys are requested only for the renditions the planner selected, so KIDs of skipped renditions do not block startup.
   </Step>
   <Step title="Repackage">
     Download each segment, decrypt it in memory, and rewrite it as a CMAF segment — sliced into parts when LL-HLS is on.
@@ -79,6 +81,18 @@ The native engine reads the MPD, plans the tracks, then downloads, decrypts, and
     Write the multivariant playlist and one media playlist per track, carrying `EXT-X-MAP` and `EXT-X-PROGRAM-DATE-TIME`.
   </Step>
 </Steps>
+
+### Key changes
+
+A track re-reads its init segment whenever it re-anchors, which happens after a timeline rollback, a long stretch without progress, or a replaced Representation. If the new init segment carries a new KID, the engine fetches the key for that KID before publishing again. A KID change on the same Representation without a re-anchor, and key switching inside a segment through sample groups, are not supported; such sources are planned again when the session restarts and fall back to FFmpeg when needed.
+
+If the new key cannot be fetched during a re-anchor, the next manifest refresh retries instead of ending the session. If a Representation was replaced and its new key cannot be fetched, the session ends and the restart logic plans it again.
+
+When falling back to FFmpeg and none of the configured keys match the KIDs declared in the manifest, Kiln asks the key resolver for those KIDs one at a time, at most 4 of them and for no more than 15 seconds in total; if that still yields nothing, it uses the first configured key.
+
+### Authentication expiry and re-resolution
+
+When a channel is bound to a dynamic resolver with a `source_url`, an upstream `401` or `403` triggers a re-resolution that fetches a new ephemeral URL and headers. After a re-resolution fails, the next attempt waits at least 5 seconds, so a persistent authentication failure does not hammer the resolver.
 
 ### On-demand pulling
 
@@ -96,9 +110,11 @@ When planning or verification fails, the logs and the channel's `probe` result c
 | `addressing_unsupported` | The segment addressing mode is not supported | Yes |
 | `manifest_codec_unsupported` | The codec or track shape is outside the native set | Yes |
 | `manifest_kid_conflicts_with_tenc` | The manifest's `default_KID` disagrees with the init segment's `tenc` | Yes |
-| `missing_key_for_kid` | The key catalog has no key for that KID | Yes |
+| `missing_key_for_kid` | Neither the key catalog nor dynamic key resolution has a key for a selected track's KID | No |
 | `multi_kid_cannot_fall_back` | The source uses several KIDs, which single-key FFmpeg would decode incorrectly | No |
 | `native_start_failed` | Any other error during native start-up | Yes |
+
+FFmpeg cannot decrypt without the key either, so `missing_key_for_kid` never falls back. Supply the key and try again.
 
 Malformed init segments produce a finer set of reasons — `not_fragmented_mp4`, `multi_track_init`, `encryption_scheme_unsupported`, `missing_track_kid`, `inband_parameter_sets`, `malformed_media` — each meaning exactly what its name says. See [Troubleshooting](/en/guide/troubleshooting/) for how to read them.
 
@@ -121,8 +137,8 @@ The parser enforces the format strictly:
 
 Relative paths resolve against the directory holding `kiln.toml`, not the process working directory — which is why keeping the config and the key file side by side still works under the Windows service.
 
-<Aside type="note" title="Validated at startup, hot-reloaded on change">
-  The key file is read and validated line by line when the process starts, so a malformed line stops boot immediately. During runtime, edits to `keys_file` on disk are automatically hot-reloaded by file modification time without restarting the service, keeping the previous valid snapshot if a reload fails validation. You can also supply dynamic keys on demand via `[[resolvers]]` (or `[packager].key_resolver`), or allow unencrypted DASH sources with `[packager].allow_clear_dash = true`.
+<Aside type="note" title="Validated at startup, reloaded automatically">
+  The key file is read and validated line by line when the process starts, so a malformed line stops boot immediately. During runtime, when a key lookup hits a KID that is not in the key table, Kiln checks the modification time of `keys_file` at most once per second and re-reads the file when it changed, so editing it does not require a restart. If the new file is malformed, the last valid contents stay in use. You can also supply dynamic keys on demand via `[[resolvers]]` (or `[packager].key_resolver`), or allow unencrypted DASH sources with `[packager].allow_clear_dash = true`.
 </Aside>
 
 Keys never appear in any admin API response, and the per-channel inline `keys` field remains retired so static key files and dynamic resolver profiles stay cleanly separated.
@@ -165,7 +181,7 @@ The remaining keys each guard one boundary:
 
 - `max_segment_bytes`, default `33554432` (32 MiB), caps a single segment. Together with `inflight_bytes` it also derives the number of download and decrypt slots, so lowering it tightens concurrency at the same time.
 - `primary_track_hold_sec`, default `12`, is how far in media seconds audio may run ahead of video. It is not an A/V sync knob: it stops audio from sliding its playlist window past what a player stalled on video still needs.
-- `stall_timeout_sec`, default `180`. When the manifest keeps updating but nothing ever reaches the playlist, the fault is on our side, so the publication fails and a restart re-plans from scratch. An unreachable upstream is not this case and keeps retrying. Set `-1` to disable.
+- `stall_timeout_sec`, default `180`, covers two cases. When the manifest keeps updating but the primary video track publishes no new segment, the publication is treated as stalled. For channels bound to a resolver with a `source_url`, a manifest that cannot be refreshed for longer than this window ends the DASH session with failure stage `manifest_refresh`; other channels keep retrying the refresh. An ended session goes through the normal restart logic, which resolves the source again and re-plans. Set `-1` to disable.
 - `grace_sec`, default `30`, is how long a segment stays fetchable after it leaves the playlist, covering players that are still reading an older playlist.
 
 <Aside type="tip" title="Resource adaptation lowers these">

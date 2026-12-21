@@ -140,7 +140,7 @@ TLS 仅在 Core 与 Full 中可用。Lite 遇到 `tls_enabled = true`、配置�
 | 键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `engine` | string | `"auto"` | 默认封装引擎，取值 `auto`、`native`、`ffmpeg`，其它值校验失败。`auto` 优先原生并在源不受支持时回退 ffmpeg，`native` 不回退，`ffmpeg` 始终转封装。配置未填时读取环境变量 `KILN_DEFAULT_PACKAGER_ENGINE`。 |
-| `keys_file` | string | `""` | 全局 `kid:key` 目录文件路径，相对路径按配置文件所在目录解析，运行时根据文件修改时间自动热重载。 |
+| `keys_file` | string | `""` | 全局 `kid:key` 目录文件路径，相对路径按配置文件所在目录解析。运行期间遇到缺失的 KID 时最多每秒检查一次修改时间，有变化就自动重新读取。 |
 | `key_resolver` | string | `""` | 全局默认密钥解析器 ID，必须引用已启用且带有 `key_url` 的 `[[resolvers]]` 条目。 |
 | `allow_clear_dash` | bool | `false` | 是否允许在不配置 `keys_file` 或动态密钥解析器的情况下启用明文（未加密）DASH 频道。 |
 | `playlist_size` | int | `8` | 输出播放列表保留的分片数，非正数按默认值处理。 |
@@ -151,7 +151,7 @@ TLS 仅在 Core 与 Full 中可用。Lite 遇到 `tls_enabled = true`、配置�
 | `max_segment_bytes` | int64 | `33554432` | 单个分片的字节上限，超出即判为异常。非正数按默认值处理。资源自适应可能下调。 |
 | `grace_sec` | int | `30` | 分片在离开播放列表后仍可被取用的宽限秒数，非正数按默认值处理。 |
 | `primary_track_hold_sec` | int | `12` | 音频相对视频允许领先的媒体秒数，非正数按默认值处理。它约束的是播放列表窗口的推进，不是 A/V 同步。 |
-| `stall_timeout_sec` | int | `180` | 清单持续更新但始终没有内容进入播放列表时的失败判定秒数，`-1` 关闭，`0` 按默认值处理。上游不可达不属于这种情况，会继续重试。 |
+| `stall_timeout_sec` | int | `180` | 清单持续更新但主视频轨始终没有新分片进入播放列表时的失败判定秒数；绑定了带 `source_url` 解析器的 DASH 频道，清单连续刷新失败超过这个时长时，会话也会以故障阶段 `manifest_refresh` 结束，交给常规重启逻辑重新解析源地址；其他频道会持续重试刷新。`-1` 关闭两种检测，`0` 按默认值处理。 |
 | `fetch_stall_sec` | int | `30` | 上游拉流的无进展超时秒数：连续这么久没有收到新字节才判失败，非正数按默认值处理。它计的是进度而不是请求总时长，所以几兆的 4K 分片只要还在传就不会被中断。资源自适应不会改动它。 |
 | `inflight_bytes` | int64 | `100663296` | 全部频道共用的分片内存预算字节数，非正数按默认值处理。资源自适应可能下调。 |
 | `rendition_idle_sec` | int | `30` | 按需拉流的闲置阈值秒数：主视频轨始终拉取，其余轨道这么久没有任何播放请求就暂停回源，再次被请求时自动跳回直播最前沿并以不连续点续播。`0` 按默认值处理，负数关闭按需拉流、恢复全量拉取。上限 86400。 |
@@ -174,7 +174,7 @@ TLS 仅在 Core 与 Full 中可用。Lite 遇到 `tls_enabled = true`、配置�
 - 同一个 `kid` 重复出现时，密钥相同则忽略，密钥不同则报错。
 - 文件解析后必须至少包含一对密钥。
 
-比对时 `kid` 与 `key` 都按去连字符加小写归一化。密钥不会出现在管理 API 中；运行时当磁盘上的 `keys_file` 修改时间更新后，Kiln 会自动原子重载最新静态密钥表，无需重启进程；重载解析失败时保留上一份有效快照。任何未禁用的 DASH 频道至少需要满足以下条件之一：配置了 `keys_file`、绑定了含 `key_url` 的频道或全局 `key_resolver`，或者开启了 `allow_clear_dash = true`，否则校验失败。引擎选择与媒体处理细节见 [/guide/media-engine/](/guide/media-engine/)。
+比对时 `kid` 与 `key` 都按去连字符加小写归一化。密钥不会出现在管理 API 中。运行期间，密钥查找遇到密钥表里没有的 KID 时，Kiln 最多每秒检查一次 `keys_file` 的修改时间，有变化就原子替换静态密钥表，无需重启进程；新文件解析失败时继续使用上一份有效内容。任何未禁用的 DASH 频道至少需要满足以下条件之一：配置了 `keys_file`、绑定了含 `key_url` 的频道或全局 `key_resolver`，或者开启了 `allow_clear_dash = true`，否则校验失败。引擎选择与媒体处理细节见 [/guide/media-engine/](/guide/media-engine/)。
 
 ## `[ffmpeg]`
 
@@ -283,12 +283,12 @@ pprof 使用独立的监听器与路由，永远不会挂到对外的 HTTP 服�
 
 | 键 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `id` | string | 必填 | 解析器标识，仅允许字母、数字、点、下划线与连字符且以字母或数字开头。 |
+| `id` | string | 必填 | 解析器标识，为空、取 `.` 或 `..`、含路径分隔符或控制字符、在表内重复都会校验失败。`default` 与 `test` 是保留值（不区分大小写）。 |
 | `name` | string | `""` | 展示名称。 |
 | `source_url` | string | 条件必填 | 第一阶段源解析端点，`http` 或 `https` 绝对 URL。与 `key_url` 至少填写一项。 |
 | `key_url` | string | 条件必填 | 第二阶段密钥解析端点，`http` 或 `https` 绝对 URL。与 `source_url` 至少填写一项。 |
-| `proxy` | string | `"auto"` | 出站线路，取值 `auto`、`direct` 或已定义的 `[[proxies]].id`。 |
-| `headers` | table | `{}` | 调用该解析器时附加的鉴权请求头（跨域重定向时自动剥离）。 |
+| `proxy` | string | `"direct"` | 出站线路，取值 `direct`、`auto` 或已定义的 `[[proxies]].id`。 |
+| `headers` | table | `{}` | 调用该解析器时附加的鉴权请求头。解析端点跳转到其他源时请求直接失败，这些请求头不会被转发。 |
 | `timeout_ms` | int | `5000` | 单次解析请求超时毫秒数，范围 `100` 至 `60000`。 |
 | `disabled` | bool | `false` | 是否停用。已启用的频道或 `packager.key_resolver` 不能引用已停用的解析器。 |
 

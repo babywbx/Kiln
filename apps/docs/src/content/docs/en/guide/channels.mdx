@@ -28,7 +28,11 @@ There are two ways to point at a source, and you pick exactly one:
 
 - `hls`: same-origin segment proxying. The playlist is rewritten before it reaches the player and segments are fetched on demand.
 - `dash`: decrypted locally against static `kid:key` entries or a dynamic key resolver and repackaged to HLS. An enabled DASH channel requires `[packager].keys_file`, a key-capable `resolver` (or `[packager].key_resolver`), or `[packager].allow_clear_dash = true`, otherwise saving fails.
-- `resolver`: optional dynamic resolver profile ID (from `[[resolvers]]` or System Settings in the console) used to resolve ephemeral URLs, session headers, and decryption keys at startup, on upstream `401` / `403` expiry, or on KID rotation.
+- `resolver`: optional dynamic resolver profile ID (from `[[resolvers]]` or System Settings in the console) used to fetch ephemeral URLs, session headers, and decryption keys at startup, on upstream `401` / `403` expiry, or when a KID is missing from the key table. After a re-resolution following an authentication failure fails, the next attempt waits at least 5 seconds. Key changes during a live stream are handled only in the cases listed under [Media engine](/en/guide/media-engine/#key-changes).
+
+Resolver IDs follow the same rules as channel IDs: they must not be empty, `.`, or `..`, must not contain path separators or control characters, and must be unique. `default` and `test` are reserved as well. A resolver's `proxy` defaults to `direct`. When a resolver endpoint redirects to another origin, the request fails, so resolver headers are never forwarded to that origin.
+
+Creating, updating, or deleting a resolver, setting or clearing the default key resolver, and editing network egress (including deleting or disabling a proxy) are checked for broken references, such as a channel that references a disabled resolver, a resolver that references an unknown proxy, or a DASH channel that would lose its key source. Such a change is rejected with the specific reason; problems that already existed before the change do not block it. A resolver that is referenced by a channel or set as the default key resolver cannot be deleted.
 
 ### Run policy
 
@@ -72,11 +76,13 @@ With the `ffmpeg` engine, subtitles support `auto` and `off` only. See the [chan
 - `user_agent`: the User-Agent used when fetching this channel.
 - `headers`: extra request headers for this channel. Merged with the upstream-level `headers`, with the channel winning on duplicate keys.
 
+Sensitive headers are blanked in admin API responses, the console, and configuration backups. A header is sensitive when it is `cookie` or `set-cookie`, or when its lowercase name contains `auth`, `token`, `secret`, `key`, `signature`, `session`, `password`, or `credential`. The console shows such a header as a line with a name and no value. Leaving the value blank when saving keeps the stored one only while the scheme and host of the source are unchanged; after moving to a new source host you must enter it again, or the save is rejected. Deleting the line removes the header.
+
 Fixed headers are sent only to requests on the source origin. Cross-origin redirects and external playlist resources do not receive them. The HTTPS FFmpeg compatibility path rejects a request when it cannot preserve that origin boundary, preventing credential leakage.
 
 ### Disabling
 
-A channel with `disabled` set does not appear in the channel list or the playlist, and playback requests are answered as not found. A disabled DASH channel can be saved even before the global key file exists, which makes it easy to land the definition first and supply keys later.
+A channel with `disabled` set does not appear in the channel list or the playlist, and playback requests are answered as not found. A disabled DASH channel can be saved even before any key source exists, which makes it easy to land the definition first and supply keys later.
 
 ## Upstream definitions
 
@@ -132,9 +138,24 @@ The `lite` variant creates no database. Its channels come entirely from the conf
 
 - Individual channels toggle through the `disabled` field; both the console switch and the admin API write to it.
 - Bulk enablement maps to `POST /v1/admin/channels/enable-all` and `POST /v1/admin/channels/disable-all`, and requires the `write` scope.
-- Bulk run-mode switching is available from **Bulk Run Mode** on the Channels page and through `POST /v1/admin/channels/run-mode`, letting you set all channels, one `group`, or a custom list of `channel_ids` to `ondemand`, `persistent`, or `prewarm`. Live sessions adopt the new residency policy in place without interruption, and enabled idle channels switched to `persistent` start automatically in the background.
+- Bulk run-mode switching is available from **Bulk Run Mode** on the Channels page and through `POST /v1/admin/channels/run-mode`, letting you set all channels, one `group`, or a custom list of `channel_ids` to `ondemand`, `persistent`, or `prewarm`; an explicitly empty `channel_ids` is rejected. Live sessions adopt the new residency policy in place without interruption, and enabled idle channels switched to `persistent` start in the background with bounded concurrency. A `persistent` channel skips the cold start when a viewer opens it, at the cost of constant upstream bandwidth and CPU use.
 - Disabling a channel does not delete its definition or change its position in the list. It does stop the current playback session immediately and removes the channel from public listings.
-- To migrate an entire deployment or snapshot state before large edits, use **Configuration Backup & Restore** under System Settings (`GET /v1/admin/backup` and `POST /v1/admin/backup/restore`) to export channels, dynamic resolvers, network egress, EPG guide sources, and runtime settings in one JSON file and restore them atomically with dry-run validation in either merge or full-replace mode.
+- To migrate an entire deployment or snapshot state before large edits, use the configuration backup described in the next section.
+
+## Configuration backup and restore
+
+**Configuration Backup & Restore** under System Settings maps to `GET /v1/admin/backup` and `POST /v1/admin/backup/restore`. It exports channels, dynamic resolvers, egress proxies and routing rules, EPG guide sources, and runtime settings as one JSON file, which you preview before restoring.
+
+- **Not included**: administrator credentials, admin API tokens, playback keys, playback access logs, and API token audit logs. Credentials in proxy URLs and sensitive channel and resolver headers are redacted on export.
+- **Keep it private**: the file still contains stream source and resolver URLs, which may carry signatures or internal network details. Do not share it publicly.
+- **Merge and full replace**: merge creates or updates the items in the backup and keeps everything else; items that did not change are not rewritten. Full replace deletes channels, resolvers, proxies, routing rules, and custom guide sources that are not in the backup. Before a full replace, the console lists how many items of each kind will be deleted, based on the preview, and asks for confirmation.
+- **Carrying over credentials**: a blank sensitive value in the backup is taken from the current instance only when the target is unchanged: for a channel, the scheme and host of its effective source (the upstream base URL plus `path` when `upstream` is used); for a resolver, the scheme and host of each endpoint; for a proxy, its scheme and host. Everything else counts toward `missing_secrets` and has to be re-entered after the restore.
+- **Reference checks**: only reference problems introduced by the restore block it. Problems that already exist in the current configuration and remain afterwards are listed as warnings and do not block the restore.
+- **Configuration changed after the preview**: if the configuration changes between the preview and the restore, the restore returns 409 and you preview again.
+- **Size limit**: the server accepts a restore request of up to 16 times `security.max_body_bytes`, and never less than 32 MiB; larger requests return 413. The console rejects files over 32 MiB before reading them.
+- **Applying**: the restore is written in one transaction, then network egress, dynamic resolvers, and guide sources are reloaded. If a reload fails, the configuration is already saved; the console names the parts that did not take effect, and you can restart Kiln if needed. Enabling HTTPS still takes effect only after a restart.
+
+See the [API reference](/en/reference/api/#import-export-and-full-backup) for the full request and response structure.
 
 ## M3U import and export
 
@@ -156,7 +177,13 @@ Parsing and generation rules:
 
 ### Export
 
-`POST /v1/admin/exports/m3u` returns an M3U you can hand straight to a player, supporting all enabled channels, a single `group`, or an explicit list of `channel_ids`. It automatically mints a playback key whose scope matches the exported channels 1:1 (unscoped when exporting all enabled channels, or restricted to the exact exported channel IDs for group and selective exports) and builds every address under `/p/{token}/play/`, so an admin credential is never embedded. When the export is no longer needed, revoke that key under Playback Access Control in the console to invalidate the whole file at once.
+`POST /v1/admin/exports/m3u` returns an M3U you can hand straight to a player, supporting all enabled channels, a single `group`, or an explicit list of `channel_ids`. It automatically mints a playback key and builds every address under `/p/{token}/play/`, so an admin credential is never embedded:
+
+- Without `channel_ids` and `group`, all enabled channels are exported and the key is not limited to specific channels, so it also plays channels added later.
+- A group or selection export issues a key that can access only the exported channels.
+- An explicitly empty `channel_ids` returns 400 instead of falling back to a full export.
+
+When the export is no longer needed, revoke that key under Playback Access Control in the console to invalidate the whole file at once.
 
 ## Self-checks: warmup, probe, and preview
 

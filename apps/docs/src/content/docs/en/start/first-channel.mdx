@@ -59,7 +59,13 @@ A playable channel needs two configuration entries: `[[upstreams]]` identifies t
     on_demand = true
     ```
 
-    `keys_file` is a single global `kid:key` catalog shared by every DASH channel. One enabled DASH channel without it is enough to fail startup outright. See [Fine-grained track selection](/en/guide/channels/#fine-grained-track-selection) for track and resolution controls.
+    `keys_file` is a single global `kid:key` catalog shared by every DASH channel. An enabled DASH channel needs one of three key sources, otherwise startup fails:
+
+    - a static key file set by `[packager].keys_file`;
+    - a dynamic resolver with a `key_url`, bound to the channel or set globally as `[packager].key_resolver`;
+    - `[packager].allow_clear_dash = true`, when the source is not encrypted.
+
+    This example uses a static key file. See [Fine-grained track selection](/en/guide/channels/#fine-grained-track-selection) for track and resolution controls.
   </Step>
 
   <Step title="Write the key file">
@@ -74,7 +80,7 @@ A playable channel needs two configuration entries: `[[upstreams]]` identifies t
   </Step>
 
   <Step title="Restart and verify">
-    The key file is fully validated once at startup, so any edit needs a restart, and keys never appear in the admin API. After restarting, confirm the playlist and one playback URL:
+    The key file is fully validated once at startup, and any invalid line stops the process from starting; keys never appear in the admin API. Editing the file while Kiln runs does not need a restart: when a lookup hits a KID that is not in the key table, Kiln checks the file's modification time at most once per second and re-reads it when it changed. If the new file is malformed, the last valid contents stay in use. After restarting, confirm the playlist and one playback URL:
 
     ```bash
     TOKEN=$(curl -s http://127.0.0.1:8080/v1/auth/login \
@@ -116,7 +122,7 @@ A channel without `on_demand` is never reclaimed for idleness and stays connecte
 
 Every field above has a form in the admin console, which also offers channel pre-warming, preview, connectivity probing, and bulk M3U import and export. Changes take effect immediately, with no file editing. See [Admin console](/en/guide/admin/).
 
-The key file is the one exception: it is read from disk only, and editing it requires a restart.
+The key file is the one exception: it is read from disk only and cannot be edited in the console. Edits take effect without a restart, because Kiln re-reads the file when it meets a missing KID.
 
 ## Next
 

@@ -61,7 +61,7 @@ The detail view is a sectioned form, filled in order:
   </Step>
 </Steps>
 
-Expand **Advanced request settings** to configure the user agent, extra request headers, insecure redirect upgrades, and failure-recovery behavior. Sensitive headers are not shown again after saving. **Network egress** lets a channel follow the global rules, use a direct connection, or use a specific proxy. You can also paste a new proxy URL to create one from this page.
+Expand **Advanced request settings** to configure the user agent, extra request headers, insecure redirect upgrades, and failure-recovery behavior. Sensitive header values are not shown again after saving; leave a value blank to keep it, but enter it again after moving the channel to a new source host. **Network egress** lets a channel follow the global rules, use a direct connection, or use a specific proxy. You can also paste a new proxy URL to create one from this page.
 
 The command bar at the top offers four immediate actions: probe the source, start now, open preview, and stop the current session. A **Channel Management** card at the bottom groups enable, disable, and permanent delete.
 
@@ -73,7 +73,7 @@ The channel filter matches names, IDs, and groups, with built-in mappings for Ma
 
 **Import** takes pasted M3U text and parses it into a preview that marks each entry as created, updated, or skipped before anything is written. Import is additive: channels missing from the pasted list are never deleted.
 
-**Export** produces an M3U you can hand straight to a player. A playback-only, revocable distribution credential is created automatically for it, so the exported URLs never carry an administrator login token.
+**Export** produces an M3U you can hand straight to a player. A playback-only, revocable distribution credential is created automatically for it, so the exported URLs never carry an administrator login token. When you export all enabled channels, that credential is not limited to specific channels; when you export a group or a selection, it can access only the exported channels.
 
 ## Programme guide
 

@@ -26,7 +26,7 @@ sidebar:
 | `duplicate channel id "x"` | 频道 ID 重复 |
 | `channel "x" references unknown upstream "y"` | 频道引用了不存在的 upstream |
 | `channel "x" ingress must be hls or dash` | `ingress` 只接受这两个值 |
-| `channel "x" dash ingress requires global packager.keys_file` | DASH 频道未被停用，但没有全局密钥文件 |
+| `channel "x" dash ingress requires packager.keys_file, a key resolver, or packager.allow_clear_dash` | DASH 频道未被停用，但没有任何密钥来源 |
 | `egress.default unknown proxy "x"` | 默认出站线路指向了未定义的 `[[proxies]]` |
 | `egress.playlist_policy must be rewrite\|passthrough\|auto` | 播放列表策略取值错误 |
 | `debug.pprof.listen must use a loopback IP` | pprof 监听地址不是回环 |
@@ -48,7 +48,7 @@ sidebar:
 - `line 3: KID has a conflicting key`：同一个 KID 在文件里对应了两个不同的 key。
 - `no keys found`：文件里全是空行和注释。
 
-**处理**：修正后重启。密钥是启动时读入的，改文件不会热生效。相对路径按 `kiln.toml` 所在目录解析，不是按工作目录。
+**处理**：修正后重启。这类错误只会在启动阶段拦住进程；进程运行期间修改密钥文件不需要重启，遇到缺失的 KID 时 Kiln 会自动重新读取，新文件格式有误时继续使用上一份有效内容。相对路径按 `kiln.toml` 所在目录解析，不是按工作目录。
 
 ### 端口被占用
 
@@ -134,7 +134,7 @@ ss -ltnp | grep 8080
 
 **症状**：播放接口返回 `502`，消息为 `upstream request failed` 或 `upstream status 403 Forbidden: ...`。日志里能看到 `session restarting`，带 `attempt`、`delay` 和 `err`；重试 8 次后变成 `session restart budget exceeded`，会话进入 `failed`。
 
-**判断**：重启退避从 2 秒起步，最长 30 秒，连续稳定 90 秒后计数清零。反复重启说明上游确实拿不到内容，而不是偶发抖动。
+**判断**：重启退避从 2 秒起步，最长 30 秒，连续稳定 90 秒后计数清零。反复重启说明上游确实拿不到内容，而不是偶发抖动。频道绑定了带 `source_url` 的动态解析器时，上游 `401` / `403` 会先触发一次重新解析；重新解析失败后，下一次尝试至少等待 5 秒。
 
 **处理**：在服务器上直接验证上游可达性，注意带上频道配置的 `headers` 与 `user_agent`。需要走代理的上游见下面的[代理不生效](#代理不生效)。
 
@@ -154,7 +154,7 @@ ss -ltnp | grep 8080
 
 **判断**：`engine = "native"` 表示不允许回退。原生引擎判定自己处理不了时直接失败，不会去找 ffmpeg。常见的不支持原因会体现在 `fallback_reason` 上：`multi_period`（多 period 的 MPD）、`addressing_unsupported`、`manifest_codec_unsupported`、`no_video_representation`、`no_audio_representation`、`missing_key_for_kid`、`manifest_kid_conflicts_with_tenc`。
 
-**处理**：把该频道的 `packager` 改成 `auto`，让它在必要时回退到兼容引擎；这需要运行在带 ffmpeg 的 `full` 变体上。或者换一个原生引擎能处理的源。
+**处理**：把该频道的 `packager` 改成 `auto`，让它在必要时回退到兼容引擎；这需要运行在带 ffmpeg 的 `full` 变体上。或者换一个原生引擎能处理的源。原因是 `missing_key_for_kid` 时，设成 `auto` 也不会回退，需要在密钥文件或动态密钥解析器中补齐已选轨道的密钥。
 
 还有一种情况消息是 `native cannot handle this source and ffmpeg would decode it incorrectly`，此时即便设成 `auto` 也不会回退，因为兼容引擎的输出会是错的。这类源只能换源。
 
@@ -179,9 +179,9 @@ packager_engine=auto ffmpeg_available=false
 
 ### 缺少解密密钥
 
-**症状**：`400`，消息为 `no global keys configured`；或者启动阶段就报 `channel "x" dash ingress requires global packager.keys_file`。
+**症状**：`400`，消息为 `no global keys configured`；或者启动阶段就报 `channel "x" dash ingress requires packager.keys_file, a key resolver, or packager.allow_clear_dash`。
 
-**处理**：配置 `[packager].keys_file`，每行一对 `kid:key`。频道级 `keys` 字段已经移除，密钥只能全局配置。
+**处理**：配置 `[packager].keys_file`，每行一对 `kid:key`；或者为频道绑定带 `key_url` 的解析器，或设置 `[packager].key_resolver`。源本身不加密时，可以开启 `[packager].allow_clear_dash`。频道级 `keys` 字段已经移除。
 
 ## 播放中途停滞
 
@@ -191,18 +191,19 @@ packager_engine=auto ffmpeg_available=false
 | --- | ---: | --- |
 | 等待响应头 | 固定且不可配置 | 已建立请求，但源站一直没有返回响应头 |
 | `packager.fetch_stall_sec` | 30 秒 | 响应正文连续没有任何新字节，覆盖清单、分片和错误正文；有字节进展就重新计时，不是总下载时长 |
-| `packager.stall_timeout_sec` | 180 秒 | 清单仍在刷新，但所有轨道一直没有发布新分片；`-1` 可关闭 |
+| `packager.stall_timeout_sec` | 180 秒 | 清单仍在刷新，但主视频轨一直没有发布新分片；绑定了源解析器的频道，清单连续刷新失败超过这个时长也会触发。`-1` 可关闭 |
 
 慢速大分片只要持续有字节到达，可以超过 30 秒。只有传输真正停住时才会命中 `fetch_stall_sec`；若是清单持续更新却没有新媒体，则命中下一节的发布停滞检测。
 
 **症状**：频道能起来，播放几分钟后卡住。日志里出现会话重启，`err` 为 `no segment published for 3m0s while the manifest kept updating`。
 
-**判断**：这是 `packager.stall_timeout_sec`（默认 180 秒）的停滞检测。它的触发条件很具体：**上游清单还在正常刷新，但所有轨道都在超时窗口内没有产出过新分片**。两个条件必须同时成立。
-
-- 清单本身拉不动（上游不可达）不算停滞，走的是上面的上游错误路径。
-- 只要还有任意一条轨道在推进，就不算停滞。
+**判断**：这是 `packager.stall_timeout_sec`（默认 180 秒）的停滞检测。它的触发条件很具体：**上游清单还在正常刷新，但主视频轨在超时窗口内没有发布过新分片**。两个条件必须同时成立。没有视频轨时，只要任意一条活跃的音频轨还在推进，就不算停滞。
 
 命中之后会话被判定为致命错误并重启重排，重新解析清单、重新选轨。
+
+清单本身拉不动时走另一条路径：原生引擎会持续重试刷新。只有绑定了带 `source_url` 解析器的频道，连续失败超过 `stall_timeout_sec` 时，DASH 会话才会以故障阶段 `manifest_refresh` 结束，`err` 形如 `manifest refresh kept failing for 3m0s: ...`，随后由常规重启逻辑重新解析源地址。其他频道不算停滞，会一直重试，走上面的上游错误路径。设为 `-1` 时两种检测都关闭。
+
+直播中途更换密钥时，如果重新锚定时新 KID 的密钥暂时取不到，会在下一次清单刷新时重试，而不是立即结束会话；长时间没有新媒体时同样由停滞检测结束。支持的换钥方式见 [媒体引擎](/guide/media-engine/#密钥更换)。
 
 **处理**：偶尔一次通常是上游侧的编码中断，重启重排就恢复了，不必调参。频繁触发说明上游长期只更新清单不产出分片，需要从上游查。确实需要更长的容忍窗口时调大 `stall_timeout_sec`，但这只会推迟恢复，不会修复根因。
 

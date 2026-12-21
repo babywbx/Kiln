@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-The full Kiln binary registers 75 routes in four credential classes: public endpoints, session-or-token endpoints, session-only endpoints, and playback endpoints. The list below also includes admin console routes that are not expanded in the README.
+The full Kiln binary registers 78 routes in four credential classes: public endpoints, session-or-token endpoints, session-only endpoints, and playback endpoints. The list below also includes admin console routes that are not expanded in the README.
 
 <Aside type="note" title="Which build">
 This page covers the full build (`kiln`). The Lite variant (`kiln-lite`) exposes 7 of these routes; see the Lite variant section at the end.
@@ -48,7 +48,7 @@ The plaintext is returned exactly once, at creation and on rotation. The server 
 | `delete` | Deletes and revocations |
 | `refresh` | Probes, warmups, previews, refreshes, connection tests, session teardown |
 
-An API token can only reach **registered** routes. The registry holds 49 entries, which are exactly the rows marked with a permission in the "Session or API token endpoints" and "Admin endpoints" sections below. Anything else is denied, with one of these reasons:
+An API token can only reach **registered** routes. The registry holds 52 entries, which are exactly the rows marked with a permission in the "Session or API token endpoints" and "Admin endpoints" sections below. Anything else is denied, with one of these reasons:
 
 | Reason | Status | Meaning |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ Every error uses the same JSON shape:
 
 | `code` | Typical status | When |
 | --- | --- | --- |
-| `invalid_request` | 400 | Body, parameter, or field validation failed |
+| `invalid_request` | 400 / 413 | Body, parameter, or field validation failed; 413 when a backup restore request exceeds its size limit |
 | `unauthorized` | 401 | Missing, invalid, or expired credential |
 | `forbidden` | 403 | Valid credential, insufficient authority |
 | `not_found` | 404 / 410 | Resource missing or session gone |
@@ -226,9 +226,27 @@ A non-admin session with a channel scope sees only the channels it declares.
 
 ### `GET /v1/status`
 
-Returns `uptime_sec`, `bytes_in`, `bytes_out`, `requests`, `errors`, `goroutines`, `session_count`, and a `sessions` array. Each session carries `channel_id`, `mode`, `engine`, `pack_mode`, `fallback_reason`, `started_at`, `last_touch`, `state`, `errors`, `last_error`, optional structured failure fields (`failure_stage`, `failure_category`, `upstream_status`), and an optional `packager` counter block including per-stage startup timings (`source_resolve_ms`, `manifest_fetch_ms`, `clock_sync_ms`, `key_resolve_ms`, `init_parse_ms`, `first_segment_ms`, `first_playable_ms`).
+Returns `uptime_sec`, `bytes_in`, `bytes_out`, `requests`, `errors`, `goroutines`, `session_count`, and a `sessions` array, plus the optional top-level fields `resolver` and `failures`.
 
-A non-admin session with a channel scope sees `sessions` and `session_count` filtered to that scope.
+Each session carries `channel_id`, `mode`, `engine`, `pack_mode`, `fallback_reason`, `started_at`, `last_touch`, `state`, `errors`, `last_error`, optional structured failure fields (`failure_stage`, `failure_category`, `upstream_status`), the session-level Stage 1 source resolution time `source_resolve_ms`, and an optional `packager` counter block. The `packager` block holds counters for segments, manifests, re-anchors, and similar events, plus the per-stage startup timings `manifest_fetch_ms`, `clock_sync_ms`, `key_resolve_ms`, `init_parse_ms`, `first_segment_ms`, and `first_playable_ms`.
+
+The top-level `resolver` object summarizes dynamic resolver calls since the process started; `dynamic_keys_total` is the number of dynamic keys that are still valid:
+
+```json
+{
+  "source_requests": 12,
+  "source_cache_hits": 30,
+  "source_errors": 1,
+  "key_requests": 4,
+  "key_cache_hits": 18,
+  "key_errors": 0,
+  "dynamic_keys_total": 6
+}
+```
+
+The top-level `failures` array counts failures by stage and category since the process started. Each item looks like `{"stage": "manifest_fetch", "category": "auth_rejected", "count": 3}`, in no fixed order. It is omitted until a failure has been recorded.
+
+A non-admin session with a channel scope sees `sessions` and `session_count` filtered to that scope, and receives neither `resolver` nor `failures`.
 
 ## Playback playlist
 
@@ -405,7 +423,7 @@ Everything below lives under `/v1/admin` and requires the admin role. Both sessi
 }
 ```
 
-Sensitive request headers are blanked in the response: `authorization`, `proxy-authorization`, `cookie`, and any header whose name contains `token`, `secret`, or `api-key`. Leaving them blank on write keeps the stored value. `egress_binding.mode` is `auto`, `direct`, or `profile`, the last of which also carries `profile_id`.
+Sensitive request headers are blanked in the response. On write, omitting `headers` keeps the stored headers, except that it returns the same 400 described below when the source host changed and sensitive headers are stored. When `headers` is present, a blank sensitive header keeps its stored value only if the scheme and host of the channel's effective source (the upstream base URL plus `path` when `upstream` is used) are unchanged; if the source host changed and a sensitive header is still blank, the request returns 400 `invalid_request` with the message `re-enter sensitive headers after changing the channel source host`. A header removed from `headers` is deleted. A header is sensitive when it is `cookie` or `set-cookie`, or when its lowercase name contains `auth`, `token`, `secret`, `key`, `signature`, `session`, `password`, or `credential`. The same rule applies to resolver responses and configuration backups. `egress_binding.mode` is `auto`, `direct`, or `profile`, the last of which also carries `profile_id`.
 
 `POST` and `PUT` take a channel object with an optional `egress` block:
 
@@ -495,7 +513,22 @@ Returns `{"upstreams": [{"id": "main", "base_url": "https://example.com/live"}]}
 | `DELETE` | `/v1/admin/resolvers/{id}` | `delete` | Delete an unreferenced dynamic resolver profile (`If-Match` required) |
 | `POST` | `/v1/admin/resolvers/test` | `refresh` | Live-test Stage 1 source resolution and Stage 2 key resolution |
 
-`GET /v1/admin/resolvers` returns `{"resolvers": [...], "default_key_resolver": "", "source": "sqlite"}`. Sensitive resolver headers are blanked in responses and preserved automatically when left blank during updates or live tests. Each resolver profile requires at least one of `source_url` (Stage 1 ephemeral URL and session header resolution) or `key_url` (Stage 2 on-demand `kid:key` resolution by KID and PSSH summary), along with optional `proxy` (`auto`, `direct`, or a proxy profile ID) and `timeout_ms` (100 to 60000 ms).
+`GET /v1/admin/resolvers` returns `{"resolvers": [...], "default_key_resolver": "", "source": "sqlite"}`. Each resolver profile requires at least one of `source_url` (Stage 1 ephemeral URL and session header resolution) or `key_url` (Stage 2 on-demand `kid:key` resolution by KID and PSSH summary), along with optional `proxy` (`direct`, `auto`, or a proxy profile ID; defaults to `direct`) and `timeout_ms` (100 to 60000 ms). When a resolver endpoint redirects to another origin, the request fails, so resolver headers are never forwarded to that origin.
+
+Resolver IDs follow the channel ID rules: an empty ID, `.`, `..`, path separators, or control characters return 400, and a duplicate returns 409. `default` and `test` are reserved (case-insensitive) and also return 400.
+
+Sensitive headers are blanked in responses, using the same rule as channels. On `PUT /v1/admin/resolvers/{id}`, omitting `headers` keeps the stored headers. When `headers` is present, a blank sensitive header keeps its stored value only if both `source_url` and `key_url` use a scheme and host that this resolver already used. If an endpoint moves to a new host and a sensitive header is still blank, the request returns 400 `invalid_request` with the message `re-enter sensitive headers after changing the resolver endpoint host`. `POST /v1/admin/resolvers/test` likewise reuses stored secrets only while the endpoint host is unchanged.
+
+`POST /v1/admin/resolvers/test` takes `{"profile": {...}, "test_source_url": "https://example.com/live/manifest.mpd", "test_kids": ["..."]}`. Stage 1 runs when the profile has a `source_url`; Stage 2 runs when it has a `key_url` and `test_kids` is not empty. The response is `{"ok": true, "dur_ms": 120, "source_tested": true, "key_tested": false, "keys_resolved": 0, "resolved_url": "..."}`; when both `*_tested` fields are `false`, no stage was actually tested.
+
+Creating, updating, or deleting a resolver and setting or clearing the default key resolver validate the references between channels, resolvers, proxy profiles, guide sources, and the default key resolver as a whole. A change that would introduce a reference problem returns 400 `invalid_request` whose `message` lists the problems, joined with `; ` and ending with `; and N more` after the first three, for example:
+
+- `channel "x": resolver "y" is disabled`
+- `resolver "r" references unknown proxy "p"`
+- `channel "x": dash requires packager.keys_file, a key resolver, or packager.allow_clear_dash`
+- `default_key_resolver "r" has no key_url`
+
+Problems that already existed before the change do not block it. Deleting a resolver that is still referenced by a channel or set as the default key resolver also returns 400 `invalid_request` with an explanatory message.
 
 ### Playback keys
 
@@ -559,11 +592,48 @@ The write body is `{"public_base_url": "https://kiln.example.com", "access_log_r
 
 The import body is `{"content": "#EXTM3U...", "apply": false, "revisions": {}}`. With `apply` false the request only parses and previews; with `apply` true it writes, and `revisions` must carry the channel revisions observed during the preview. The response is `{"preview": true, "count": 30, "created": 12, "updated": 3, "skipped": 15, "entries": [...]}`. If any channel changed since the preview, the request returns 409.
 
-The export accepts an optional JSON body `{"channel_ids": ["demo-hls"], "group": "News"}`. With an empty body it exports every enabled channel and mints an unscoped playback key; when `channel_ids` or `group` is supplied it exports only the matching enabled channels (returning 400 when nothing matches) and scopes the minted playback key 1:1 to those exact channel IDs so unexported channels return 403. The response status is 201 with `Content-Type: application/vnd.apple.mpegurl` and `Content-Disposition: attachment; filename="kiln-playlist.m3u"`, and neither the session token nor an admin token ever leaks into the file.
+The export accepts an optional JSON body `{"channel_ids": ["demo-hls"], "group": "News"}`. With an empty body, or with neither `channel_ids` nor `group`, it exports every enabled channel and mints a playback key without a channel restriction, which also plays channels added later. When `channel_ids` or `group` is supplied it exports only the matching enabled channels (returning 400 when nothing matches) and mints a key limited to exactly the exported channels, so other channels return 403 with that key. An explicitly empty `channel_ids` (`[]`) returns 400 instead of exporting everything. The response status is 201 with `Content-Type: application/vnd.apple.mpegurl` and `Content-Disposition: attachment; filename="kiln-playlist.m3u"`, and neither the session token nor an admin token ever leaks into the file.
 
-`GET /v1/admin/backup` packages channels, dynamic resolvers, egress proxies and routing rules, EPG guide sources, and runtime settings into a single `kiln: "configuration-backup"` (`version: 1`) JSON download. Administrator password hashes, admin API tokens, playback keys, and audit logs are excluded. Proxy userinfo credentials and sensitive channel or resolver headers are redacted automatically on export and counted in `redacted_secrets`.
+`GET /v1/admin/backup` packages channels, dynamic resolvers, egress proxies and routing rules, EPG guide sources, and runtime settings into a single `kiln: "configuration-backup"` (`version: 1`) JSON download. Administrator credentials, admin API tokens, playback keys, playback access logs, and API token audit logs are excluded. Proxy userinfo credentials and sensitive channel or resolver headers are redacted automatically on export and counted in `redacted_secrets`. The backup still contains stream source and resolver URLs, so keep it private.
 
-`POST /v1/admin/backup/restore` takes `{"bundle": {...}, "mode": "merge", "apply": false}`. `mode` accepts `merge` (default; creates or updates items from the bundle while keeping existing items absent from it) or `replace` (replaces all configuration domains with the bundle and deletes absent items; calling `replace` with an admin API token additionally requires the `delete` scope or returns 403). Kiln validates the complete resulting cross-reference graph across channels, resolvers, `default_key_resolver`, EPG sources, and proxy profiles before touching SQLite. With `apply` false it returns per-section `created`, `updated`, `deleted`, and `total` counts plus `preserved_secrets` and `missing_secrets`; with `apply` true it commits everything in one atomic SQLite transaction, preserves existing proxy credentials and sensitive headers on matching IDs, and hot-reloads egress routing, dynamic resolvers, EPG sources, and channel sessions immediately.
+`POST /v1/admin/backup/restore` takes `{"bundle": {...}, "mode": "merge", "apply": false}`. With `apply` false it only previews; with `apply` true it writes.
+
+- **Mode**: `merge` (default) creates or updates the items in the bundle and keeps everything else; unchanged items keep their revision. `replace` replaces all configuration domains with the bundle and deletes absent items.
+- **Permissions**: an admin API token needs the `write` scope. Without the `delete` scope it cannot use `replace` and cannot hide guide sources through a restore; both return 403.
+- **Size limit**: the request body may be up to 16 times `security.max_body_bytes`, and never less than 32 MiB. A larger body returns 413 `invalid_request` with the message `backup exceeds the N MiB restore limit`.
+- **Reference checks**: Kiln validates the references between channels, resolvers, the default key resolver, guide sources, and proxy profiles as a whole. Only problems introduced by the restore return 400; problems that already exist in the current configuration and remain afterwards are returned in `warnings` and do not block the restore.
+- **Sensitive values**: blank sensitive channel headers in the bundle are restored from the current instance only when the scheme and host of the channel's effective source (the upstream base URL plus `path` when `upstream` is used) are unchanged; resolver headers only when the scheme and host of its endpoints are unchanged; proxy credentials only when the proxy with the same ID keeps its scheme and host. Restored values count toward `preserved_secrets`, the rest toward `missing_secrets`.
+- **Concurrent changes**: if the configuration changes between planning and writing, the request returns 409 `conflict` with the message `configuration changed during restore; preview the backup again`.
+- **Applying**: the write happens in one SQLite transaction. Kiln then reloads egress routing, dynamic resolvers, and guide sources and updates the affected channel sessions. If a reload fails, the write is not rolled back and the response carries `reload_errors`.
+
+Response structure:
+
+```json
+{
+  "ok": true,
+  "applied": true,
+  "mode": "merge",
+  "summary": {
+    "channels": { "created": 2, "updated": 5, "deleted": 0, "total": 30 },
+    "resolvers": { "created": 0, "updated": 1, "deleted": 0, "total": 2 },
+    "proxies": { "created": 0, "updated": 0, "deleted": 0, "total": 1 },
+    "rules": { "created": 1, "updated": 0, "deleted": 0, "total": 3 },
+    "epg_sources": { "created": 0, "updated": 2, "deleted": 0, "total": 2 },
+    "settings_changed": 1
+  },
+  "preserved_secrets": 3,
+  "missing_secrets": 0,
+  "tls_restart_required": false,
+  "warnings": [],
+  "reload_errors": ["egress"]
+}
+```
+
+- `applied` mirrors the request's `apply`, and `mode` is the mode actually used.
+- `summary` gives created, updated, and deleted counts and the resulting total per section; `settings_changed` is the number of runtime settings that change.
+- `tls_restart_required` is `true` when an HTTPS change takes effect only after a restart.
+- `warnings` is an array of strings that is always present and empty when there is nothing to report.
+- `reload_errors` appears only when part of the reload failed after the write, with values `egress`, `resolvers`, and `epg_sources`.
 
 ### Network egress
 
@@ -607,6 +677,8 @@ Proxy URLs are reduced to scheme and host in responses; whether credentials are 
 A proxy profile needs an `id` and a `url`. Schemes are limited to `http`, `https`, `socks5`, and `socks5h`, and the `id` cannot be the reserved value `direct`. Rule `kind` is one of `host_suffix`, `host_exact`, `channel_id`, `host_regex`, or `url_regex`; regular expressions are validated before the rule is saved. Rules cannot reference a missing or disabled profile. `playlist_policy` is `rewrite`, `passthrough`, or `auto`. Deleting a profile also removes the rules that reference it and resets the default to `direct` when necessary.
 
 Single-item writes read the current configuration, apply the change, validate the whole document, and write it back, so they are covered by the same `If-Match` requirement.
+
+Full replacement and single-item writes (including deleting or disabling a proxy) also check how resolvers and guide sources reference proxy profiles, following the rules in [Dynamic resolvers](#dynamic-resolvers): a change that introduces a reference problem returns 400 `invalid_request`, while problems that already existed do not block it.
 
 The connection test body:
 

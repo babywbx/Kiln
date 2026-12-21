@@ -36,10 +36,12 @@ sidebar:
 
 ### auto 并不总是回退
 
-`auto` 会在原生规划失败时判断是否可以安全交给 FFmpeg。如果不能，Kiln 会直接报错，不会更换引擎：
+`auto` 会在原生规划失败时判断是否可以安全交给 FFmpeg。原生引擎给出的原因被规划标记为允许回退时（见下文原因码表，例如 `manifest_kid_conflicts_with_tenc`），会交给 FFmpeg。以下情况不会回退，Kiln 直接报错并记录结构化故障分类，不启动无效的子进程：
 
 - 一个源里出现多个 KID 时不能使用兼容引擎。FFmpeg 路径只接受单个 CENC 密钥，否则会解出错误的画面，此时返回 `502`。
-- 上游鉴权拒绝（`401` / `403`）、源不存在（`404`）、目标被 SSRF 防护拦截、动态解析器调用失败或缺少对应 KID 的解密密钥时，交给 FFmpeg 同样注定失败，因此会直接报错并记录结构化故障分类，不启动无效的子进程。
+- 已选轨道缺少对应 KID 的解密密钥。
+- 解析源地址或拉取 manifest 时，上游返回鉴权拒绝（`401` / `403`）或源不存在（`404`）。init 段或首个分片返回 `404` 时仍然会回退到 FFmpeg。
+- 目标被 SSRF 防护拦截，或动态解析器调用失败。
 - 频道显式选择了字幕轨（`subtitles.mode` 为 `prefer` 或 `only`）时，兼容引擎无法履行这个选择，请求被拒为 `400`。
 - 需要兼容引擎但运行环境中没有 FFmpeg 时返回 `503`。Lite 与 Core 镜像不含 FFmpeg，详见 [Lite、Core 与 Full](/guide/variants/)。
 
@@ -70,7 +72,7 @@ sidebar:
     拉取并规范化 MPD，按 `prefer_height` 与频道的轨道选择生成 ABR 阶梯、音轨列表与字幕轨列表。
   </Step>
   <Step title="校验">
-    读取每条轨道的 init 段，比对 manifest 声明的 `default_KID` 与 `tenc` 中的 KID，并确认密钥表里有对应的 key。
+    读取每条已选轨道的 init 段，比对 manifest 声明的 `default_KID` 与 `tenc` 中的 KID，并确认密钥表里有对应的 key。启动时只为规划选中的轨道请求密钥，未选中轨道的 KID 不会阻塞启动。
   </Step>
   <Step title="重封装">
     逐段下载、在内存中解密、重写为 CMAF 分片；开启 LL-HLS 时同时切出 part。
@@ -79,6 +81,18 @@ sidebar:
     写出多变体播放列表与各轨道的媒体播放列表，附带 `EXT-X-MAP` 与 `EXT-X-PROGRAM-DATE-TIME`。
   </Step>
 </Steps>
+
+### 密钥更换
+
+轨道重新锚定时会重新读取 init 段。时间线回退、长时间没有进展或 Representation 被替换都会触发重新锚定。如果新的 init 段携带了新的 KID，引擎会先获取这个 KID 的密钥再继续发布。同一个 Representation 在不重新锚定的情况下更换 KID，以及分片内部通过 sample group 切换密钥，都不受支持；这类源会在会话重启时重新规划，必要时回退到 FFmpeg。
+
+重新锚定时新密钥暂时取不到，会在下一次 manifest 刷新时重试，不会立即结束会话。Representation 被替换而新密钥取不到时，会话会结束，由重启逻辑重新规划。
+
+回退到 FFmpeg 时，如果已有密钥都对不上 manifest 声明的 KID，Kiln 会通过密钥解析器逐个请求这些 KID，最多 4 个，总时长不超过 15 秒；仍然取不到时，沿用密钥表中的第一把密钥。
+
+### 鉴权失效与重新解析
+
+频道绑定了带 `source_url` 的动态解析器时，上游返回 `401` 或 `403` 会触发一次重新解析，取得新的临时地址与请求头。重新解析失败后，下一次尝试至少等待 5 秒，避免在鉴权持续失败时反复调用解析器。
 
 ### 按需拉流
 
@@ -96,9 +110,11 @@ sidebar:
 | `addressing_unsupported` | 分片寻址方式不在支持范围内 | 是 |
 | `manifest_codec_unsupported` | 编码或轨道格式不受原生引擎支持 | 是 |
 | `manifest_kid_conflicts_with_tenc` | manifest 的 `default_KID` 与 init 段的 `tenc` 不一致 | 是 |
-| `missing_key_for_kid` | 密钥表里没有这个 KID 对应的 key | 是 |
+| `missing_key_for_kid` | 已选轨道的 KID 在密钥表和动态密钥解析中都没有对应的 key | 否 |
 | `multi_kid_cannot_fall_back` | 源使用多个 KID，交给仅支持单密钥的 FFmpeg 会解码错误 | 否 |
 | `native_start_failed` | 原生启动过程中出现其它错误 | 是 |
+
+缺少密钥时交给 FFmpeg 也无法解密，因此 `missing_key_for_kid` 不会回退，请补齐密钥后再试。
 
 init 段本身不合规时还有一组更细的原因码，例如 `not_fragmented_mp4`、`multi_track_init`、`encryption_scheme_unsupported`、`missing_track_kid`、`inband_parameter_sets`、`malformed_media`，含义与名字一致。排查方法见 [故障排查](/guide/troubleshooting/)。
 
@@ -121,8 +137,8 @@ init 段本身不合规时还有一组更细的原因码，例如 `not_fragmente
 
 相对路径按 `kiln.toml` 所在目录解析，不是按进程工作目录，因此 Windows 服务模式下把配置和密钥放在同一目录仍然成立。
 
-<Aside type="note" title="启动校验与热重载">
-  密钥文件在进程启动时被完整读取并逐行校验，任何一行不合法都会让进程拒绝启动。运行期间更新磁盘上的 `keys_file` 后，Kiln 会在下一次密钥查找时按修改时间自动热重载最新条目，无需重启服务；若新文件含有格式错误，会保留上一份有效快照。此外，也可通过 `[[resolvers]]`（或全局 `[packager].key_resolver`）按 KID 动态解析密钥，或通过 `[packager].allow_clear_dash = true` 放行未加密的明文 DASH 源。
+<Aside type="note" title="启动校验与自动重载">
+  密钥文件在进程启动时被完整读取并逐行校验，任何一行不合法都会让进程拒绝启动。运行期间，密钥查找遇到密钥表里没有的 KID 时，Kiln 最多每秒检查一次 `keys_file` 的修改时间，有变化就重新读取，因此编辑密钥文件不需要重启服务；若新文件含有格式错误，会继续使用上一份有效内容。此外，也可通过 `[[resolvers]]`（或全局 `[packager].key_resolver`）按 KID 动态解析密钥，或通过 `[packager].allow_clear_dash = true` 放行未加密的明文 DASH 源。
 </Aside>
 
 key 不会出现在任何管理 API 的响应里，频道级的内联 `keys` 字段也已经移除，静态密钥与动态解析职责分离。
@@ -165,7 +181,7 @@ key 不会出现在任何管理 API 的响应里，频道级的内联 `keys` 字
 
 - `max_segment_bytes`，默认 `33554432`（32 MiB），单个分片的字节上限。它同时和 `inflight_bytes` 一起推导出下载与解密的并发槽数，所以调低它会同时收紧并发。
 - `primary_track_hold_sec`，默认 `12`，音频最多可以领先视频多少媒体秒。这不是 A/V 同步旋钮，它的作用是阻止音轨把播放列表窗口推过一个还卡在视频上的播放器仍然需要的位置。
-- `stall_timeout_sec`，默认 `180`。manifest 一直在更新、却始终没有分片进入播放列表时，判定为自身故障并让这次发布失败，由重启重新规划。上游不可达不算这种情况，会继续重试。设为 `-1` 关闭。
+- `stall_timeout_sec`，默认 `180`，覆盖两种情况。manifest 一直在更新、主视频轨却始终没有新分片进入播放列表时，判定为发布停滞；绑定了带 `source_url` 解析器的频道，manifest 连续刷新失败超过这个时长时，DASH 会话以故障阶段 `manifest_refresh` 结束；其他频道会持续重试刷新。结束的会话交给常规重启逻辑，重新解析源地址并重新规划。设为 `-1` 关闭。
 - `grace_sec`，默认 `30`，分片被移出播放列表之后仍然可以被取用的宽限时间，覆盖播放器读到旧播放列表的窗口。
 
 <Aside type="tip" title="资源自适应会降低这些值">

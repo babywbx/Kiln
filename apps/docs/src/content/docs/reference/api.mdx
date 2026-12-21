@@ -5,7 +5,7 @@ sidebar:
   order: 4
 ---
 
-完整版 Kiln 共注册 75 条路由，可按凭据分为四类：公开端点、会话或 API Token 端点、仅限会话的端点，以及播放端点。以下清单也包含 README 未展开的管理控制台接口。
+完整版 Kiln 共注册 78 条路由，可按凭据分为四类：公开端点、会话或 API Token 端点、仅限会话的端点，以及播放端点。以下清单也包含 README 未展开的管理控制台接口。
 
 <Aside type="note" title="版本">
 本页描述完整版（`kiln`）提供的全部路由。Lite 变体（`kiln-lite`）只提供其中 7 条，详见本页末尾的「Lite 变体」一节。
@@ -48,7 +48,7 @@ sidebar:
 | `delete` | 删除与撤销 |
 | `refresh` | 探测、预热、预览、刷新、连接测试、结束会话 |
 
-API Token 只能访问**已登记**的路由。登记表共 49 条，就是本页「会话或 API Token 端点」和「管理端点」两节中标注了权限的全部条目。未登记的路由一律拒绝，拒绝原因分为：
+API Token 只能访问**已登记**的路由。登记表共 52 条，就是本页「会话或 API Token 端点」和「管理端点」两节中标注了权限的全部条目。未登记的路由一律拒绝，拒绝原因分为：
 
 | 原因 | 状态码 | 含义 |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ API Token 只能访问**已登记**的路由。登记表共 49 条，就是本�
 
 | `code` | 典型状态码 | 场景 |
 | --- | --- | --- |
-| `invalid_request` | 400 | 请求体、参数或字段校验失败 |
+| `invalid_request` | 400 / 413 | 请求体、参数或字段校验失败；备份恢复请求超过大小上限时为 413 |
 | `unauthorized` | 401 | 缺少、无效或过期的凭据 |
 | `forbidden` | 403 | 凭据有效但无权访问 |
 | `not_found` | 404 / 410 | 资源不存在或会话已消失 |
@@ -226,9 +226,27 @@ API Token 只能访问**已登记**的路由。登记表共 49 条，就是本�
 
 ### `GET /v1/status`
 
-返回 `uptime_sec`、`bytes_in`、`bytes_out`、`requests`、`errors`、`goroutines`、`session_count` 与 `sessions` 数组。每个会话含 `channel_id`、`mode`、`engine`、`pack_mode`、`fallback_reason`、`started_at`、`last_touch`、`state`、`errors`、`last_error`，可选的结构化故障字段（`failure_stage`、`failure_category`、`upstream_status`），以及含启动分阶段耗时（`source_resolve_ms`、`manifest_fetch_ms`、`clock_sync_ms`、`key_resolve_ms`、`init_parse_ms`、`first_segment_ms`、`first_playable_ms`）的 `packager` 计数块。
+返回 `uptime_sec`、`bytes_in`、`bytes_out`、`requests`、`errors`、`goroutines`、`session_count` 与 `sessions` 数组，以及可选的顶层字段 `resolver` 与 `failures`。
 
-非管理员会话且带频道范围限制时，`sessions` 与 `session_count` 按范围过滤。
+每个会话含 `channel_id`、`mode`、`engine`、`pack_mode`、`fallback_reason`、`started_at`、`last_touch`、`state`、`errors`、`last_error`，可选的结构化故障字段（`failure_stage`、`failure_category`、`upstream_status`），会话级的第一阶段动态源解析耗时 `source_resolve_ms`，以及可选的 `packager` 计数块。`packager` 含分片、清单、重新锚定等计数，以及启动分阶段耗时 `manifest_fetch_ms`、`clock_sync_ms`、`key_resolve_ms`、`init_parse_ms`、`first_segment_ms`、`first_playable_ms`。
+
+顶层 `resolver` 汇总动态解析器自进程启动以来的调用情况，`dynamic_keys_total` 是当前仍在有效期内的动态密钥数量：
+
+```json
+{
+  "source_requests": 12,
+  "source_cache_hits": 30,
+  "source_errors": 1,
+  "key_requests": 4,
+  "key_cache_hits": 18,
+  "key_errors": 0,
+  "dynamic_keys_total": 6
+}
+```
+
+顶层 `failures` 是自进程启动以来按故障阶段与分类累计的次数，每项形如 `{"stage": "manifest_fetch", "category": "auth_rejected", "count": 3}`，顺序不固定；尚未记录过故障时省略。
+
+非管理员会话且带频道范围限制时，`sessions` 与 `session_count` 按范围过滤，并且不返回 `resolver` 与 `failures`。
 
 ## 播放列表
 
@@ -405,7 +423,7 @@ API Token 只能访问**已登记**的路由。登记表共 49 条，就是本�
 }
 ```
 
-敏感请求头（`authorization`、`proxy-authorization`、`cookie`，以及名称含 `token`、`secret`、`api-key` 的头）在响应中被置空。写回时留空即保留原值。`egress_binding.mode` 取值为 `auto`、`direct` 或 `profile`，后者附带 `profile_id`。
+敏感请求头在响应中被置空。写回时省略 `headers` 会保留已存请求头，但源主机变了且存有敏感请求头时同样返回下面的 400；提供 `headers` 时，敏感请求头留空只在频道实际源地址的协议和主机（使用 `upstream` 时按上游地址加 `path` 计算）未变时保留原值，源主机变了而敏感请求头仍为空时返回 400 `invalid_request`，消息为 `re-enter sensitive headers after changing the channel source host`；从 `headers` 中删掉的请求头会被移除。敏感请求头指 `cookie`、`set-cookie`，以及名称转为小写后包含 `auth`、`token`、`secret`、`key`、`signature`、`session`、`password` 或 `credential` 的请求头；同一规则也用于解析器响应与配置备份。`egress_binding.mode` 取值为 `auto`、`direct` 或 `profile`，后者附带 `profile_id`。
 
 `POST`、`PUT` 的请求体是频道对象，可附加 `egress` 子对象：
 
@@ -495,7 +513,22 @@ DASH 频道的探测会依次执行第一阶段动态源解析、清单检查与
 | `DELETE` | `/v1/admin/resolvers/{id}` | `delete` | 删除未被频道或全局默认密钥引用的解析器（需 `If-Match`） |
 | `POST` | `/v1/admin/resolvers/test` | `refresh` | 在线测试第一阶段源解析与第二阶段密钥解析 |
 
-`GET /v1/admin/resolvers` 返回 `{"resolvers": [...], "default_key_resolver": "", "source": "sqlite"}`。解析器的敏感请求头在响应中置空，更新或在线测试时留空即自动回填已存凭据。每个解析器至少需要提供 `source_url`（第一阶段动态源地址与临时请求头解析）或 `key_url`（第二阶段按 KID 与 PSSH 摘要解析 `kid:key`）之一，并支持配置 `proxy`（`auto`、`direct` 或指定代理线路）与 `timeout_ms`（100 至 60000 毫秒）。
+`GET /v1/admin/resolvers` 返回 `{"resolvers": [...], "default_key_resolver": "", "source": "sqlite"}`。每个解析器至少需要提供 `source_url`（第一阶段动态源地址与临时请求头解析）或 `key_url`（第二阶段按 KID 与 PSSH 摘要解析 `kid:key`）之一，并支持配置 `proxy`（`direct`、`auto` 或指定代理线路，缺省为 `direct`）与 `timeout_ms`（100 至 60000 毫秒）。解析端点重定向到其他源时，请求直接失败，解析器请求头不会被转发到另一个源。
+
+解析器 ID 的校验规则与频道 ID 相同：为空、取 `.` 或 `..`、含路径分隔符或控制字符时返回 400，重复时返回 409。`default` 与 `test` 是保留值（不区分大小写），同样返回 400。
+
+敏感请求头在响应中置空，判断规则与频道相同。`PUT /v1/admin/resolvers/{id}` 的请求体省略 `headers` 时保留已存的请求头。提供 `headers` 时，敏感请求头留空只在 `source_url` 与 `key_url` 都指向该解析器原有地址用过的协议和主机时保留原值；解析地址换到新主机而敏感请求头仍为空时，返回 400 `invalid_request`，消息为 `re-enter sensitive headers after changing the resolver endpoint host`。`POST /v1/admin/resolvers/test` 也只在解析地址主机未变时复用已存凭据。
+
+`POST /v1/admin/resolvers/test` 的请求体为 `{"profile": {...}, "test_source_url": "https://example.com/live/manifest.mpd", "test_kids": ["..."]}`。解析器配置了 `source_url` 时执行第一阶段；配置了 `key_url` 且提供了 `test_kids` 时执行第二阶段。返回 `{"ok": true, "dur_ms": 120, "source_tested": true, "key_tested": false, "keys_resolved": 0, "resolved_url": "..."}`，两个 `*_tested` 都为 `false` 表示这次没有实际测试任何阶段。
+
+创建、更新、删除解析器以及设置或清除全局默认密钥解析器时，服务端会对频道、解析器、代理线路、节目单源与默认密钥解析器之间的引用做整体校验。改动会引入新的引用问题时返回 400 `invalid_request`，`message` 列出具体问题，多条之间用 `; ` 分隔，超过 3 条时以 `; and N more` 结尾，例如：
+
+- `channel "x": resolver "y" is disabled`
+- `resolver "r" references unknown proxy "p"`
+- `channel "x": dash requires packager.keys_file, a key resolver, or packager.allow_clear_dash`
+- `default_key_resolver "r" has no key_url`
+
+改动之前就已存在的问题不会阻止本次改动。删除仍被频道引用或被设为全局默认密钥解析器的解析器同样返回 400 `invalid_request`，并说明原因。
 
 ### 播放密钥
 
@@ -559,11 +592,48 @@ DASH 频道的探测会依次执行第一阶段动态源解析、清单检查与
 
 导入的请求体为 `{"content": "#EXTM3U...", "apply": false, "revisions": {}}`。`apply` 为 `false` 时只做解析预览，为 `true` 时写入，此时需要在 `revisions` 中带上预览阶段拿到的频道修订号。返回 `{"preview": true, "count": 30, "created": 12, "updated": 3, "skipped": 15, "entries": [...]}`。任一频道在预览之后被改动过则返回 409。
 
-导出接受可选 JSON 请求体 `{"channel_ids": ["demo-hls"], "group": "News"}`。请求体为空对象时导出全部已启用频道并签发不限频道范围的播放密钥；提供 `channel_ids` 或 `group` 时仅导出匹配的已启用频道（无匹配频道时返回 400），且自动签发的播放密钥范围与导出条目严格一一对应，未导出的频道访问该密钥将收到 403。响应状态码为 201，`Content-Type` 为 `application/vnd.apple.mpegurl`，`Content-Disposition` 为 `attachment; filename="kiln-playlist.m3u"`，绝不泄露会话令牌或管理员 Token。
+导出接受可选 JSON 请求体 `{"channel_ids": ["demo-hls"], "group": "News"}`。请求体为空或既没有 `channel_ids` 也没有 `group` 时，导出全部已启用频道，并签发不限频道的播放密钥，之后新增的频道也可以用它播放。提供 `channel_ids` 或 `group` 时仅导出匹配的已启用频道（无匹配频道时返回 400），签发的播放密钥只能访问本次导出的频道，用它访问其他频道返回 403。显式传入空的 `channel_ids`（`[]`）返回 400，不会退化为导出全部。响应状态码为 201，`Content-Type` 为 `application/vnd.apple.mpegurl`，`Content-Disposition` 为 `attachment; filename="kiln-playlist.m3u"`，绝不泄露会话令牌或管理员 Token。
 
-`GET /v1/admin/backup` 将频道目录、动态解析器、出站代理与路由规则、EPG 节目单源及运行时设置打包为 `kiln: "configuration-backup"`（`version: 1`）的单文件 JSON 下载。导出内容不包含管理员口令哈希、管理员 API 令牌、播放密钥与访问日志；代理 URL 中的用户名口令及频道、解析器中的敏感请求头会自动脱敏，并在顶层 `redacted_secrets` 记录脱敏项数量。
+`GET /v1/admin/backup` 将频道目录、动态解析器、出站代理与路由规则、EPG 节目单源及运行时设置打包为 `kiln: "configuration-backup"`（`version: 1`）的单文件 JSON 下载。导出内容不包含管理员账号与口令、管理员 API 令牌、播放密钥、播放访问日志与 API 令牌审计日志；代理 URL 中的用户名口令及频道、解析器中的敏感请求头会自动脱敏，并在顶层 `redacted_secrets` 记录脱敏项数量。备份仍包含节目源地址与解析器地址，请妥善保管。
 
-`POST /v1/admin/backup/restore` 接受 `{"bundle": {...}, "mode": "merge", "apply": false}`。`mode` 支持 `merge`（缺省，新增或更新备份中的条目并保留其余现有配置）与 `replace`（将全部配置替换为备份状态并移除多余条目；若通过管理员 API 令牌调用 `replace`，该令牌还必须同时具备 `delete` 权限，否则返回 403）。服务端会先对频道、解析器、默认密钥解析器、EPG 源与代理线路之间的跨表引用做完整图校验：`apply` 为 `false` 时只返回各模块新增、更新、移除统计及凭据保留情况（`preserved_secrets` 与 `missing_secrets`）；`apply` 为 `true` 时在单个 SQLite 事务内原子写入，自动保留同实例内协议与主机未变的代理凭据及同名频道、解析器的既有敏感请求头，并即时热重载出站路由、动态解析器、EPG 源与频道会话。
+`POST /v1/admin/backup/restore` 接受 `{"bundle": {...}, "mode": "merge", "apply": false}`。`apply` 为 `false` 时只预览，为 `true` 时写入。
+
+- **模式**：`merge`（缺省）新增或更新备份中的条目并保留其余现有配置，没有变化的条目不会增加修订号；`replace` 将全部配置替换为备份状态并移除多余条目。
+- **权限**：管理员 API 令牌需要 `write` 权限；没有 `delete` 权限时不能使用 `replace`，也不能通过恢复隐藏节目单源，否则返回 403。
+- **大小上限**：请求体上限为 `security.max_body_bytes` 的 16 倍，且不低于 32 MiB。超过时返回 413 `invalid_request`，消息为 `backup exceeds the N MiB restore limit`。
+- **引用校验**：服务端对频道、解析器、默认密钥解析器、节目单源与代理线路之间的引用做整体校验。只有恢复后新增的问题会返回 400；当前配置中已经存在、恢复后仍然存在的问题放入 `warnings`，不阻止恢复。
+- **敏感值**：备份中置空的频道敏感请求头，只在该频道实际源地址的协议与主机（使用 `upstream` 时按上游地址加 `path` 计算）未变时从当前实例恢复；解析器请求头只在各解析地址的协议与主机未变时恢复；代理凭据只在同 ID 代理的协议与主机未变时恢复。恢复成功的数量计入 `preserved_secrets`，其余计入 `missing_secrets`。
+- **并发修改**：规划与写入之间配置发生变化时返回 409 `conflict`，消息为 `configuration changed during restore; preview the backup again`，需要重新预览。
+- **生效**：写入在单个 SQLite 事务内完成，随后重新加载出站路由、动态解析器与节目单源，并更新受影响的频道会话。某个部分重新加载失败时，写入不会回滚，响应带 `reload_errors`。
+
+响应结构：
+
+```json
+{
+  "ok": true,
+  "applied": true,
+  "mode": "merge",
+  "summary": {
+    "channels": { "created": 2, "updated": 5, "deleted": 0, "total": 30 },
+    "resolvers": { "created": 0, "updated": 1, "deleted": 0, "total": 2 },
+    "proxies": { "created": 0, "updated": 0, "deleted": 0, "total": 1 },
+    "rules": { "created": 1, "updated": 0, "deleted": 0, "total": 3 },
+    "epg_sources": { "created": 0, "updated": 2, "deleted": 0, "total": 2 },
+    "settings_changed": 1
+  },
+  "preserved_secrets": 3,
+  "missing_secrets": 0,
+  "tls_restart_required": false,
+  "warnings": [],
+  "reload_errors": ["egress"]
+}
+```
+
+- `applied` 与请求中的 `apply` 一致，`mode` 是实际使用的模式。
+- `summary` 按模块给出新增、更新、删除数量与恢复后的总数，`settings_changed` 是发生变化的运行时设置项数。
+- `tls_restart_required` 为 `true` 表示 HTTPS 变更需要重启后生效。
+- `warnings` 是字符串数组，始终存在，没有警告时为空数组。
+- `reload_errors` 仅在写入后有部分重新加载失败时出现，取值为 `egress`、`resolvers`、`epg_sources`。
 
 ### 出站网络
 
@@ -607,6 +677,8 @@ DASH 频道的探测会依次执行第一阶段动态源解析、清单检查与
 代理线路必须提供 `id` 和 `url`。地址协议仅支持 `http`、`https`、`socks5` 和 `socks5h`，且 `id` 不能使用保留值 `direct`。路由规则的 `kind` 可设为 `host_suffix`、`host_exact`、`channel_id`、`host_regex` 或 `url_regex`；保存正则规则前，Kiln 会先检查表达式是否有效。规则不能引用不存在或已停用的线路。`playlist_policy` 可设为 `rewrite`、`passthrough` 或 `auto`。删除线路时，引用它的规则也会一并删除；如果它是默认线路，默认出口会恢复为 `direct`。
 
 单条增删改在服务端读取当前配置、套用改动、整体校验后写回，因此同样受 `If-Match` 保护。
+
+整体替换与单条增删改（包括删除或停用代理线路）还会检查解析器与节目单源对代理线路的引用，规则与 [动态解析器](#动态解析器) 一节相同：改动会引入新的引用问题时返回 400 `invalid_request`，已存在的问题不阻止改动。
 
 连通性测试的请求体：
 

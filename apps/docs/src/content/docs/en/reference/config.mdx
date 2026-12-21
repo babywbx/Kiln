@@ -140,7 +140,7 @@ Outbound requests also pass a fixed guard: link-local, unspecified, multicast, a
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `engine` | string | `"auto"` | Default packaging engine; one of `auto`, `native`, `ffmpeg`. Anything else fails validation. `auto` prefers native and falls back to ffmpeg for unsupported sources, `native` never falls back, `ffmpeg` always remuxes. When left empty, the value comes from `KILN_DEFAULT_PACKAGER_ENGINE`. |
-| `keys_file` | string | `""` | Path to the global `kid:key` catalog. Relative paths resolve against the config file's directory, and edits on disk hot-reload automatically by file modification time. |
+| `keys_file` | string | `""` | Path to the global `kid:key` catalog. Relative paths resolve against the config file's directory. At runtime, a lookup for a missing KID checks the modification time at most once per second and re-reads the file when it changed. |
 | `key_resolver` | string | `""` | Default global key resolver ID, referencing an enabled `[[resolvers]]` entry with `key_url` set. |
 | `allow_clear_dash` | bool | `false` | Allows enabled unencrypted DASH channels without configuring `keys_file` or a dynamic key resolver. |
 | `playlist_size` | int | `8` | Segments retained in the output playlist. Non-positive values fall back to the default. |
@@ -151,7 +151,7 @@ Outbound requests also pass a fixed guard: link-local, unspecified, multicast, a
 | `max_segment_bytes` | int64 | `33554432` | Byte ceiling for a single segment; anything larger is treated as a fault. Non-positive values fall back to the default. Resource adaptation may lower it. |
 | `grace_sec` | int | `30` | Grace period, in seconds, during which a segment remains fetchable after leaving the playlist. Non-positive values fall back to the default. |
 | `primary_track_hold_sec` | int | `12` | How far, in media seconds, audio may run ahead of video. Non-positive values fall back to the default. It bounds playlist window advancement, not A/V sync. |
-| `stall_timeout_sec` | int | `180` | Fails a publication whose manifest keeps updating while nothing reaches the playlist. `-1` disables it; `0` falls back to the default. An unreachable upstream is a different case and keeps retrying. |
+| `stall_timeout_sec` | int | `180` | Fails a publication whose manifest keeps updating while the primary video track publishes no new segment. For DASH channels bound to a resolver with a `source_url`, manifest refreshes that keep failing for longer than this window also end the session with failure stage `manifest_refresh`, so the normal restart logic resolves the source again; other channels keep retrying the refresh. `-1` disables both checks; `0` falls back to the default. |
 | `fetch_stall_sec` | int | `30` | Progress timeout for upstream fetches, in seconds: a fetch fails once no new byte has arrived for this long. Non-positive values fall back to the default. It measures progress rather than total request time, so a multi-megabyte 4K segment is never cut off while the transfer keeps moving. Resource adaptation leaves it alone. |
 | `inflight_bytes` | int64 | `100663296` | Segment memory budget shared across all channels, in bytes. Non-positive values fall back to the default. Resource adaptation may lower it. |
 | `rendition_idle_sec` | int | `30` | Idle threshold for on-demand rendition pulling, in seconds. The primary video rendition is always pulled; any other rendition pauses its upstream pull after going unrequested for this long, and rewarms to the live edge with a discontinuity as soon as a player asks for it again. `0` falls back to the default; a negative value disables on-demand pulling and restores eager pulling. Capped at 86400. |
@@ -174,7 +174,7 @@ This value is what decides peak memory. A single 4K segment is tens of megabytes
 - A repeated `kid` is ignored when the key matches and rejected when it does not.
 - The file must yield at least one pair.
 
-Both `kid` and `key` are normalized by removing dashes and lowercasing. Keys never appear in the admin API. At runtime, whenever the `keys_file` modification timestamp changes on disk, Kiln atomically reloads the updated static key catalog without a restart, keeping the previous valid snapshot if a reload encounters a malformed edit. Any enabled DASH channel requires at least one of `keys_file`, a key-capable channel or global `key_resolver`, or `allow_clear_dash = true`, otherwise validation fails. See [Media engine](/en/guide/media-engine/) for engine selection and media handling.
+Both `kid` and `key` are normalized by removing dashes and lowercasing. Keys never appear in the admin API. At runtime, when a key lookup hits a KID that is not in the key table, Kiln checks the modification time of `keys_file` at most once per second and atomically swaps in the re-read static key catalog when it changed, without a restart; if the new file fails to parse, the last valid contents stay in use. Any enabled DASH channel requires at least one of `keys_file`, a key-capable channel or global `key_resolver`, or `allow_clear_dash = true`, otherwise validation fails. See [Media engine](/en/guide/media-engine/) for engine selection and media handling.
 
 ## `[ffmpeg]`
 
@@ -283,12 +283,12 @@ Named two-stage dynamic resolver profiles referenced by `channel.resolver` or `p
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `id` | string | Required | Resolver identifier starting with a letter or digit and containing only letters, digits, dots, underscores, or hyphens. |
+| `id` | string | Required | Resolver identifier. Empty, `.`, `..`, path separators, control characters, and duplicates all fail validation. `default` and `test` are reserved (case-insensitive). |
 | `name` | string | `""` | Display name. |
 | `source_url` | string | Conditional | Stage 1 source resolver endpoint (`http` or `https` absolute URL). At least one of `source_url` or `key_url` is required. |
 | `key_url` | string | Conditional | Stage 2 key resolver endpoint (`http` or `https` absolute URL). At least one of `source_url` or `key_url` is required. |
-| `proxy` | string | `"auto"` | Outbound route: `auto`, `direct`, or a defined `[[proxies]].id`. |
-| `headers` | table | `{}` | Authentication headers sent to the resolver endpoint (stripped automatically across cross-origin redirects). |
+| `proxy` | string | `"direct"` | Outbound route: `direct`, `auto`, or a defined `[[proxies]].id`. |
+| `headers` | table | `{}` | Authentication headers sent to the resolver endpoint. A redirect to another origin fails the request, so these headers are never forwarded there. |
 | `timeout_ms` | int | `5000` | Per-request timeout in milliseconds (`100` to `60000`). |
 | `disabled` | bool | `false` | Marks the resolver inactive. Enabled channels and `packager.key_resolver` cannot reference a disabled resolver. |
 

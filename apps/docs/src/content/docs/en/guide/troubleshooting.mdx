@@ -26,7 +26,7 @@ Find the section that matches what you see, then follow **Symptom**, **Diagnosis
 | `duplicate channel id "x"` | Two channels share an ID |
 | `channel "x" references unknown upstream "y"` | The channel points at an upstream that is not defined |
 | `channel "x" ingress must be hls or dash` | `ingress` accepts only those two values |
-| `channel "x" dash ingress requires global packager.keys_file` | An enabled DASH channel with no global key file |
+| `channel "x" dash ingress requires packager.keys_file, a key resolver, or packager.allow_clear_dash` | An enabled DASH channel with no key source |
 | `egress.default unknown proxy "x"` | The default egress route names an undefined `[[proxies]]` entry |
 | `egress.playlist_policy must be rewrite\|passthrough\|auto` | Invalid playlist policy |
 | `debug.pprof.listen must use a loopback IP` | The pprof listener is not on loopback |
@@ -48,7 +48,7 @@ Find the section that matches what you see, then follow **Symptom**, **Diagnosis
 - `line 3: KID has a conflicting key`: the same KID appears twice with different keys.
 - `no keys found`: the file contains only blank lines and comments.
 
-**Fix**: correct the file and restart. Keys are read once at startup, so edits do not take effect live. Relative paths resolve against the directory containing `kiln.toml`, not the working directory.
+**Fix**: correct the file and restart. These errors only stop the process at startup. While the process runs, editing the key file does not need a restart: Kiln re-reads it when it meets a missing KID, and keeps the last valid contents if the new file is malformed. Relative paths resolve against the directory containing `kiln.toml`, not the working directory.
 
 ### Port already in use
 
@@ -134,7 +134,7 @@ First confirm which credential you are using. Four credential types cover four s
 
 **Symptom**: playback returns `502` with `upstream request failed` or `upstream status 403 Forbidden: ...`. The logs show `session restarting` with `attempt`, `delay`, and `err`; after 8 attempts it becomes `session restart budget exceeded` and the session goes to `failed`.
 
-**How to tell**: restart backoff starts at 2 seconds and caps at 30, and the counter resets after 90 seconds of stability. Repeated restarts mean the upstream really is not serving content, not that you hit a blip.
+**How to tell**: restart backoff starts at 2 seconds and caps at 30, and the counter resets after 90 seconds of stability. Repeated restarts mean the upstream really is not serving content, not that you hit a blip. When the channel is bound to a dynamic resolver with a `source_url`, an upstream `401` / `403` first triggers a re-resolution; after a re-resolution fails, the next attempt waits at least 5 seconds.
 
 **Fix**: verify reachability from the server itself, including the channel's configured `headers` and `user_agent`. If the upstream needs a proxy, see [Proxies do not apply](#proxies-do-not-apply) below.
 
@@ -154,7 +154,7 @@ If the log shows an HTTPS source redirecting to `http://...:80` on a public host
 
 **How to tell**: `engine = "native"` forbids fallback. When the native engine decides it cannot handle a source it fails outright instead of reaching for ffmpeg. The reason surfaces as `fallback_reason`: `multi_period` (multi-period MPD), `addressing_unsupported`, `manifest_codec_unsupported`, `no_video_representation`, `no_audio_representation`, `missing_key_for_kid`, or `manifest_kid_conflicts_with_tenc`.
 
-**Fix**: set that channel's `packager` to `auto` so it can fall back to the compatibility engine, which requires running the `full` variant with ffmpeg. Otherwise switch to a source the native engine handles.
+**Fix**: set that channel's `packager` to `auto` so it can fall back to the compatibility engine, which requires running the `full` variant with ffmpeg. Otherwise switch to a source the native engine handles. When the reason is `missing_key_for_kid`, `auto` does not fall back either; add the key for the selected track to the key file or a dynamic key resolver.
 
 A related message is `native cannot handle this source and ffmpeg would decode it incorrectly`. In that case even `auto` will not fall back, because the compatibility engine's output would be wrong. Those sources have to be replaced.
 
@@ -179,9 +179,9 @@ The dependency is probed once at startup. When it is missing, the log carries `f
 
 ### Missing decryption keys
 
-**Symptom**: `400` with `no global keys configured`, or a startup failure with `channel "x" dash ingress requires global packager.keys_file`.
+**Symptom**: `400` with `no global keys configured`, or a startup failure with `channel "x" dash ingress requires packager.keys_file, a key resolver, or packager.allow_clear_dash`.
 
-**Fix**: configure `[packager].keys_file` with one `kid:key` pair per line. The per-channel `keys` field has been removed; keys are global only.
+**Fix**: configure `[packager].keys_file` with one `kid:key` pair per line, bind the channel to a resolver that has a `key_url`, or set `[packager].key_resolver`. If the source is not encrypted, enable `[packager].allow_clear_dash`. The per-channel `keys` field has been removed.
 
 ## Playback stalls mid-stream
 
@@ -191,18 +191,19 @@ First distinguish the three timeouts by the stage that failed:
 | --- | ---: | --- |
 | Waiting for response headers | Fixed and not configurable | The request connected but the origin never returned headers |
 | `packager.fetch_stall_sec` | 30 seconds | No new body byte arrived for the whole window, covering manifests, segments, and error bodies; any progress resets it, so it is not a total download limit |
-| `packager.stall_timeout_sec` | 180 seconds | The manifest keeps refreshing but no track publishes a segment; `-1` disables it |
+| `packager.stall_timeout_sec` | 180 seconds | The manifest keeps refreshing but the primary video track publishes no segment; for channels bound to a source resolver, manifest refreshes that keep failing for longer than this window also count. `-1` disables it |
 
 A large, slow segment may take longer than 30 seconds as long as bytes keep arriving. A truly frozen transfer hits `fetch_stall_sec`; a progressing manifest with no new media hits the publication-stall detector below.
 
 **Symptom**: the channel starts fine, then freezes after a few minutes. The logs show a session restart with `err` set to `no segment published for 3m0s while the manifest kept updating`.
 
-**How to tell**: this is the `packager.stall_timeout_sec` detector, 180 seconds by default. Its trigger is specific: the upstream manifest is still refreshing normally, **and** no track has produced a segment within the timeout window. Both conditions must hold.
-
-- A manifest that cannot be fetched at all (unreachable upstream) is not a stall. That path produces the upstream errors above.
-- As long as any single track is still advancing, it is not a stall.
+**How to tell**: this is the `packager.stall_timeout_sec` detector, 180 seconds by default. Its trigger is specific: the upstream manifest is still refreshing normally, **and** the primary video track has not published a segment within the timeout window. Both conditions must hold. Without a video track, it is not a stall as long as any active audio track is still advancing.
 
 Once it fires, the session is treated as fatally failed and restarts, which re-resolves the manifest and re-selects tracks.
+
+A manifest that cannot be fetched takes a different path: the native engine keeps retrying the refresh. Only for channels bound to a resolver with a `source_url` does a refresh that keeps failing for longer than `stall_timeout_sec` end the DASH session, with failure stage `manifest_refresh` and an `err` such as `manifest refresh kept failing for 3m0s: ...`; the normal restart logic then resolves the source again. Other channels do not count this as a stall and keep retrying through the upstream error path above. Setting `-1` disables both checks.
+
+When the key changes during a live stream and the key for the new KID cannot be fetched during a re-anchor, the next manifest refresh retries instead of ending the session; if no new media is published for long enough, the stall detector ends it as well. See [Media engine](/en/guide/media-engine/#key-changes) for the key changes Kiln supports.
 
 **Fix**: an isolated occurrence usually means the upstream encoder hiccuped and the restart already recovered it, so no tuning is needed. Frequent hits mean the upstream keeps updating its manifest without publishing media, which has to be chased upstream. Raising `stall_timeout_sec` only delays recovery; it does not fix the cause.
 
