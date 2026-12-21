@@ -128,11 +128,13 @@ autostart = false
 
 `lite` 变体不创建数据库，频道完全来自配置文件且只读，管理接口不可用。
 
-## 启用与停用
+## 启用、停用与批量运行方式
 
 - 单条频道通过 `disabled` 字段启停，控制台的开关和管理接口都是改这个字段。
-- 批量操作对应 `POST /v1/admin/channels/enable-all` 与 `POST /v1/admin/channels/disable-all`，需要 `write` 权限。
+- 批量启停对应 `POST /v1/admin/channels/enable-all` 与 `POST /v1/admin/channels/disable-all`，需要 `write` 权限。
+- 批量切换运行方式对应控制台频道页的「批量运行方式」按钮与 `POST /v1/admin/channels/run-mode`，支持对全部频道、指定分组（`group`）或自选频道（`channel_ids`）统一设为 `ondemand`、`persistent` 或 `prewarm`。运行中的会话会无损更新驻留策略；切换为 `persistent` 的可用频道会在后台自动受控拉起。
 - 停用不会删除频道定义，也不会改变它在列表中的位置，但会立即停止当前播放会话，并让频道从对外列表中消失。
+- 如需迁移整套环境或在批量调整前留存快照，可在控制台「系统设置」的「配置备份与恢复」卡片（对应 `GET /v1/admin/backup` 与 `POST /v1/admin/backup/restore`）一键导出包含频道、动态解析器、出站线路、节目单源与运行设置的单文件 JSON 备份，并支持先预检再按合并或完整替换模式原子恢复。
 
 ## M3U 导入导出
 

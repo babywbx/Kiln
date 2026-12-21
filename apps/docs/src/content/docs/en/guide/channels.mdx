@@ -128,11 +128,13 @@ The two are not the same store, so keep these boundaries in mind:
 
 The `lite` variant creates no database. Its channels come entirely from the configuration file, read-only, with the admin API unavailable.
 
-## Enabling and disabling
+## Enabling, disabling, and bulk run modes
 
 - Individual channels toggle through the `disabled` field; both the console switch and the admin API write to it.
-- Bulk operations map to `POST /v1/admin/channels/enable-all` and `POST /v1/admin/channels/disable-all`, and require the `write` scope.
+- Bulk enablement maps to `POST /v1/admin/channels/enable-all` and `POST /v1/admin/channels/disable-all`, and requires the `write` scope.
+- Bulk run-mode switching is available from **Bulk Run Mode** on the Channels page and through `POST /v1/admin/channels/run-mode`, letting you set all channels, one `group`, or a custom list of `channel_ids` to `ondemand`, `persistent`, or `prewarm`. Live sessions adopt the new residency policy in place without interruption, and enabled idle channels switched to `persistent` start automatically in the background.
 - Disabling a channel does not delete its definition or change its position in the list. It does stop the current playback session immediately and removes the channel from public listings.
+- To migrate an entire deployment or snapshot state before large edits, use **Configuration Backup & Restore** under System Settings (`GET /v1/admin/backup` and `POST /v1/admin/backup/restore`) to export channels, dynamic resolvers, network egress, EPG guide sources, and runtime settings in one JSON file and restore them atomically with dry-run validation in either merge or full-replace mode.
 
 ## M3U import and export
 

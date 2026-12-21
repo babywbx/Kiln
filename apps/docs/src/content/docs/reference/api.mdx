@@ -388,6 +388,7 @@ API Token 只能访问**已登记**的路由。登记表共 49 条，就是本�
 | `DELETE` | `/v1/admin/channels/{id}` | `delete` | 删除频道 |
 | `POST` | `/v1/admin/channels/enable-all` | `write` | 批量启用 |
 | `POST` | `/v1/admin/channels/disable-all` | `write` | 批量停用 |
+| `POST` | `/v1/admin/channels/run-mode` | `write` | 批量切换运行方式 |
 | `PUT` | `/v1/admin/channels/reorder` | `write` | 调整排序 |
 
 `GET /v1/admin/channels` 返回 `{"channels": [...]}`，字段与 `GET /v1/channels` 相同。
@@ -421,6 +422,8 @@ API Token 只能访问**已登记**的路由。登记表共 49 条，就是本�
 `egress.new_proxy` 可以在同一次请求中快速新建代理线路，但不能与既有 `profile_id` 同时使用。返回 `{"ok": true, "id": "demo-hls", "egress_profile_id": "..."}`。修订号不匹配返回 409，校验失败返回 400。
 
 `enable-all` 与 `disable-all` 返回 `{"ok": true, "changed": 12, "channel_ids": [...]}`。
+
+`run-mode` 的请求体为 `{"mode": "ondemand", "group": "News", "channel_ids": ["demo-hls"]}`，多余字段会被拒绝。`mode` 必填，取值为 `ondemand`（兼容 `on-demand`）、`persistent` 或 `prewarm`；省略 `group` 与 `channel_ids` 时作用于全部频道，也可按单个分组或指定 ID 列表过滤（显式传入空 `channel_ids` 或过滤结果为空时返回 400）。返回 `{"ok": true, "mode": "persistent", "matched": 5, "changed": 3, "channel_ids": [...]}`。正在运行的会话会原地更新策略而不中断播放；在已启动的实例上，切换为 `persistent` 的可用空闲频道会在后台受控并发自动拉起。
 
 `reorder` 的请求体是 `{"ids": [...], "revisions": {"demo-hls": 3}}`，两者都必填。
 
@@ -545,16 +548,22 @@ DASH 频道的探测会依次执行第一阶段动态源解析、清单检查与
 
 写入的请求体为 `{"public_base_url": "https://kiln.example.com", "access_log_retention_days": "30", "tls_enabled": true}`。前两个字段为字符串，保留天数取值范围为 1 至 3650，TLS 变更在重启后生效。`tls_enabled` 可省略，省略时保留当前值。必须携带 `If-Match`，缺失返回 409。
 
-### 导入与导出
+### 导入、导出与全量备份
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
 | `POST` | `/v1/admin/import/m3u` | `write` | 预览或应用 M3U 导入 |
 | `POST` | `/v1/admin/exports/m3u` | `write` | 导出播放列表文件 |
+| `GET` | `/v1/admin/backup` | `read` | 导出单文件全量配置备份（JSON） |
+| `POST` | `/v1/admin/backup/restore` | `write` | 预检或原子恢复全量配置备份 |
 
 导入的请求体为 `{"content": "#EXTM3U...", "apply": false, "revisions": {}}`。`apply` 为 `false` 时只做解析预览，为 `true` 时写入，此时需要在 `revisions` 中带上预览阶段拿到的频道修订号。返回 `{"preview": true, "count": 30, "created": 12, "updated": 3, "skipped": 15, "entries": [...]}`。任一频道在预览之后被改动过则返回 409。
 
 导出接受可选 JSON 请求体 `{"channel_ids": ["demo-hls"], "group": "News"}`。请求体为空对象时导出全部已启用频道并签发不限频道范围的播放密钥；提供 `channel_ids` 或 `group` 时仅导出匹配的已启用频道（无匹配频道时返回 400），且自动签发的播放密钥范围与导出条目严格一一对应，未导出的频道访问该密钥将收到 403。响应状态码为 201，`Content-Type` 为 `application/vnd.apple.mpegurl`，`Content-Disposition` 为 `attachment; filename="kiln-playlist.m3u"`，绝不泄露会话令牌或管理员 Token。
+
+`GET /v1/admin/backup` 将频道目录、动态解析器、出站代理与路由规则、EPG 节目单源及运行时设置打包为 `kiln: "configuration-backup"`（`version: 1`）的单文件 JSON 下载。导出内容不包含管理员口令哈希、管理员 API 令牌、播放密钥与访问日志；代理 URL 中的用户名口令及频道、解析器中的敏感请求头会自动脱敏，并在顶层 `redacted_secrets` 记录脱敏项数量。
+
+`POST /v1/admin/backup/restore` 接受 `{"bundle": {...}, "mode": "merge", "apply": false}`。`mode` 支持 `merge`（缺省，新增或更新备份中的条目并保留其余现有配置）与 `replace`（将全部配置替换为备份状态并移除多余条目；若通过管理员 API 令牌调用 `replace`，该令牌还必须同时具备 `delete` 权限，否则返回 403）。服务端会先对频道、解析器、默认密钥解析器、EPG 源与代理线路之间的跨表引用做完整图校验：`apply` 为 `false` 时只返回各模块新增、更新、移除统计及凭据保留情况（`preserved_secrets` 与 `missing_secrets`）；`apply` 为 `true` 时在单个 SQLite 事务内原子写入，自动保留同实例内协议与主机未变的代理凭据及同名频道、解析器的既有敏感请求头，并即时热重载出站路由、动态解析器、EPG 源与频道会话。
 
 ### 出站网络
 

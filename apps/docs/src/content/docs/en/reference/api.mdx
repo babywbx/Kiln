@@ -388,6 +388,7 @@ Everything below lives under `/v1/admin` and requires the admin role. Both sessi
 | `DELETE` | `/v1/admin/channels/{id}` | `delete` | Delete a channel |
 | `POST` | `/v1/admin/channels/enable-all` | `write` | Enable in bulk |
 | `POST` | `/v1/admin/channels/disable-all` | `write` | Disable in bulk |
+| `POST` | `/v1/admin/channels/run-mode` | `write` | Switch run mode in bulk |
 | `PUT` | `/v1/admin/channels/reorder` | `write` | Reorder the list |
 
 `GET /v1/admin/channels` returns `{"channels": [...]}` with the same fields as `GET /v1/channels`.
@@ -421,6 +422,8 @@ Sensitive request headers are blanked in the response: `authorization`, `proxy-a
 `egress.new_proxy` creates a proxy profile inline in the same request, but cannot be combined with an existing `profile_id`. The response is `{"ok": true, "id": "demo-hls", "egress_profile_id": "..."}`. A revision mismatch returns 409; validation failures return 400.
 
 `enable-all` and `disable-all` return `{"ok": true, "changed": 12, "channel_ids": [...]}`.
+
+`run-mode` takes `{"mode": "ondemand", "group": "News", "channel_ids": ["demo-hls"]}` and rejects unknown fields. `mode` is required and accepts `ondemand` (or `on-demand`), `persistent`, or `prewarm`. Omitting both `group` and `channel_ids` targets every channel; supplying `group` or `channel_ids` restricts the update to matching channels (an empty `channel_ids` array or a filter matching zero channels returns 400). Returns `{"ok": true, "mode": "persistent", "matched": 5, "changed": 3, "channel_ids": [...]}`. Active sessions update their run policy in place without interrupting playback, and on a running server any enabled idle channel switched to `persistent` is started automatically in the background with bounded concurrency.
 
 `reorder` takes `{"ids": [...], "revisions": {"demo-hls": 3}}`, and both fields are required.
 
@@ -545,16 +548,22 @@ The read returns the config-file values `listen`, `cors_origins`, `public_hosts`
 
 The write body is `{"public_base_url": "https://kiln.example.com", "access_log_retention_days": "30", "tls_enabled": true}`. The first two fields are strings, retention must be between 1 and 3650, and changing TLS takes effect after a restart. `tls_enabled` is optional and retains its current value when omitted. `If-Match` is required; without it the request returns 409.
 
-### Import and export
+### Import, export, and full backup
 
 | Method | Path | Permission | Purpose |
 | --- | --- | --- | --- |
 | `POST` | `/v1/admin/import/m3u` | `write` | Preview or apply an M3U import |
 | `POST` | `/v1/admin/exports/m3u` | `write` | Export a playlist file |
+| `GET` | `/v1/admin/backup` | `read` | Export a single-file full configuration backup (JSON) |
+| `POST` | `/v1/admin/backup/restore` | `write` | Preview or atomically restore a full configuration backup |
 
 The import body is `{"content": "#EXTM3U...", "apply": false, "revisions": {}}`. With `apply` false the request only parses and previews; with `apply` true it writes, and `revisions` must carry the channel revisions observed during the preview. The response is `{"preview": true, "count": 30, "created": 12, "updated": 3, "skipped": 15, "entries": [...]}`. If any channel changed since the preview, the request returns 409.
 
 The export accepts an optional JSON body `{"channel_ids": ["demo-hls"], "group": "News"}`. With an empty body it exports every enabled channel and mints an unscoped playback key; when `channel_ids` or `group` is supplied it exports only the matching enabled channels (returning 400 when nothing matches) and scopes the minted playback key 1:1 to those exact channel IDs so unexported channels return 403. The response status is 201 with `Content-Type: application/vnd.apple.mpegurl` and `Content-Disposition: attachment; filename="kiln-playlist.m3u"`, and neither the session token nor an admin token ever leaks into the file.
+
+`GET /v1/admin/backup` packages channels, dynamic resolvers, egress proxies and routing rules, EPG guide sources, and runtime settings into a single `kiln: "configuration-backup"` (`version: 1`) JSON download. Administrator password hashes, admin API tokens, playback keys, and audit logs are excluded. Proxy userinfo credentials and sensitive channel or resolver headers are redacted automatically on export and counted in `redacted_secrets`.
+
+`POST /v1/admin/backup/restore` takes `{"bundle": {...}, "mode": "merge", "apply": false}`. `mode` accepts `merge` (default; creates or updates items from the bundle while keeping existing items absent from it) or `replace` (replaces all configuration domains with the bundle and deletes absent items; calling `replace` with an admin API token additionally requires the `delete` scope or returns 403). Kiln validates the complete resulting cross-reference graph across channels, resolvers, `default_key_resolver`, EPG sources, and proxy profiles before touching SQLite. With `apply` false it returns per-section `created`, `updated`, `deleted`, and `total` counts plus `preserved_secrets` and `missing_secrets`; with `apply` true it commits everything in one atomic SQLite transaction, preserves existing proxy credentials and sensitive headers on matching IDs, and hot-reloads egress routing, dynamic resolvers, EPG sources, and channel sessions immediately.
 
 ### Network egress
 
