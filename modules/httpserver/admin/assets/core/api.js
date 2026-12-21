@@ -410,6 +410,7 @@ export const endpoints = {
     api("/v1/admin/channels/reorder", { method: "PUT", body: JSON.stringify({ ids, revisions }) }),
   enableAllChannels: () => api("/v1/admin/channels/enable-all", { method: "POST", body: "{}" }),
   disableAllChannels: () => api("/v1/admin/channels/disable-all", { method: "POST", body: "{}" }),
+  setChannelsRunMode: (body) => api("/v1/admin/channels/run-mode", { method: "POST", body: JSON.stringify(body) }),
   probeChannel: (id) => api(`/v1/admin/channels/${encodeURIComponent(id)}/probe`, { method: "POST", body: "{}" }),
   probeSource: (body, signal) => api("/v1/admin/source-probes", { method: "POST", body: JSON.stringify(body), signal }),
   warmupChannel: (id) => api(`/v1/admin/channels/${encodeURIComponent(id)}/warmup`, { method: "POST", body: "{}" }),
@@ -502,4 +503,6 @@ export const endpoints = {
   settings: (signal) => api("/v1/admin/settings", { signal }),
   saveSettings: (body, revision) =>
     api("/v1/admin/settings", { method: "PUT", headers: { "If-Match": String(revision || 0) }, body: JSON.stringify(body) }),
+  exportBackup: () => api("/v1/admin/backup", { rawText: true }),
+  restoreBackup: (body) => api("/v1/admin/backup/restore", { method: "POST", body: JSON.stringify(body) }),
 };

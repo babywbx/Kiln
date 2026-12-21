@@ -1,10 +1,11 @@
-import { frag, h } from "/admin/assets/core/dom.js";
+import { frag, h, icon } from "/admin/assets/core/dom.js";
 import { endpoints, remembersSession, saveSession } from "/admin/assets/core/api.js";
 import { LOCALE_OPTIONS, i18n, localeLabel } from "/admin/assets/core/i18n.js";
-import { store } from "/admin/assets/core/store.js";
+import { invalidateCatalog, store } from "/admin/assets/core/store.js";
 import { expectedPublicBaseScheme } from "/admin/assets/core/tls-settings.js";
+import { apiErrorMessage, vt } from "/admin/assets/core/view-i18n.js";
 import { badge, button, card, field, input, notice, pageHead, select, setBusy } from "/admin/assets/ui/kit.js";
-import { closeModal, openModal, toast } from "/admin/assets/ui/overlay.js";
+import { closeModal, openModal, toast, toastError } from "/admin/assets/ui/overlay.js";
 import { adminAPITokensCard } from "/admin/assets/views/api-tokens.js";
 import { resolversCard } from "/admin/assets/views/resolvers.js";
 
@@ -200,6 +201,7 @@ export async function renderSettings(ctx) {
       account,
       adminAPITokensCard(ctx, apiTokens, apiTokenLogs, data.public_base_url),
       resolversCard(ctx, resolversData, egressData),
+      backupCard(ctx),
       h(
         "div",
         { class: "split" },
@@ -472,4 +474,195 @@ function runtimeRow(label, value, node = null) {
     h("span", {}, h("strong", { text: label })),
     node || h("span", { class: "mono muted truncate", text: value }),
   );
+}
+
+function backupCard(ctx) {
+  const exportBtn = button(vt("backup.export"), {
+    size: "small",
+    iconName: "download",
+    onClick: async () => {
+      setBusy(exportBtn, true);
+      try {
+        const content = await endpoints.exportBackup();
+        const stamp = new Date().toISOString().slice(0, 10);
+        const url = URL.createObjectURL(new Blob([content], { type: "application/json" }));
+        const anchor = h("a", { href: url, download: `kiln-backup-${stamp}.json` });
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+        toast(vt("backup.exported"));
+      } catch (error) {
+        toastError(error, vt("backup.exportFailed"));
+      } finally {
+        setBusy(exportBtn, false);
+      }
+    },
+  });
+
+  const restoreBtn = button(vt("backup.restore"), {
+    size: "small",
+    iconName: "file-up",
+    onClick: () => openRestoreBackupModal(ctx),
+  });
+
+  return card({
+    title: vt("backup.title"),
+    description: vt("backup.description"),
+    action: h("div", { class: "row-actions" }, restoreBtn, exportBtn),
+    body: h(
+      "div",
+      { class: "stack" },
+      stackedRow(vt("backup.scopeRow"), vt("backup.scopeValue")),
+      notice(vt("backup.securityNotice"), "info", "shield-check"),
+    ),
+  });
+}
+
+function openRestoreBackupModal(ctx) {
+  let parsedBundle = null;
+  let previewToken = 0;
+
+  const modeSelect = select("restore_mode", [
+    ["merge", vt("backup.modeMerge")],
+    ["replace", vt("backup.modeReplace")],
+  ], "merge");
+  const replaceWarning = notice(vt("backup.replaceWarning"), "warning", "triangle-alert");
+  replaceWarning.hidden = true;
+
+  const filename = h("strong", { text: vt("backup.drop") });
+  const picker = h("input", { type: "file", accept: ".json,application/json", class: "sr-only" });
+  const previewBox = h("div", { class: "stack" });
+
+  const applyBtn = button(vt("backup.apply"), {
+    kind: "primary",
+    iconName: "check",
+    disabled: true,
+    onClick: async () => {
+      if (!parsedBundle) return;
+      setBusy(applyBtn, true);
+      try {
+        const res = await endpoints.restoreBackup({
+          bundle: parsedBundle,
+          mode: modeSelect.value,
+          apply: true,
+        });
+        invalidateCatalog();
+        closeModal();
+        toast(vt("backup.restored"), res.tls_restart_required ? i18n.t("settings.httpsRestartHint") : vt("backup.restoredHint"));
+        await ctx.reload();
+      } catch (error) {
+        toastError(error, vt("backup.restoreFailed"));
+        setBusy(applyBtn, false);
+      }
+    },
+  });
+
+  const runPreview = async () => {
+    const token = (previewToken += 1);
+    applyBtn.disabled = true;
+    if (!parsedBundle) {
+      previewBox.replaceChildren();
+      return;
+    }
+    previewBox.replaceChildren(notice(vt("backup.previewing"), "info", "info"));
+    try {
+      const res = await endpoints.restoreBackup({
+        bundle: parsedBundle,
+        mode: modeSelect.value,
+        apply: false,
+      });
+      if (token !== previewToken) return;
+      const sum = res.summary || {};
+      const sectionRow = (labelKey, counts) =>
+        runtimeRow(
+          vt(labelKey),
+          vt("backup.counts", {
+            created: counts?.created || 0,
+            updated: counts?.updated || 0,
+            deleted: counts?.deleted || 0,
+            total: counts?.total || 0,
+          }),
+        );
+      previewBox.replaceChildren(
+        notice(vt("backup.previewReady"), "success", "circle-check"),
+        h(
+          "div",
+          { class: "list" },
+          sectionRow("backup.sectionChannels", sum.channels),
+          sectionRow("backup.sectionResolvers", sum.resolvers),
+          sectionRow("backup.sectionProxies", sum.proxies),
+          sectionRow("backup.sectionRules", sum.rules),
+          sectionRow("backup.sectionEPG", sum.epg_sources),
+          runtimeRow(vt("backup.sectionSettings"), vt("backup.settingsCount", { count: sum.settings_changed || 0 })),
+        ),
+        res.preserved_secrets > 0 ? notice(vt("backup.secretsPreserved", { count: res.preserved_secrets }), "info", "shield-check") : null,
+        res.missing_secrets > 0 ? notice(vt("backup.secretsMissing", { count: res.missing_secrets }), "warning", "triangle-alert") : null,
+        res.tls_restart_required ? notice(i18n.t("settings.httpsRestartHint"), "warning", "info") : null,
+      );
+      applyBtn.disabled = false;
+    } catch (error) {
+      if (token !== previewToken) return;
+      previewBox.replaceChildren(notice(apiErrorMessage(error) || error?.message || vt("backup.restoreFailed"), "danger", "circle-alert"));
+    }
+  };
+
+  const selectFile = async (file) => {
+    if (!file) return;
+    filename.textContent = file.name;
+    parsedBundle = null;
+    applyBtn.disabled = true;
+    try {
+      const data = JSON.parse(await file.text());
+      if (data?.kiln === "configuration-backup" && typeof data?.version === "number") {
+        parsedBundle = data;
+      }
+    } catch {
+      parsedBundle = null;
+    }
+    if (!parsedBundle) {
+      previewToken += 1;
+      previewBox.replaceChildren(notice(vt("backup.invalidFile"), "danger", "circle-alert"));
+      return;
+    }
+    await runPreview();
+  };
+
+  picker.addEventListener("change", () => selectFile(picker.files?.[0]));
+  modeSelect.addEventListener("change", () => {
+    replaceWarning.hidden = modeSelect.value !== "replace";
+    if (parsedBundle) runPreview();
+  });
+
+  const dropzone = h(
+    "label",
+    {
+      class: "file-dropzone",
+      onDragOver: (event) => {
+        event.preventDefault();
+        dropzone.classList.add("is-dragging");
+      },
+      onDragLeave: () => dropzone.classList.remove("is-dragging"),
+      onDrop: (event) => {
+        event.preventDefault();
+        dropzone.classList.remove("is-dragging");
+        selectFile(event.dataTransfer?.files?.[0]);
+      },
+    },
+    picker,
+    icon("file-up", 28),
+    h("span", { class: "file-dropzone-copy" }, filename, h("span", { text: vt("backup.dropHint") })),
+  );
+
+  openModal({
+    title: vt("backup.restoreTitle"),
+    description: vt("backup.restoreDescription"),
+    body: h(
+      "div",
+      { class: "stack" },
+      field(vt("backup.mode"), modeSelect),
+      replaceWarning,
+      dropzone,
+      previewBox,
+    ),
+    actions: [button(i18n.t("shared.cancel"), { onClick: closeModal }), applyBtn],
+  });
 }

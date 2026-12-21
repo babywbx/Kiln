@@ -107,6 +107,7 @@ type Manager struct {
 	reloading       map[string]struct{}
 	reloadPending   map[string]struct{}
 	viewers         map[string]map[string]time.Time
+	started         bool
 	closing         bool
 	restart         RestartPolicy
 	reapInterval    time.Duration
@@ -348,10 +349,11 @@ func (m *Manager) SetReapInterval(d time.Duration) {
 
 func (m *Manager) Start(ctx context.Context) {
 	m.mu.Lock()
-	if m.closing {
+	if m.closing || m.started {
 		m.mu.Unlock()
 		return
 	}
+	m.started = true
 	m.sweepStaleSessionDirsLocked()
 	m.watchers.Add(2)
 	m.mu.Unlock()
@@ -1551,6 +1553,84 @@ func (m *Manager) StopChannel(channelID string) bool {
 	m.mu.Unlock()
 	<-w.done
 	return true
+}
+
+func (m *Manager) ReconcileChannels(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	m.mu.RLock()
+	liveDaemon := m.started && !m.closing
+	m.mu.RUnlock()
+
+	var toStart []string
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		ch, ok := m.cat.Get(id)
+		if !ok || ch.Disabled {
+			m.StopChannel(id)
+			continue
+		}
+		if m.ReloadChannel(id) {
+			continue
+		}
+		if liveDaemon && ch.Autostart && !ch.OnDemand {
+			m.mu.RLock()
+			_, hasSess := m.sessions[id]
+			_, hasWait := m.inflight[id]
+			m.mu.RUnlock()
+			if !hasSess && !hasWait {
+				toStart = append(toStart, id)
+			}
+		}
+	}
+	if len(toStart) == 0 {
+		return
+	}
+
+	m.mu.Lock()
+	if m.closing || !m.started {
+		m.mu.Unlock()
+		return
+	}
+	m.watchers.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.watchers.Done()
+		const maxParallel = 4
+		sem := make(chan struct{}, maxParallel)
+		var wg sync.WaitGroup
+		for _, id := range toStart {
+			select {
+			case <-m.lifecycleCtx.Done():
+				wg.Wait()
+				return
+			case sem <- struct{}{}:
+			}
+			wg.Add(1)
+			go func(channelID string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if m.lifecycleCtx.Err() != nil {
+					return
+				}
+				if _, err := m.Acquire(channelID); err != nil && !errors.Is(err, context.Canceled) {
+					m.log.Error("persistent session start failed", "channel", channelID, "err", err)
+				}
+			}(id)
+		}
+		wg.Wait()
+	}()
 }
 
 func (m *Manager) publish(s *Session) {

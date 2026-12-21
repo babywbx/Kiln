@@ -64,6 +64,7 @@ const page = `<!doctype html>
       "/v1/admin/channels": () => ({ channels: sessions.map((s, i) => ({ id: s.channel_id, title: s.channel_id, sort_order: i })) }),
       "/v1/admin/upstreams": () => ({ upstreams: [] }),
       "/v1/admin/resolvers": () => ({ resolvers: [], default_key_resolver: "" }),
+      "/v1/admin/backup": () => ({ kiln: "configuration-backup", version: 1, channels: [] }),
       "/v1/admin/egress": () => ({ default: "direct", playlist_policy: "rewrite", proxies: [], rules: [] }),
       "/v1/admin/epg/sources": () => ({ sources: [], statuses: [] }),
       "/v1/admin/epg/matches": () => ({ matches: [] }),

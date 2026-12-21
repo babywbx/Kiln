@@ -489,8 +489,150 @@ export async function renderChannels(ctx) {
     });
   };
 
+  const openRunModeModal = () => {
+    if (!store.channels.length) return;
+    const allGroups = [...new Set(store.channels.map((ch) => (ch.group || "").trim()))].sort((a, b) => a.localeCompare(b));
+    const initialGroup = selectedGroup === "__ungrouped__"
+      ? ""
+      : selectedGroup.startsWith("group:") ? selectedGroup.slice(6) : (allGroups[0] ?? "");
+    const hasFilter = Boolean(query.trim() || selectedGroup);
+    const initialScope = selectedGroup && allGroups.includes(initialGroup) && !query.trim()
+      ? "group"
+      : hasFilter ? "selected" : "all";
+
+    const modeSelect = select("run_mode_target", [
+      ["ondemand", vt("run.ondemand")],
+      ["persistent", vt("run.persistent")],
+      ["prewarm", vt("run.prewarm")],
+    ], "ondemand");
+    const modeHint = h("p", { class: "field-hint", text: vt("runMode.hintOndemand") });
+    const modeHints = {
+      ondemand: "runMode.hintOndemand",
+      persistent: "runMode.hintPersistent",
+      prewarm: "runMode.hintPrewarm",
+    };
+    modeSelect.addEventListener("change", () => {
+      modeHint.textContent = vt(modeHints[modeSelect.value] || "runMode.hintOndemand");
+    });
+
+    const scopeChoices = [
+      ["all", vt("runMode.scopeAll", { count: store.channels.length })],
+      ...(allGroups.length > 1 || (allGroups.length === 1 && allGroups[0] !== "")
+        ? [["group", vt("runMode.scopeGroup")]]
+        : []),
+      ["selected", vt("runMode.scopeSelected")],
+    ];
+    const scopeSelect = select("run_mode_scope", scopeChoices, scopeChoices.some(([v]) => v === initialScope) ? initialScope : "all");
+    const targetGroupSelect = select(
+      "run_mode_group",
+      allGroups.map((g) => [g, g || vt("channels.groupUngrouped")]),
+      allGroups.includes(initialGroup) ? initialGroup : (allGroups[0] ?? ""),
+    );
+    const groupField = field(vt("runMode.groupLabel"), targetGroupSelect);
+
+    const checks = new Map();
+    const selectedSummary = h("small", { class: "muted", text: "" });
+    const updateCount = () => {
+      let n = 0;
+      for (const box of checks.values()) {
+        if (box.checked) n += 1;
+      }
+      selectedSummary.textContent = vt("runMode.selectedCount", { count: n });
+    };
+    const isCurrentlyVisible = (ch) => {
+      const textMatch = matched ? matched.has(ch.id) : matchesQuery(ch, query);
+      return textMatch && matchesGroup(ch);
+    };
+    const channelRows = store.channels.map((ch) => {
+      const box = h("input", { type: "checkbox", checked: isCurrentlyVisible(ch) });
+      box.addEventListener("change", updateCount);
+      checks.set(ch.id, box);
+      return h(
+        "label",
+        { class: "check-row" },
+        box,
+        h(
+          "span",
+          {},
+          h("strong", { text: ch.title || ch.id }),
+          h("small", { class: "mono muted", text: `${ch.id}${ch.group ? ` · ${ch.group}` : ""} · ${runModeLabel(ch)}` }),
+        ),
+      );
+    });
+    updateCount();
+
+    const setAllChecks = (checked) => {
+      for (const box of checks.values()) box.checked = checked;
+      updateCount();
+    };
+    const pickerPanel = h(
+      "div",
+      { class: "stack" },
+      h(
+        "div",
+        { class: "inline-row" },
+        h("strong", { text: vt("runMode.channelsLabel") }),
+        selectedSummary,
+        button(vt("export.selectAll"), { size: "small", onClick: () => setAllChecks(true) }),
+        button(vt("export.clearAll"), { size: "small", onClick: () => setAllChecks(false) }),
+      ),
+      h("div", { class: "check-list" }, ...channelRows),
+    );
+
+    const syncScope = () => {
+      groupField.hidden = scopeSelect.value !== "group";
+      pickerPanel.hidden = scopeSelect.value !== "selected";
+    };
+    scopeSelect.addEventListener("change", syncScope);
+    syncScope();
+
+    const applyBtn = button(vt("runMode.apply"), {
+      kind: "primary",
+      iconName: "check",
+      onClick: async () => {
+        const payload = { mode: modeSelect.value };
+        if (scopeSelect.value === "group") {
+          payload.group = targetGroupSelect.value;
+        } else if (scopeSelect.value === "selected") {
+          const ids = [...checks.entries()].filter(([, box]) => box.checked).map(([id]) => id);
+          if (!ids.length) {
+            toast(vt("runMode.emptySelection"), vt("runMode.emptySelectionHint"), "danger");
+            return;
+          }
+          payload.channel_ids = ids;
+        }
+        setBusy(applyBtn, true);
+        try {
+          const res = await endpoints.setChannelsRunMode(payload);
+          closeModal();
+          invalidateCatalog();
+          toast(vt("runMode.updated"), vt("channels.changed", { count: res.changed || 0 }));
+          await ctx.reload();
+        } catch (error) {
+          toastError(error, vt("runMode.failed"));
+          setBusy(applyBtn, false);
+        }
+      },
+    });
+
+    openModal({
+      title: vt("runMode.title"),
+      description: vt("runMode.description"),
+      body: h(
+        "div",
+        { class: "stack" },
+        h("div", {}, field(vt("runMode.target"), modeSelect), modeHint),
+        field(vt("runMode.scope"), scopeSelect),
+        groupField,
+        pickerPanel,
+      ),
+      actions: [button(vt("common.cancel"), { onClick: closeModal }), applyBtn],
+    });
+  };
+
   return frag(
     pageHead(vt("channels.title"), vt("channels.description"), [
+      button(vt("channels.bulkRunMode"), { iconName: "sliders-horizontal", disabled: !store.channels.length, onClick: openRunModeModal }),
       button(vt("channels.enableAll"), { iconName: "power", disabled: !store.channels.length, onClick: () => setAll(ctx, false) }),
       button(vt("channels.disableAll"), { iconName: "ban", disabled: !store.channels.length, onClick: () => setAll(ctx, true) }),
       button(vt("channels.importM3U"), { iconName: "upload", onClick: () => openImportModal(ctx) }),

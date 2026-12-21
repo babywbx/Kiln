@@ -227,6 +227,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /v1/admin/channels/{id}", s.requireAuth(s.handleAdminDeleteChannel))
 	s.mux.HandleFunc("POST /v1/admin/channels/enable-all", s.requireAuth(s.handleAdminEnableAllChannels))
 	s.mux.HandleFunc("POST /v1/admin/channels/disable-all", s.requireAuth(s.handleAdminDisableAllChannels))
+	s.mux.HandleFunc("POST /v1/admin/channels/run-mode", s.requireAuth(s.handleAdminSetChannelsRunMode))
 	s.mux.HandleFunc("GET /v1/admin/epg/presets", s.requireAuth(s.handleAdminEPGPresets))
 	s.mux.HandleFunc("GET /v1/admin/epg/sources", s.requireAuth(s.handleAdminEPGSources))
 	s.mux.HandleFunc("POST /v1/admin/epg/sources", s.requireAuth(s.handleAdminCreateEPGSource))
@@ -266,6 +267,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /v1/admin/resolvers/{id}", s.requireAuth(s.handleAdminUpdateResolver))
 	s.mux.HandleFunc("DELETE /v1/admin/resolvers/{id}", s.requireAuth(s.handleAdminDeleteResolver))
 	s.mux.HandleFunc("POST /v1/admin/resolvers/test", s.requireAuth(s.handleAdminTestResolver))
+	s.mux.HandleFunc("GET /v1/admin/backup", s.requireAuth(s.handleAdminExportBackup))
+	s.mux.HandleFunc("POST /v1/admin/backup/restore", s.requireAuth(s.handleAdminRestoreBackup))
 	s.mux.HandleFunc("GET /v1/admin/api-tokens", s.requireAuth(s.handleAdminListAPITokens))
 	s.mux.HandleFunc("POST /v1/admin/api-tokens", s.requireAuth(s.handleAdminCreateAPIToken))
 	s.mux.HandleFunc("PUT /v1/admin/api-tokens/{id}", s.requireAuth(s.handleAdminUpdateAPIToken))
@@ -707,6 +710,7 @@ var adminTokenRouteScopes = map[string]admintoken.Scope{
 	"DELETE /v1/admin/channels/{id}":           admintoken.ScopeDelete,
 	"POST /v1/admin/channels/enable-all":       admintoken.ScopeWrite,
 	"POST /v1/admin/channels/disable-all":      admintoken.ScopeWrite,
+	"POST /v1/admin/channels/run-mode":         admintoken.ScopeWrite,
 	"GET /v1/admin/epg/presets":                admintoken.ScopeRead,
 	"GET /v1/admin/epg/sources":                admintoken.ScopeRead,
 	"POST /v1/admin/epg/sources":               admintoken.ScopeWrite,
@@ -746,6 +750,8 @@ var adminTokenRouteScopes = map[string]admintoken.Scope{
 	"PUT /v1/admin/resolvers/{id}":             admintoken.ScopeWrite,
 	"DELETE /v1/admin/resolvers/{id}":          admintoken.ScopeDelete,
 	"POST /v1/admin/resolvers/test":            admintoken.ScopeRefresh,
+	"GET /v1/admin/backup":                     admintoken.ScopeRead,
+	"POST /v1/admin/backup/restore":            admintoken.ScopeWrite,
 }
 
 var sessionOnlyAdminRoutes = map[string]struct{}{

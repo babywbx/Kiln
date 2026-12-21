@@ -317,6 +317,23 @@ func (s *Service) validateChannelResolver(ch config.Channel) (bool, error) {
 	return s.ChannelHasKeySource(ch), nil
 }
 
+func NormalizeChannel(ch config.Channel) config.Channel {
+	return normalizeChannel(ch)
+}
+
+func ParseRunMode(raw string) (string, bool, bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ondemand", "on-demand", "on_demand":
+		return "ondemand", true, false, true
+	case "persistent":
+		return "persistent", false, true, true
+	case "prewarm":
+		return "prewarm", true, true, true
+	default:
+		return "", false, false, false
+	}
+}
+
 func normalizeChannel(ch config.Channel) config.Channel {
 	ch.SourceURL = strings.TrimSpace(ch.SourceURL)
 	ch.Resolver = strings.TrimSpace(ch.Resolver)
@@ -377,6 +394,17 @@ func (s *Service) SetAllDisabled(disabled bool) ([]string, error) {
 		return nil, fmt.Errorf("store not available")
 	}
 	return s.db.SetAllChannelsDisabled(disabled)
+}
+
+func (s *Service) SetRunMode(mode string, filter store.ChannelRunModeFilter) (int, []string, error) {
+	if s.db == nil {
+		return 0, nil, fmt.Errorf("store not available")
+	}
+	_, onDemand, autostart, ok := ParseRunMode(mode)
+	if !ok {
+		return 0, nil, fmt.Errorf("invalid run mode %q", mode)
+	}
+	return s.db.SetChannelsRunMode(onDemand, autostart, filter)
 }
 
 func (s *Service) SourceURL(ch config.Channel) (string, error) {

@@ -389,3 +389,17 @@ test("resolvers card, channel resolver selector, selective M3U export, and start
   assert.match(overview, /session\.packager\?\.first_playable_ms/);
   assert.match(overview, /session\?\.failure_stage \|\| session\?\.failure_category/);
 });
+
+test("bulk run-mode switcher and single-file configuration backup/restore are wired across all three locales", () => {
+  assert.match(channels, /endpoints\.setChannelsRunMode\(payload\)/);
+  assert.match(channels, /openRunModeModal/);
+  assert.match(settings, /backupCard\(ctx\)/);
+  assert.match(settings, /endpoints\.exportBackup\(\)/);
+  assert.match(settings, /endpoints\.restoreBackup\(/);
+  for (const key of [
+    "channels.bulkRunMode", "runMode.title", "runMode.target", "runMode.apply",
+    "backup.title", "backup.export", "backup.restore", "backup.modeMerge", "backup.modeReplace", "backup.apply",
+  ]) {
+    assert.equal([...viewI18n.matchAll(new RegExp(`"${key.replaceAll(".", "\\.")}":`, "g"))].length, 3, `${key} must exist in all three locales`);
+  }
+});
