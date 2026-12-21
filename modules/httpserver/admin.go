@@ -132,10 +132,39 @@ func (s *Server) channelEgressBinding(channelID string) map[string]string {
 	return result
 }
 
+func (s *Server) keepChannelSecrets(ch *config.Channel, existing config.Channel) bool {
+	if ch.Headers == nil {
+		ch.Headers = maskHeaders(existing.Headers)
+	}
+	same := s.sameChannelTarget(*ch, existing)
+	ok := true
+	for key, value := range ch.Headers {
+		if !sensitiveHeader(key) || strings.TrimSpace(value) != "" {
+			continue
+		}
+		if !same && strings.TrimSpace(existing.Headers[key]) != "" {
+			ok = false
+		}
+		if !same || strings.TrimSpace(existing.Headers[key]) == "" {
+			delete(ch.Headers, key)
+			continue
+		}
+		ch.Headers[key] = existing.Headers[key]
+	}
+	return ok
+}
+
 func sensitiveHeader(name string) bool {
 	n := strings.ToLower(strings.TrimSpace(name))
-	return n == "authorization" || n == "proxy-authorization" || n == "cookie" || n == "set-cookie" ||
-		strings.Contains(n, "api-key") || strings.Contains(n, "apikey") || strings.Contains(n, "token") || strings.Contains(n, "secret")
+	if n == "cookie" || n == "set-cookie" {
+		return true
+	}
+	for _, marker := range [...]string{"auth", "token", "secret", "key", "signature", "session", "password", "credential"} {
+		if strings.Contains(n, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func publicURL(raw string, hostOnly bool) string {
@@ -169,13 +198,9 @@ func (s *Server) handleAdminUpsertChannel(w http.ResponseWriter, r *http.Request
 	}
 	if ch.ID != "" {
 		if existing, ok := s.deps.Catalog.GetAny(ch.ID); ok {
-			if ch.Headers == nil {
-				ch.Headers = map[string]string{}
-			}
-			for key, value := range existing.Headers {
-				if sensitiveHeader(key) && strings.TrimSpace(ch.Headers[key]) == "" {
-					ch.Headers[key] = value
-				}
+			if !s.keepChannelSecrets(&ch, existing) {
+				writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "re-enter sensitive headers after changing the channel source host"))
+				return
 			}
 		}
 	}
@@ -662,14 +687,7 @@ func (s *Server) handleAdminProbeSource(w http.ResponseWriter, r *http.Request) 
 	ch := request.Channel
 	if ch.ID != "" {
 		if existing, ok := s.deps.Catalog.GetAny(ch.ID); ok {
-			if ch.Headers == nil {
-				ch.Headers = map[string]string{}
-			}
-			for key, value := range existing.Headers {
-				if sensitiveHeader(key) && strings.TrimSpace(ch.Headers[key]) == "" {
-					ch.Headers[key] = value
-				}
-			}
+			_ = s.keepChannelSecrets(&ch, existing)
 		}
 	}
 	testPull, err := s.pullForChannelEgressProbe(request.Egress)
@@ -926,8 +944,8 @@ func (s *Server) handleAdminImportM3U(w http.ResponseWriter, r *http.Request) {
 }
 
 type exportM3URequest struct {
-	ChannelIDs []string `json:"channel_ids,omitempty"`
-	Group      *string  `json:"group,omitempty"`
+	ChannelIDs *[]string `json:"channel_ids,omitempty"`
+	Group      *string   `json:"group,omitempty"`
 }
 
 func (s *Server) handleAdminExportM3U(w http.ResponseWriter, r *http.Request) {
@@ -952,7 +970,7 @@ func (s *Server) handleAdminExportM3U(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	selective := len(req.ChannelIDs) > 0 || req.Group != nil
+	selective := req.ChannelIDs != nil || req.Group != nil
 	channels := allChannels
 	var scopedIDs []string
 	tokenName := "M3U export"
@@ -960,9 +978,9 @@ func (s *Server) handleAdminExportM3U(w http.ResponseWriter, r *http.Request) {
 
 	if selective {
 		var wantedIDs map[string]struct{}
-		if len(req.ChannelIDs) > 0 {
-			wantedIDs = make(map[string]struct{}, len(req.ChannelIDs))
-			for _, rawID := range req.ChannelIDs {
+		if req.ChannelIDs != nil {
+			wantedIDs = make(map[string]struct{}, len(*req.ChannelIDs))
+			for _, rawID := range *req.ChannelIDs {
 				trimmed := strings.TrimSpace(rawID)
 				if trimmed != "" {
 					wantedIDs[trimmed] = struct{}{}
@@ -1113,7 +1131,13 @@ func (s *Server) reloadEgressFromStore() error {
 	if err != nil {
 		return err
 	}
-	return s.deps.Egress.Reload(cfg)
+	if err := s.deps.Egress.Reload(cfg); err != nil {
+		return err
+	}
+	if s.deps.Sessions != nil {
+		s.deps.Sessions.RefreshResolverTransports()
+	}
+	return nil
 }
 
 type egressDraft struct {
@@ -1237,6 +1261,14 @@ func (s *Server) applyEgressDraft(draft egressDraft, existing []store.ProxyProfi
 	}
 	normalized, _, err := normalizeEgressDraft(draft, existing)
 	if err != nil {
+		return err
+	}
+	if err := s.checkGraphChange(func(g *configGraph) {
+		g.proxies = make(map[string]store.ProxyProfileRow, len(normalized.Proxies))
+		for _, p := range normalized.Proxies {
+			g.proxies[p.ID] = p
+		}
+	}); err != nil {
 		return err
 	}
 	if err := s.deps.Store.ReplaceEgressConfiguration(normalized.Default, normalized.PlaylistPolicy, normalized.DockerProxyHost, normalized.Proxies, normalized.Rules, expected); err != nil {

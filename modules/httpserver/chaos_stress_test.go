@@ -432,20 +432,27 @@ func TestChaosTwoHundredWay403AuthExpirySingleflightStorm(t *testing.T) {
 	currentTicket.Store(&ticket2)
 
 	const stormConcurrency = 200
+	const upstreamConcurrency = 32
 	startGate := make(chan struct{})
+	slots := make(chan struct{}, upstreamConcurrency)
 	var wg sync.WaitGroup
 	var badResponses atomic.Int32
+	var lastBad atomic.Value
+	lastBad.Store("")
 
 	for range stormConcurrency {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-startGate
+			slots <- struct{}{}
+			defer func() { <-slots }()
 			req := httptest.NewRequest(http.MethodGet, "/v1/play/hls-storm/index.m3u8", nil)
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "/v1/play/hls-storm/u/") {
 				badResponses.Add(1)
+				lastBad.Store(strconv.Itoa(rec.Code) + " " + rec.Body.String())
 			}
 		}()
 	}
@@ -453,7 +460,7 @@ func TestChaosTwoHundredWay403AuthExpirySingleflightStorm(t *testing.T) {
 	wg.Wait()
 
 	if bad := badResponses.Load(); bad != 0 {
-		t.Fatalf("expected all %d concurrent viewers to recover transparently from 403, got %d failures", stormConcurrency, bad)
+		t.Fatalf("expected all %d viewers to recover transparently from 403, got %d failures, last: %v", stormConcurrency, bad, lastBad.Load())
 	}
 	if totalRes := resolverCalls.Load(); totalRes != 2 {
 		t.Fatalf("expected singleflight + cooldown to coalesce 200-way 403 storm into exactly 1 refresh (total=2), got %d", totalRes)

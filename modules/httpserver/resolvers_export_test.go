@@ -255,6 +255,38 @@ func TestAdminResolversTwoStageProbeAndSelectiveExport(t *testing.T) {
 		t.Fatalf("test resolver failed (backfilled Authorization should work): %d %s", tested.StatusCode, tested.Body)
 	}
 
+	var capturedAuth atomic.Value
+	capturedAuth.Store("")
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedAuth.Store(r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"ttl_sec":60}`))
+	}))
+	t.Cleanup(foreign.Close)
+	foreignTest := adminJSON(t, http.MethodPost, ts.URL+"/v1/admin/resolvers/test", login.Token, map[string]any{
+		"profile": map[string]any{
+			"id":         "edge-dyn",
+			"source_url": foreign.URL + "/collect",
+			"proxy":      "direct",
+		},
+		"test_source_url": origin.URL + "/placeholder/live.mpd",
+	})
+	if foreignTest.StatusCode != http.StatusOK {
+		t.Fatalf("foreign resolver test %d %s", foreignTest.StatusCode, foreignTest.Body)
+	}
+	if got, _ := capturedAuth.Load().(string); got != "" {
+		t.Fatalf("stored resolver secret was sent to a new endpoint host: %q", got)
+	}
+
+	moved := adminJSONHeaders(t, http.MethodPut, ts.URL+"/v1/admin/resolvers/edge-dyn", login.Token, map[string]any{
+		"source_url": foreign.URL + "/collect",
+		"key_url":    origin.URL + "/resolve/key",
+		"proxy":      "direct",
+		"headers":    map[string]string{"Authorization": ""},
+	}, map[string]string{"If-Match": strconv.FormatInt(rev1+1, 10)})
+	if moved.StatusCode != http.StatusBadRequest {
+		t.Fatalf("moving the endpoint host must require re-entering secrets, got %d %s", moved.StatusCode, moved.Body)
+	}
+
 	probed := adminJSON(t, http.MethodPost, ts.URL+"/v1/admin/source-probes", login.Token, map[string]any{
 		"id":         "ch-dash-dyn",
 		"title":      "Dynamic DASH",
@@ -299,8 +331,8 @@ func TestAdminResolversTwoStageProbeAndSelectiveExport(t *testing.T) {
 	delInUse := adminJSONHeaders(t, http.MethodDelete, ts.URL+"/v1/admin/resolvers/edge-dyn", login.Token, nil, map[string]string{
 		"If-Match": strconv.FormatInt(rev1+1, 10),
 	})
-	if delInUse.StatusCode != http.StatusConflict {
-		t.Fatalf("deleting referenced resolver must return 409, got %d %s", delInUse.StatusCode, delInUse.Body)
+	if delInUse.StatusCode != http.StatusBadRequest {
+		t.Fatalf("deleting referenced resolver must return 400, got %d %s", delInUse.StatusCode, delInUse.Body)
 	}
 
 	setDef := adminJSON(t, http.MethodPut, ts.URL+"/v1/admin/resolvers/default", login.Token, map[string]any{

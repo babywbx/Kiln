@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ type publicResolverRow struct {
 	UpdatedAt int64             `json:"updated_at"`
 }
 
-func maskResolverHeaders(h map[string]string) map[string]string {
+func maskHeaders(h map[string]string) map[string]string {
 	if len(h) == 0 {
 		return nil
 	}
@@ -63,6 +64,44 @@ func backfillSensitiveHeaders(dst, existing map[string]string) map[string]string
 	return dst
 }
 
+func sameResolverEndpoints(next, prev config.ResolverProfile) bool {
+	for _, endpoint := range [...]string{next.SourceURL, next.KeyURL} {
+		if strings.TrimSpace(endpoint) == "" {
+			continue
+		}
+		if !sameEndpointOrigin(endpoint, prev.SourceURL) && !sameEndpointOrigin(endpoint, prev.KeyURL) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameEndpointOrigin(next, prev string) bool {
+	next, prev = strings.TrimSpace(next), strings.TrimSpace(prev)
+	if next == "" {
+		return true
+	}
+	a, errA := url.Parse(next)
+	b, errB := url.Parse(prev)
+	return prev != "" && errA == nil && errB == nil &&
+		strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func resolverSourceChanged(prev, next config.ResolverProfile) bool {
+	prev, next = config.NormalizeResolverProfile(prev), config.NormalizeResolverProfile(next)
+	return prev.SourceURL != next.SourceURL || prev.Proxy != next.Proxy || prev.Disabled != next.Disabled ||
+		!maps.Equal(prev.Headers, next.Headers)
+}
+
+func hasBlankSensitiveHeader(h map[string]string) bool {
+	for k, v := range h {
+		if sensitiveHeader(k) && strings.TrimSpace(v) == "" {
+			return true
+		}
+	}
+	return false
+}
+
 func toPublicResolverRow(row store.ResolverProfileRow) publicResolverRow {
 	p := config.NormalizeResolverProfile(row.Profile)
 	return publicResolverRow{
@@ -71,7 +110,7 @@ func toPublicResolverRow(row store.ResolverProfileRow) publicResolverRow {
 		SourceURL: p.SourceURL,
 		KeyURL:    p.KeyURL,
 		Proxy:     p.Proxy,
-		Headers:   maskResolverHeaders(p.Headers),
+		Headers:   maskHeaders(p.Headers),
 		TimeoutMS: p.TimeoutMS,
 		Disabled:  p.Disabled,
 		Revision:  row.Revision,
@@ -197,6 +236,9 @@ func (s *Server) handleAdminCreateResolver(w http.ResponseWriter, r *http.Reques
 		writeAppErr(w, apperr.New(apperr.CodeConflict, http.StatusConflict, "resolver id already exists"))
 		return
 	}
+	if !s.writeGraphError(w, func(g *configGraph) { g.resolvers[profile.ID] = profile }) {
+		return
+	}
 	saved, err := s.deps.Store.UpsertResolverProfile(profile, 0)
 	if err != nil {
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, err.Error()))
@@ -239,7 +281,15 @@ func (s *Server) handleAdminUpdateResolver(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	profile.ID = id
-	profile.Headers = backfillSensitiveHeaders(profile.Headers, existing.Profile.Headers)
+	if profile.Headers == nil {
+		profile.Headers = maskHeaders(existing.Profile.Headers)
+	}
+	if sameResolverEndpoints(profile, existing.Profile) {
+		profile.Headers = backfillSensitiveHeaders(profile.Headers, existing.Profile.Headers)
+	} else if hasBlankSensitiveHeader(profile.Headers) {
+		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "re-enter sensitive headers after changing the resolver endpoint host"))
+		return
+	}
 	profile = config.NormalizeResolverProfile(profile)
 	if err := config.ValidateResolverProfile(profile); err != nil {
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, err.Error()))
@@ -249,8 +299,7 @@ func (s *Server) handleAdminUpdateResolver(w http.ResponseWriter, r *http.Reques
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, err.Error()))
 		return
 	}
-	if profile.Disabled && s.currentDefaultKeyResolver() == id {
-		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "cannot disable the active default key resolver"))
+	if !s.writeGraphError(w, func(g *configGraph) { g.resolvers[id] = profile }) {
 		return
 	}
 	saved, err := s.deps.Store.UpsertResolverProfile(profile, expected)
@@ -266,11 +315,11 @@ func (s *Server) handleAdminUpdateResolver(w http.ResponseWriter, r *http.Reques
 		writeAppErr(w, apperr.Internal(err))
 		return
 	}
-	if s.deps.Sessions != nil && s.deps.Catalog != nil {
+	if s.deps.Sessions != nil && s.deps.Catalog != nil && resolverSourceChanged(existing.Profile, saved.Profile) {
 		if channels, cErr := s.deps.Catalog.List(false); cErr == nil {
 			for _, ch := range channels {
 				if ch.Resolver == id {
-					s.deps.Sessions.ReloadChannel(ch.ID)
+					s.deps.Sessions.RestartChannelMedia(ch.ID)
 				}
 			}
 		}
@@ -294,7 +343,10 @@ func (s *Server) handleAdminDeleteResolver(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if s.currentDefaultKeyResolver() == id {
-		writeAppErr(w, apperr.New(apperr.CodeConflict, http.StatusConflict, "resolver is configured as default_key_resolver"))
+		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "resolver is configured as default_key_resolver"))
+		return
+	}
+	if !s.writeGraphError(w, func(g *configGraph) { delete(g.resolvers, id) }) {
 		return
 	}
 	err := s.deps.Store.DeleteResolverProfile(id, expected)
@@ -303,7 +355,7 @@ func (s *Server) handleAdminDeleteResolver(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err != nil {
-		writeAppErr(w, apperr.New(apperr.CodeConflict, http.StatusConflict, err.Error()))
+		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, err.Error()))
 		return
 	}
 	if err := s.reloadResolversFromStore(); err != nil {
@@ -324,7 +376,9 @@ func (s *Server) handleAdminSetDefaultKeyResolver(w http.ResponseWriter, r *http
 	var req struct {
 		ResolverID string `json:"resolver_id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, s.deps.Cfg.Security.MaxBodyBytes)).Decode(&req); err != nil {
+	dec := json.NewDecoder(io.LimitReader(r.Body, s.deps.Cfg.Security.MaxBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "invalid json"))
 		return
 	}
@@ -347,6 +401,9 @@ func (s *Server) handleAdminSetDefaultKeyResolver(w http.ResponseWriter, r *http
 			writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "resolver has no key_url"))
 			return
 		}
+	}
+	if !s.writeGraphError(w, func(g *configGraph) { g.defaultKeyResolver = id }) {
+		return
 	}
 	if err := s.deps.Store.SetSetting("default_key_resolver", id); err != nil {
 		writeAppErr(w, apperr.Internal(err))
@@ -374,7 +431,7 @@ func (s *Server) handleAdminTestResolver(w http.ResponseWriter, r *http.Request)
 	}
 	profile := req.Profile
 	if profile.ID != "" && s.deps.Store != nil {
-		if existing, found, err := s.deps.Store.GetResolverProfileRow(profile.ID); err == nil && found {
+		if existing, found, err := s.deps.Store.GetResolverProfileRow(profile.ID); err == nil && found && sameResolverEndpoints(profile, existing.Profile) {
 			if profile.Headers == nil {
 				profile.Headers = maps.Clone(existing.Profile.Headers)
 			} else {

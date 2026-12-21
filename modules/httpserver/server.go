@@ -592,6 +592,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		snapshot.Sessions = filtered
 		snapshot.SessionCount = len(filtered)
+		snapshot.Resolver = nil
+		snapshot.Failures = nil
 	}
 	writeJSON(w, http.StatusOK, snapshot)
 }

@@ -171,19 +171,19 @@ func TestAdminBackupExportAndRestoreMergeReplaceSecretsAndRBAC(t *testing.T) {
 		Auth:     config.Auth{TokenIssuer: "kiln", TokenAudience: "kiln", Users: []config.User{{Username: "admin", PasswordHash: testHashSecret(), Role: "admin"}}},
 		Security: config.Security{MaxBodyBytes: 1 << 20},
 		Proxies: []config.ProxyProfile{{
-			ID:   "hk-edge",
-			Name: "HK Edge Proxy",
+			ID:   "proxy-edge",
+			Name: "Edge Proxy",
 			URL:  "socks5h://proxyuser:proxypass-secret@127.0.0.1:1080",
 		}},
 		Egress: config.Egress{
 			Default:        "direct",
 			PlaylistPolicy: "rewrite",
 			Rules: []config.EgressRule{{
-				ID:       "rule-hk",
+				ID:       "rule-edge",
 				Priority: 50,
 				Kind:     "host_suffix",
 				Pattern:  "media.example.com",
-				Proxy:    "hk-edge",
+				Proxy:    "proxy-edge",
 			}},
 		},
 		Resolvers: []config.ResolverProfile{{
@@ -191,10 +191,10 @@ func TestAdminBackupExportAndRestoreMergeReplaceSecretsAndRBAC(t *testing.T) {
 			Name:      "Main DRM",
 			SourceURL: "https://resolver.example.com/v1/source",
 			KeyURL:    "https://resolver.example.com/v1/key",
-			Proxy:     "hk-edge",
+			Proxy:     "proxy-edge",
 			Headers: map[string]string{
 				"Authorization": "Bearer resolver-secret-token-999",
-				"X-Region":      "hk",
+				"X-Tier":        "edge",
 			},
 			TimeoutMS: 4500,
 		}},
@@ -234,7 +234,7 @@ func TestAdminBackupExportAndRestoreMergeReplaceSecretsAndRBAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := db.UpsertEPGSource(store.EPGSourceRow{
-		ID: "custom-epg", Name: "Custom Guide", URL: "https://guide.example.com/epg.xml.gz", Timezone: "Asia/Hong_Kong", Proxy: "hk-edge", Enabled: true,
+		ID: "custom-epg", Name: "Custom Guide", URL: "https://guide.example.com/epg.xml.gz", Timezone: "UTC", Proxy: "proxy-edge", Enabled: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -526,10 +526,14 @@ func TestAdminConcurrentRunModeAndBackupStress(t *testing.T) {
 			for iter := range 12 {
 				switch (wID + iter) % 4 {
 				case 0:
-					res := adminJSON(t, http.MethodPost, ts.URL+"/v1/admin/channels/run-mode", login.Token, map[string]any{
+					res, rErr := adminJSONE(http.MethodPost, ts.URL+"/v1/admin/channels/run-mode", login.Token, map[string]any{
 						"mode":  modes[(wID+iter)%len(modes)],
 						"group": groups[(wID+iter)%len(groups)],
 					})
+					if rErr != nil {
+						errCh <- rErr
+						return
+					}
 					if res.StatusCode != http.StatusOK {
 						errCh <- fmt.Errorf("run-mode status %d: %s", res.StatusCode, res.Body)
 						return
@@ -553,17 +557,25 @@ func TestAdminConcurrentRunModeAndBackupStress(t *testing.T) {
 					if iter%3 == 0 {
 						restoreMode = "replace"
 					}
-					res := adminJSON(t, http.MethodPost, ts.URL+"/v1/admin/backup/restore", login.Token, map[string]any{
+					res, rErr := adminJSONE(http.MethodPost, ts.URL+"/v1/admin/backup/restore", login.Token, map[string]any{
 						"bundle": baseBundle,
 						"mode":   restoreMode,
 						"apply":  iter%2 == 0,
 					})
-					if res.StatusCode != http.StatusOK {
+					if rErr != nil {
+						errCh <- rErr
+						return
+					}
+					if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusConflict {
 						errCh <- fmt.Errorf("backup restore status %d: %s", res.StatusCode, res.Body)
 						return
 					}
 				default:
-					res := adminJSON(t, http.MethodGet, ts.URL+"/v1/admin/channels", login.Token, nil)
+					res, rErr := adminJSONE(http.MethodGet, ts.URL+"/v1/admin/channels", login.Token, nil)
+					if rErr != nil {
+						errCh <- rErr
+						return
+					}
 					if res.StatusCode != http.StatusOK {
 						errCh <- fmt.Errorf("list channels status %d", res.StatusCode)
 						return
@@ -582,4 +594,89 @@ func TestAdminConcurrentRunModeAndBackupStress(t *testing.T) {
 	if err != nil || len(finalChannels) != 32 {
 		t.Fatalf("final channels count = %d err=%v", len(finalChannels), err)
 	}
+
+	var created sync.Map
+	var restoreWG sync.WaitGroup
+	restoreErrs := make(chan error, 64)
+	for worker := range 4 {
+		restoreWG.Add(2)
+		go func(wID int) {
+			defer restoreWG.Done()
+			for iter := range 6 {
+				id := fmt.Sprintf("late-%d-%d", wID, iter)
+				res, rErr := adminJSONE(http.MethodPost, ts.URL+"/v1/admin/channels", login.Token, map[string]any{
+					"id": id, "title": id, "ingress": "hls", "on_demand": true,
+					"source_url": "https://stream.example.com/late/" + id + "/index.m3u8",
+				})
+				if rErr != nil {
+					restoreErrs <- rErr
+					return
+				}
+				if res.StatusCode == http.StatusOK {
+					created.Store(id, struct{}{})
+				}
+			}
+		}(worker)
+		go func() {
+			defer restoreWG.Done()
+			for range 6 {
+				res, rErr := adminJSONE(http.MethodPost, ts.URL+"/v1/admin/backup/restore", login.Token, map[string]any{
+					"bundle": baseBundle, "mode": "merge", "apply": true,
+				})
+				if rErr != nil {
+					restoreErrs <- rErr
+					return
+				}
+				if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusConflict {
+					restoreErrs <- fmt.Errorf("merge restore status %d: %s", res.StatusCode, res.Body)
+					return
+				}
+			}
+		}()
+	}
+	restoreWG.Wait()
+	close(restoreErrs)
+	for e := range restoreErrs {
+		t.Fatal(e)
+	}
+	created.Range(func(key, _ any) bool {
+		if id, _ := key.(string); !channelExists(db, id) {
+			t.Errorf("channel %v created during a merge restore was lost", key)
+		}
+		return true
+	})
+}
+
+func adminJSONE(method, rawURL, token string, body any) (responseBody, error) {
+	var reader io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return responseBody{}, err
+		}
+		reader = strings.NewReader(string(encoded))
+	}
+	req, err := http.NewRequest(method, rawURL, reader)
+	if err != nil {
+		return responseBody{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return responseBody{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return responseBody{}, err
+	}
+	return responseBody{StatusCode: resp.StatusCode, Body: data}, nil
+}
+
+func channelExists(db *store.DB, id string) bool {
+	_, ok, err := db.GetChannel(id)
+	return err == nil && ok
 }

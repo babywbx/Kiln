@@ -4,6 +4,7 @@ package httpserver
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -25,8 +26,9 @@ import (
 )
 
 const (
-	backupBundleKind    = "configuration-backup"
-	backupBundleVersion = 1
+	backupBundleKind      = "configuration-backup"
+	backupBundleVersion   = 1
+	maxBackupRestoreBytes = 32 << 20
 )
 
 type setChannelsRunModeRequest struct {
@@ -195,7 +197,7 @@ func maskHeadersCount(headers map[string]string) (map[string]string, int) {
 	return out, redacted
 }
 
-func restoreSensitiveHeaders(incoming, existing map[string]string) (map[string]string, int, int) {
+func restoreSensitiveHeaders(incoming, existing map[string]string, sameTarget bool) (map[string]string, int, int) {
 	if len(incoming) == 0 {
 		return nil, 0, 0
 	}
@@ -206,7 +208,7 @@ func restoreSensitiveHeaders(incoming, existing map[string]string) (map[string]s
 		if !sensitiveHeader(k) || strings.TrimSpace(v) != "" {
 			continue
 		}
-		if len(existing) > 0 && strings.TrimSpace(existing[k]) != "" {
+		if sameTarget && strings.TrimSpace(existing[k]) != "" {
 			out[k] = existing[k]
 			preserved++
 		} else {
@@ -214,6 +216,25 @@ func restoreSensitiveHeaders(incoming, existing map[string]string) (map[string]s
 		}
 	}
 	return out, preserved, missing
+}
+
+func (s *Server) channelOrigin(ch config.Channel) string {
+	raw := strings.TrimSpace(ch.SourceURL)
+	if s.deps.Catalog != nil {
+		if resolved, err := s.deps.Catalog.SourceURL(ch); err == nil && strings.TrimSpace(resolved) != "" {
+			raw = strings.TrimSpace(resolved)
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}
+
+func (s *Server) sameChannelTarget(next, prev config.Channel) bool {
+	origin := s.channelOrigin(next)
+	return origin != "" && origin == s.channelOrigin(prev)
 }
 
 func preserveProxyURLCredentials(incomingURL string, credConfigured bool, existing *store.ProxyProfileRow) (string, int, int) {
@@ -378,6 +399,18 @@ func (s *Server) handleAdminExportBackup(w http.ResponseWriter, r *http.Request)
 	s.deps.Observe.AddBytesOut(int64(len(encoded)))
 }
 
+type restoreOutcome struct {
+	plan               store.ConfigurationBackupPlan
+	summary            backupRestoreSummary
+	affectedChannels   []string
+	changedResolvers   map[string]struct{}
+	preservedSecrets   int
+	missingSecrets     int
+	tlsRestartRequired bool
+	epgSoftDeletes     int
+	warnings           []string
+}
+
 type restoreBackupRequest struct {
 	Bundle configurationBackupBundle `json:"bundle"`
 	Mode   string                    `json:"mode"`
@@ -392,10 +425,18 @@ func (s *Server) handleAdminRestoreBackup(w http.ResponseWriter, r *http.Request
 		writeAppErr(w, apperr.New(apperr.CodeInternal, http.StatusInternalServerError, "store unavailable"))
 		return
 	}
-	limit := max(s.deps.Cfg.Security.MaxBodyBytes*8, int64(8<<20))
+	limit := max(s.deps.Cfg.Security.MaxBodyBytes*16, int64(maxBackupRestoreBytes))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "invalid backup restore request"))
+		return
+	}
+	if int64(len(raw)) > limit {
+		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusRequestEntityTooLarge, fmt.Sprintf("backup exceeds the %d MiB restore limit", limit>>20)))
+		return
+	}
 	var req restoreBackupRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, limit))
-	if err := dec.Decode(&req); err != nil {
+	if err := json.Unmarshal(raw, &req); err != nil {
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "invalid backup restore request"))
 		return
 	}
@@ -407,63 +448,92 @@ func (s *Server) handleAdminRestoreBackup(w http.ResponseWriter, r *http.Request
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "mode must be merge or replace"))
 		return
 	}
-	if p := principalFrom(r); p.Kind == "api_token" && mode == "replace" {
-		if !slices.Contains(p.Scopes, string(admintoken.ScopeDelete)) {
-			writeAppErr(w, apperr.New(apperr.CodeForbidden, http.StatusForbidden, "replace restore requires delete permission"))
-			return
-		}
+	p := principalFrom(r)
+	canDelete := p.Kind != "api_token" || slices.Contains(p.Scopes, string(admintoken.ScopeDelete))
+	if mode == "replace" && !canDelete {
+		writeAppErr(w, apperr.New(apperr.CodeForbidden, http.StatusForbidden, "replace restore requires delete permission"))
+		return
 	}
 	if req.Bundle.Kiln != backupBundleKind || req.Bundle.Version != backupBundleVersion {
 		writeAppErr(w, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "unsupported backup format or version"))
 		return
 	}
 
-	plan, summary, affectedChannels, preservedSecrets, missingSecrets, tlsRestartRequired, err := s.planConfigurationRestore(req.Bundle, mode)
+	fingerprint, err := s.deps.Store.ConfigurationFingerprint()
+	if err != nil {
+		writeAppErr(w, apperr.Internal(err))
+		return
+	}
+	outcome, err := s.planConfigurationRestore(req.Bundle, mode)
 	if err != nil {
 		writeAppErr(w, err)
 		return
 	}
+	if !canDelete && outcome.epgSoftDeletes > 0 {
+		writeAppErr(w, apperr.New(apperr.CodeForbidden, http.StatusForbidden, "deleting EPG sources requires delete permission"))
+		return
+	}
+	outcome.plan.ExpectedFingerprint = fingerprint
 
+	var reloadErrors []string
 	if req.Apply {
-		if err := s.deps.Store.ApplyConfigurationBackup(plan); err != nil {
+		if err := s.deps.Store.ApplyConfigurationBackup(outcome.plan); err != nil {
+			if errors.Is(err, store.ErrRevisionConflict) {
+				writeAppErr(w, apperr.New(apperr.CodeConflict, http.StatusConflict, "configuration changed during restore; preview the backup again"))
+				return
+			}
 			writeAppErr(w, apperr.Internal(err))
 			return
 		}
 		if err := s.reloadEgressFromStore(); err != nil {
 			s.deps.Log.Warn("reload egress after backup restore failed", "err", err)
+			reloadErrors = append(reloadErrors, "egress")
 		}
 		if err := s.reloadResolversFromStore(); err != nil {
 			s.deps.Log.Warn("reload resolvers after backup restore failed", "err", err)
+			reloadErrors = append(reloadErrors, "resolvers")
 		}
 		if _, err := s.reloadEPGSources(); err != nil {
 			s.deps.Log.Warn("reload EPG sources after backup restore failed", "err", err)
+			reloadErrors = append(reloadErrors, "epg_sources")
 		}
 		s.lastAccessLogPrune.Store(0)
-		if s.deps.Sessions != nil && len(affectedChannels) > 0 {
-			s.deps.Sessions.ReconcileChannels(affectedChannels)
+		if s.deps.Sessions != nil {
+			for _, ch := range outcome.plan.Channels {
+				if _, changed := outcome.changedResolvers[ch.Resolver]; changed && ch.Resolver != "" {
+					s.deps.Sessions.RestartChannelMedia(ch.ID)
+				}
+			}
+			if len(outcome.affectedChannels) > 0 {
+				s.deps.Sessions.ReconcileChannels(outcome.affectedChannels)
+			}
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":                   true,
 		"applied":              req.Apply,
 		"mode":                 mode,
-		"summary":              summary,
-		"preserved_secrets":    preservedSecrets,
-		"missing_secrets":      missingSecrets,
-		"tls_restart_required": tlsRestartRequired,
-	})
+		"summary":              outcome.summary,
+		"preserved_secrets":    outcome.preservedSecrets,
+		"missing_secrets":      outcome.missingSecrets,
+		"tls_restart_required": outcome.tlsRestartRequired,
+		"warnings":             nonNilStrings(outcome.warnings),
+	}
+	if len(reloadErrors) > 0 {
+		resp["reload_errors"] = reloadErrors
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode string) (
-	store.ConfigurationBackupPlan,
-	backupRestoreSummary,
-	[]string,
-	int,
-	int,
-	bool,
-	error,
-) {
+func nonNilStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}
+
+func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode string) (restoreOutcome, error) {
 	isReplace := mode == "replace"
 	var plan store.ConfigurationBackupPlan
 	var summary backupRestoreSummary
@@ -473,27 +543,27 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 
 	curChannels, err := s.deps.Store.ListChannels(true)
 	if err != nil {
-		return plan, summary, nil, 0, 0, false, apperr.Internal(err)
+		return restoreOutcome{}, apperr.Internal(err)
 	}
 	curResolvers, err := s.deps.Store.ListResolverProfiles()
 	if err != nil {
-		return plan, summary, nil, 0, 0, false, apperr.Internal(err)
+		return restoreOutcome{}, apperr.Internal(err)
 	}
 	curEPGRows, err := s.deps.Store.ListEPGSources()
 	if err != nil {
-		return plan, summary, nil, 0, 0, false, apperr.Internal(err)
+		return restoreOutcome{}, apperr.Internal(err)
 	}
 	curEgress, _, err := s.currentEgressDraft()
 	if err != nil {
-		return plan, summary, nil, 0, 0, false, apperr.Internal(err)
+		return restoreOutcome{}, apperr.Internal(err)
 	}
 	curRT, err := s.deps.Store.GetRuntimeSettingsSnapshot()
 	if err != nil {
-		return plan, summary, nil, 0, 0, false, apperr.Internal(err)
+		return restoreOutcome{}, apperr.Internal(err)
 	}
 	curTLS, err := s.tlsEnabled()
 	if err != nil {
-		return plan, summary, nil, 0, 0, false, apperr.Internal(err)
+		return restoreOutcome{}, apperr.Internal(err)
 	}
 	curPublicBase := s.deps.Catalog.PublicBase()
 	curRetention := firstNonEmpty(curRT.Values["access_log_retention_days"], "30")
@@ -510,7 +580,7 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 			if base != "" {
 				parsed, pErr := url.Parse(base)
 				if pErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-					return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "settings.public_base_url invalid")
+					return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "settings.public_base_url invalid")
 				}
 			}
 			plan.PublicBaseURL = base
@@ -523,7 +593,7 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 			rawDays := strings.TrimSpace(*bundle.Settings.AccessLogRetentionDays)
 			days, dErr := strconv.Atoi(rawDays)
 			if dErr != nil || days < 1 || days > 3650 {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "settings.access_log_retention_days invalid")
+				return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "settings.access_log_retention_days invalid")
 			}
 			plan.AccessLogRetentionDays = strconv.Itoa(days)
 			plan.HasRetentionDays = true
@@ -535,7 +605,7 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 			wantTLS := *bundle.Settings.TLSEnabled
 			if wantTLS && !curTLS {
 				if tlsErr, _ := s.tlsStatus()["tls_certificate_error"].(string); strings.TrimSpace(tlsErr) != "" {
-					return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "cannot enable HTTPS while TLS certificate is unavailable")
+					return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "cannot enable HTTPS while TLS certificate is unavailable")
 				}
 			}
 			plan.TLSEnabled = wantTLS
@@ -566,14 +636,14 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 		ch := rawCh
 		ch.ID = strings.TrimSpace(ch.ID)
 		if ch.ID == "" {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "channel id required")
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "channel id required")
 		}
 		if _, dup := incomingChannelByID[ch.ID]; dup {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate channel id %q in backup", ch.ID))
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate channel id %q in backup", ch.ID))
 		}
 		prev, existed := curChannelByID[ch.ID]
 		var pres, miss int
-		ch.Headers, pres, miss = restoreSensitiveHeaders(ch.Headers, prev.Headers)
+		ch.Headers, pres, miss = restoreSensitiveHeaders(ch.Headers, prev.Headers, existed && s.sameChannelTarget(ch, prev))
 		preservedSecrets += pres
 		missingSecrets += miss
 		ch = catalog.NormalizeChannel(ch)
@@ -664,10 +734,10 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 		for _, rawP := range bundle.Egress.Proxies {
 			id := strings.TrimSpace(rawP.ID)
 			if id == "" {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "proxy id required")
+				return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "proxy id required")
 			}
 			if _, dup := incomingProxyByID[id]; dup {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate proxy id %q in backup", id))
+				return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate proxy id %q in backup", id))
 			}
 			prev, existed := curProxyByID[id]
 			var prevPtr *store.ProxyProfileRow
@@ -684,7 +754,7 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 				Disabled: rawP.Disabled,
 			}
 			if err := validateProxyProfile(row); err != nil {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("proxy %q: %v", id, err))
+				return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("proxy %q: %v", id, err))
 			}
 			incomingProxyByID[id] = row
 			incomingProxyOrder = append(incomingProxyOrder, id)
@@ -697,10 +767,10 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 		for _, rawR := range bundle.Egress.Rules {
 			id := strings.TrimSpace(rawR.ID)
 			if id == "" {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "egress rule id required")
+				return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "egress rule id required")
 			}
 			if _, dup := incomingRuleByID[id]; dup {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate egress rule id %q in backup", id))
+				return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate egress rule id %q in backup", id))
 			}
 			if chID, isManaged := strings.CutPrefix(id, "kiln-channel:"); isManaged {
 				if _, exists := resultingChannelSet[chID]; !exists {
@@ -780,7 +850,7 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 
 	normalizedEgress, _, err := normalizeEgressDraft(targetDraft, curEgress.Proxies)
 	if err != nil {
-		return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("egress: %v", err))
+		return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("egress: %v", err))
 	}
 	if normalizedEgress.Default != curEgress.Default ||
 		normalizedEgress.PlaylistPolicy != curEgress.PlaylistPolicy ||
@@ -796,25 +866,6 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 	summary.Proxies.Total = len(plan.Proxies)
 	summary.Rules.Total = len(plan.Rules)
 
-	resultingProxyByID := make(map[string]store.ProxyProfileRow, len(plan.Proxies))
-	for _, p := range plan.Proxies {
-		resultingProxyByID[p.ID] = p
-	}
-	checkProxyRef := func(proxyID string, ownerDisabled bool) error {
-		proxyID = strings.TrimSpace(proxyID)
-		if proxyID == "" || proxyID == "direct" || proxyID == "auto" {
-			return nil
-		}
-		p, ok := resultingProxyByID[proxyID]
-		if !ok {
-			return fmt.Errorf("references unknown proxy %q", proxyID)
-		}
-		if !ownerDisabled && p.Disabled {
-			return fmt.Errorf("references disabled proxy %q", proxyID)
-		}
-		return nil
-	}
-
 	curResolverByID := make(map[string]config.ResolverProfile, len(curResolvers))
 	for _, r := range curResolvers {
 		curResolverByID[r.ID] = r
@@ -825,19 +876,19 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 		r := rawR
 		r.ID = strings.TrimSpace(r.ID)
 		if r.ID == "" {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "resolver id required")
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "resolver id required")
 		}
 		if _, dup := incomingResolverByID[r.ID]; dup {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate resolver id %q in backup", r.ID))
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate resolver id %q in backup", r.ID))
 		}
 		prev, existed := curResolverByID[r.ID]
 		var pres, miss int
-		r.Headers, pres, miss = restoreSensitiveHeaders(r.Headers, prev.Headers)
+		r.Headers, pres, miss = restoreSensitiveHeaders(r.Headers, prev.Headers, existed && sameResolverEndpoints(r, prev))
 		preservedSecrets += pres
 		missingSecrets += miss
 		r = config.NormalizeResolverProfile(r)
 		if err := config.ValidateResolverProfile(r); err != nil {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("resolver %q: %v", r.ID, err))
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("resolver %q: %v", r.ID, err))
 		}
 		incomingResolverByID[r.ID] = r
 		incomingResolverOrder = append(incomingResolverOrder, r.ID)
@@ -876,21 +927,13 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 
 	resultingResolverByID := make(map[string]config.ResolverProfile, len(plan.Resolvers))
 	for _, r := range plan.Resolvers {
-		if err := checkProxyRef(r.Proxy, r.Disabled); err != nil {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("resolver %q: %v", r.ID, err))
-		}
 		resultingResolverByID[r.ID] = r
 	}
-	if targetDefKeyRes != "" {
-		defRes, ok := resultingResolverByID[targetDefKeyRes]
-		if !ok {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("default_key_resolver %q does not exist", targetDefKeyRes))
-		}
-		if defRes.Disabled {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("default_key_resolver %q is disabled", targetDefKeyRes))
-		}
-		if strings.TrimSpace(defRes.KeyURL) == "" {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("default_key_resolver %q has no key_url", targetDefKeyRes))
+	changedResolvers := make(map[string]struct{})
+	for id, cur := range curResolverByID {
+		next, ok := resultingResolverByID[id]
+		if !ok || resolverSourceChanged(cur, next) {
+			changedResolvers[id] = struct{}{}
 		}
 	}
 
@@ -898,15 +941,16 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 	for _, row := range curEPGRows {
 		curEPGByID[row.ID] = row
 	}
+	epgSoftDeletes := 0
 	incomingEPGByID := make(map[string]store.EPGSourceRow, len(bundle.EPGSources))
 	incomingEPGOrder := make([]string, 0, len(bundle.EPGSources))
 	for _, rawSrc := range bundle.EPGSources {
 		id := strings.TrimSpace(rawSrc.ID)
 		if id == "" {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "EPG source id required")
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, "EPG source id required")
 		}
 		if _, dup := incomingEPGByID[id]; dup {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate EPG source id %q in backup", id))
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("duplicate EPG source id %q in backup", id))
 		}
 		proxy := strings.TrimSpace(rawSrc.Proxy)
 		if proxy == "" {
@@ -934,19 +978,19 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 			}
 			parsed, uErr := url.ParseRequestURI(effectiveURL)
 			if uErr != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("EPG source %q: URL invalid", row.ID))
+				return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("EPG source %q: URL invalid", row.ID))
 			}
 			if effectiveTZ != "" {
 				if _, tzErr := time.LoadLocation(effectiveTZ); tzErr != nil {
-					return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("EPG source %q: timezone invalid", row.ID))
+					return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("EPG source %q: timezone invalid", row.ID))
 				}
-			}
-			if err := checkProxyRef(row.Proxy, !row.Enabled); err != nil {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("EPG source %q: %v", row.ID, err))
 			}
 		}
 		incomingEPGByID[id] = row
 		incomingEPGOrder = append(incomingEPGOrder, id)
+		if prevSrc, existed := curEPGByID[id]; row.Deleted && existed && !prevSrc.Deleted {
+			epgSoftDeletes++
+		}
 		if _, existed := curEPGByID[id]; existed {
 			summary.EPGSources.Updated++
 		} else {
@@ -980,35 +1024,50 @@ func (s *Server) planConfigurationRestore(bundle configurationBackupBundle, mode
 	}
 	summary.EPGSources.Total = len(plan.EPGSources)
 
-	hasBaseKeys := s.deps.Cfg.HasGlobalKeys() || s.deps.Cfg.Packager.AllowClearDASH
-	defHasKeyURL := false
-	if targetDefKeyRes != "" {
-		if defRes, ok := resultingResolverByID[targetDefKeyRes]; ok && !defRes.Disabled && defRes.KeyURL != "" {
-			defHasKeyURL = true
-		}
-	}
 	for _, ch := range resultingChannels {
-		hasKeySource := hasBaseKeys || defHasKeyURL
-		if ch.Resolver != "" {
-			res, ok := resultingResolverByID[ch.Resolver]
-			if !ok {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("channel %q: unknown resolver %q", ch.ID, ch.Resolver))
-			}
-			if !ch.Disabled && res.Disabled {
-				return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("channel %q: resolver %q is disabled", ch.ID, ch.Resolver))
-			}
-			if !res.Disabled && res.KeyURL != "" {
-				hasKeySource = true
-			}
-		}
-		if err := store.ValidateChannel(ch, s.deps.Cfg.Upstreams, hasKeySource); err != nil {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("channel %q: %v", ch.ID, err))
+		if err := store.ValidateChannel(ch, s.deps.Cfg.Upstreams, true); err != nil {
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("channel %q: %v", ch.ID, err))
 		}
 		if err := config.ValidateEngineSelection(s.deps.Cfg.EngineFor(ch), ch.Selection); err != nil {
-			return plan, summary, nil, 0, 0, false, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("channel %q: %v", ch.ID, err))
+			return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, fmt.Sprintf("channel %q: %v", ch.ID, err))
 		}
+	}
+	resultingProxyByID := make(map[string]store.ProxyProfileRow, len(plan.Proxies))
+	for _, p := range plan.Proxies {
+		resultingProxyByID[p.ID] = p
+	}
+	currentProxyByID := make(map[string]store.ProxyProfileRow, len(curEgress.Proxies))
+	for _, p := range curEgress.Proxies {
+		currentProxyByID[p.ID] = p
+	}
+	baseline := s.graphViolations(configGraph{
+		channels:           curChannels,
+		resolvers:          curResolverByID,
+		proxies:            currentProxyByID,
+		epgSources:         curEPGRows,
+		defaultKeyResolver: curDefKeyRes,
+	})
+	resulting := s.graphViolations(configGraph{
+		channels:           resultingChannels,
+		resolvers:          resultingResolverByID,
+		proxies:            resultingProxyByID,
+		epgSources:         plan.EPGSources,
+		defaultKeyResolver: targetDefKeyRes,
+	})
+	if introduced := introducedViolations(resulting, baseline); len(introduced) > 0 {
+		return restoreOutcome{}, apperr.New(apperr.CodeInvalid, http.StatusBadRequest, graphError(introduced).Error())
 	}
 	plan.Channels = resultingChannels
 
-	return plan, summary, affectedChannels, preservedSecrets, missingSecrets, tlsRestartRequired, nil
+	return restoreOutcome{
+		plan:               plan,
+		summary:            summary,
+		affectedChannels:   affectedChannels,
+		changedResolvers:   changedResolvers,
+		preservedSecrets:   preservedSecrets,
+		missingSecrets:     missingSecrets,
+		tlsRestartRequired: tlsRestartRequired,
+		epgSoftDeletes:     epgSoftDeletes,
+		warnings:           introducedViolations(resulting, introducedViolations(resulting, baseline)),
+	}, nil
 }
